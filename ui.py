@@ -239,19 +239,9 @@ def _draw_btp_box(layout, mat, owner):
         op = row.operator("bmd.material_track_remove", text="", icon="X")
         op.index = index
         op.material_name = mat.name
-    used_slots = {int(track.tex_no) for track in tracks if track.type == "BTP"}
-    texture_slots = _btp_available_slots(mat, owner)
-    if texture_slots:
-        btp_available = any(slot not in used_slots for slot in texture_slots)
-    else:
-        btp_available = False
-    can_add = any(
-        (item[0] == "BTP" and btp_available)
-        or (item[0] != "BTP"
-            and not any(track.type == item[0] for track in tracks))
-        for item in bc.MATERIAL_TRACK_ITEMS)
-    if can_add:
-        box.menu("BMD_MT_btp_add_track", text="Add Track", icon="ADD")
+    # Keep Add Track visible even when the Texture Index limit is reached;
+    # other material animation types will be added here as well.
+    box.menu("BMD_MT_btp_add_track", text="Add Track", icon="ADD")
 
 
 def _draw_bmd_prop(layout, data, prop, label, factor=0.42, alert=False):
@@ -1596,7 +1586,7 @@ class BMD_MT_btp_add_slots(Menu):
         items = [slot for slot in _btp_available_slots(material, owner)
                  if slot not in used]
         if not items:
-            self.layout.label(text="No material textures left to animate")
+            self.layout.label(text="No textures to animate")
             return
         owner_name = owner.name if owner is not None else ""
         for slot in items:
@@ -1623,12 +1613,14 @@ class BMD_MT_btp_add_track(Menu):
         added = False
         for track_type, label, _description in bc.MATERIAL_TRACK_ITEMS:
             if track_type == "BTP":
-                if not any(slot not in used
-                           for slot in _btp_available_slots(material, owner)):
-                    continue
-                # Slot selection lives in a submenu, so more material
-                # animation types can be added next to it later.
-                self.layout.menu("BMD_MT_btp_add_slots", text=label)
+                available = _btp_available_slots(material, owner)
+                can_add = (len(used) < bc.BTP_SLOT_COUNT
+                           and any(slot not in used for slot in available))
+                # Keep the item visible when the material has no textures,
+                # but grey it out so it cannot be selected.
+                column = self.layout.column()
+                column.enabled = can_add
+                column.menu("BMD_MT_btp_add_slots", text=label)
                 added = True
                 continue
             operator_id = f"bmd.material_track_add_{track_type.lower()}"
