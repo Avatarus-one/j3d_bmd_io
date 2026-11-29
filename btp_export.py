@@ -31,12 +31,28 @@ def frames_from_action(action, tex_no=0):
                 frames.append(int(round(value)))
             desired = max(
                 len(frames),
-                int(action.get("bmd_duration", 0) or 0) + 1)
+                int(bc.format_action_prop(action, "BTP", "bmd_duration", 0)
+                    or 0) + 1)
             if desired > len(frames):
                 frames.extend([frames[-1]] * (desired - len(frames)))
             return frames
     # No BTP curve means no keys (for example after deleting all of them).
     return []
+
+
+def action_loop_mode(action, default="ONCE"):
+    """Loop mode recorded for this action's BTP file."""
+    value = bc.format_action_prop(action, "BTP", "bmd_loop_mode", None)
+
+    try:
+        index = int(value)
+    except (TypeError, ValueError):
+        return default
+
+    if 0 <= index < len(anim.LOOP_NAMES):
+        return anim.LOOP_NAMES[index]
+
+    return default
 
 
 def build_btp(entries, loop_mode="ONCE", length=None, unknown=None):

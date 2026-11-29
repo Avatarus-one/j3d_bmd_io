@@ -786,7 +786,13 @@ def has_animation(material):
                 return True
     animation_data = material.animation_data
     action = animation_data.action if animation_data is not None else None
-    return bool(action is not None and bc.btp_curve_slots(action))
+    if action is None:
+        return False
+    try:
+        return any(bc.material_curve_format(curve.data_path)
+                   for curve in action.fcurves)
+    except Exception:
+        return False
 
 
 # Copy and assignment paths only strip animation from the new material.  Moving

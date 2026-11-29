@@ -877,6 +877,53 @@ def btp_curve_slots(action):
     return slots
 
 
+def material_curve_format(path):
+    """Animation format of a material F-curve path, or ``None``.
+
+    All material formats share one action per material and clip, so callers
+    must look at the curve itself to tell them apart.  New formats extend this
+    function; the registry and the material tools stay format-agnostic.
+    """
+    if btp_curve_slot_from_path(path) is not None:
+        return "BTP"
+    return None
+
+
+def clear_material_curves(action, fmt):
+    """Remove every curve of *fmt* from a shared material action."""
+    if action is None:
+        return 0
+    removed = 0
+    try:
+        curves = list(action.fcurves)
+    except Exception:
+        return 0
+    for curve in curves:
+        if material_curve_format(curve.data_path) == fmt:
+            action.fcurves.remove(curve)
+            removed += 1
+    return removed
+
+
+def format_action_prop(action, fmt, key, default=None):
+    """Per-format value stored on an action, with the old name as fallback."""
+    if action is None:
+        return default
+    value = None
+    if fmt:
+        value = action.get(f"{key}_{fmt.lower()}")
+    if value is None:
+        value = action.get(key, default)
+    return default if value is None else value
+
+
+def set_format_action_prop(action, fmt, key, value):
+    """Store a per-format value on an action."""
+    if action is None or not fmt:
+        return
+    action[f"{key}_{fmt.lower()}"] = value
+
+
 def _material_btp_slot_changed(self, context, slot):
     material = self.id_data
     if material is None:

@@ -17,7 +17,9 @@ stage, so the preview evaluates every combiner stage with its own selectors,
 bias, scale and clamp.  Nodes that future animation tools can target carry a
 ``bmd_anim_role`` tag: ``btk`` (texture SRT Mapping), ``brk`` (TEV register and
 konst colours), ``bpk`` (material colours) and the BTP texture swap on the
-ordinary ``bmd_tex<N>`` nodes.
+ordinary ``bmd_tex<N>`` nodes.  BTK nodes store the decoded 0-based matrix slot
+in ``bmd_btk_matrix`` and a ``bmd_btk_post`` flag; the raw GX matrix ID is
+internal to :func:`_texgen_info` and is never exposed to tools or the UI.
 
 Nodes created by the interactive tools carry a ``bmd_node_role`` tag so a
 Render Mode / Use Vertex Color change can rebuild exactly those nodes without
@@ -2569,6 +2571,89 @@ def _texgen_matrix(matrix):
     return projection
 
 
+def _tex_matrix_slot(source):
+    """Decode a MAT3 ``TexMatrixSource`` into a 0-based matrix slot.
+
+    MAT3 stores the GX texture-matrix ID (``30..59`` for texture matrices,
+    ``64..121`` for post matrices) or the identity IDs ``60`` / ``125``.  The
+    animation formats address matrices by their 0-based slot, so the raw value
+    must never be written to a node tag or shown in the UI.
+    """
+    try:
+        source = int(source)
+    except (TypeError, ValueError):
+        return None, None
+    if 0 <= source < 10:
+        return False, source
+    if 30 <= source < 60:
+        return False, (source - 30) // 3
+    if 64 <= source < 122:
+        return True, (source - 64) // 3
+    return None, None
+
+
+def _matrix_label(info):
+    """Short label for a decoded texture matrix (``1`` or ``P1``)."""
+    index = info.get("matrix_index")
+    if index is None:
+        return "I"
+    return f"P{index}" if info.get("matrix_post") else str(index)
+
+
+def _tag_btk(node, slot, info):
+    """Tag a preview node with the decoded texture-matrix slot."""
+    node[ANIM_PROP] = ANIM_BTK
+    node["bmd_btk_slot"] = int(slot)
+    index = info.get("matrix_index")
+    if index is not None:
+        node["bmd_btk_matrix"] = int(index)
+        node["bmd_btk_post"] = 1 if info.get("matrix_post") else 0
+    node["bmd_btk_uv"] = int(info.get("uv_index") or 0)
+    return node
+
+
+def normalize_btk_node_tags():
+    """Rewrite BTK tags from older builds that stored raw GX matrix IDs."""
+    changed = 0
+
+    for material in bpy.data.materials:
+        tree = getattr(material, "node_tree", None)
+        if tree is None:
+            continue
+        for node in tree.nodes:
+            if node.get(ANIM_PROP) != ANIM_BTK:
+                continue
+            if "bmd_btk_matrix" not in node:
+                continue
+            try:
+                raw = int(node["bmd_btk_matrix"])
+            except (TypeError, ValueError):
+                continue
+            post, slot = _tex_matrix_slot(raw)
+            if slot is None:
+                try:
+                    del node["bmd_btk_matrix"]
+                    node.pop("bmd_btk_post", None)
+                    changed += 1
+                except Exception:
+                    pass
+                continue
+            if raw != slot:
+                node["bmd_btk_matrix"] = slot
+                changed += 1
+            wanted = 1 if post else 0
+            if int(node.get("bmd_btk_post", 0) or 0) != wanted:
+                node["bmd_btk_post"] = wanted
+                changed += 1
+
+    return changed
+
+
+@bpy.app.handlers.persistent
+def _normalize_btk_tags(*_args):
+    normalize_btk_node_tags()
+
+
 def _texgen_info(data, texcoord_index):
     coords = data.get("texCoord") or []
     try:
@@ -2579,12 +2664,15 @@ def _texgen_info(data, texcoord_index):
         gen_type = int(entry[0])
         source = int(entry[1])
         uv_index = source - 4 if 4 <= source <= 11 else 0
-        matrix_index = int(entry[2]) if len(entry) > 2 else None
+        matrix_source = int(entry[2]) if len(entry) > 2 else None
     else:
-        gen_type, source, uv_index, matrix_index = None, None, 0, None
+        gen_type, source, uv_index, matrix_source = None, None, 0, None
+    matrix_post, matrix_index = _tex_matrix_slot(matrix_source)
     return {"gen_type": gen_type, "source": source, "uv_index": uv_index,
+            "matrix_source": matrix_source,
             "matrix_index": matrix_index,
-            "matrix": _tex_matrix(data, matrix_index)}
+            "matrix_post": matrix_post,
+            "matrix": _tex_matrix(data, matrix_source)}
 
 
 _TEXGEN_KINDS = {0: "Pos", 1: "Normal", 2: "Binormal", 3: "Tangent"}
@@ -2610,7 +2698,7 @@ def _new_pos_texgen_group(material, slot, info, kind="Pos"):
         return None
     effect, _maya = _texgen_effect(matrix)
     name = (f"BMD {kind} TexGen {material.name} S{slot} "
-            f"M{info.get('matrix_index')} T{gen_type} E{effect}")
+            f"M{_matrix_label(info)} T{gen_type} E{effect}")
     group = bpy.data.node_groups.get(name)
     if group is not None:
         return group
@@ -2752,10 +2840,8 @@ def _vector_texgen(material, tree, node, slot, info, unit_scale):
     group_node = tree.nodes.new("ShaderNodeGroup")
     group_node.node_tree = group
     group_node.name = name
-    group_node.label = f"{kind} texGen {info.get('matrix_index')}"
-    group_node[ANIM_PROP] = ANIM_BTK
-    group_node["bmd_btk_slot"] = int(slot)
-    group_node["bmd_btk_matrix"] = int(info.get("matrix_index") or 0)
+    group_node.label = f"{kind} texGen {_matrix_label(info)}"
+    _tag_btk(group_node, slot, info)
     group_node.location = (node.location.x - 780.0, node.location.y - 420.0)
     group_node.inputs["Unit Scale"].default_value = (
         float(unit_scale) if source == 0 else 1.0)
@@ -4194,6 +4280,9 @@ def install_texture_recovery():
         bpy.app.handlers.load_post.append(_reset_transfer_cache)
     if _purge_unused_material_copies not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_purge_unused_material_copies)
+    if _normalize_btk_tags not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_normalize_btk_tags)
+    normalize_btk_node_tags()
     _reset_transfer_cache()
     _RECOVERY_SIGNATURE.clear()
 
@@ -4212,6 +4301,8 @@ def uninstall_texture_recovery():
         bpy.app.handlers.load_post.remove(_reset_transfer_cache)
     if _purge_unused_material_copies in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_purge_unused_material_copies)
+    if _normalize_btk_tags in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_normalize_btk_tags)
     _cancel_undo_cleanup()
     _RECOVERY_SIGNATURE.clear()
 
@@ -4400,12 +4491,10 @@ def _btk_node(tree, slot, info):
         return None
     node = tree.nodes.new("ShaderNodeMapping")
     node.name = name
-    node.label = f"BTK texMtx {info.get('matrix_index')}"
+    node.label = f"BTK texMtx {_matrix_label(info)}"
     node[ANIM_PROP] = ANIM_BTK
     node["bmd_anim_component"] = "srt"
-    node["bmd_btk_slot"] = int(slot)
-    node["bmd_btk_matrix"] = int(info.get("matrix_index") or 0)
-    node["bmd_btk_uv"] = int(info.get("uv_index") or 0)
+    _tag_btk(node, slot, info)
     node.vector_type = "POINT"
     node.inputs["Location"].default_value = (location[0], location[1], 0.0)
     node.inputs["Rotation"].default_value = (0.0, 0.0, rotation)

@@ -44,6 +44,10 @@ FORMAT_META_KEYS = {
     FORMAT_BTP: "j3d_material",
 }
 
+# Formats that animate material properties and therefore share one action per
+# material and clip.  New material formats are added here.
+MATERIAL_FORMATS = {FORMAT_BTP}
+
 # Blender ID names are limited to 63 bytes. Uniqueness is inserted before the
 # type suffix so it always stays last.
 ACTION_NAME_MAX = 63
@@ -411,7 +415,17 @@ def _track_action(track):
 
 
 def _track_has_keys(track):
-    return _has_keys(_track_action(track))
+    action = _track_action(track)
+    if not _has_keys(action):
+        return False
+    if track.format in MATERIAL_FORMATS:
+        try:
+            return any(
+                bc.material_curve_format(curve.data_path) == track.format
+                for curve in action.fcurves)
+        except Exception:
+            return False
+    return True
 
 
 def _has_btp_action(action):
@@ -550,7 +564,8 @@ def _action_used_elsewhere(registry, action_name, exclude=None):
 
 def _unique_action_name(base, fmt, action):
     """Return ``<base>.<type>`` (or ``<base>.001.<type>``)."""
-    suffix = f".{fmt.lower()}"
+    # Material formats share one action, so they all use .mat.
+    suffix = ".mat" if fmt in MATERIAL_FORMATS else f".{fmt.lower()}"
     index = 0
 
     while True:
@@ -569,10 +584,33 @@ def _unique_action_name(base, fmt, action):
         index += 1
 
 
+def _action_shared_by_other_owner(registry, action, fmt, target):
+    """True when *action* also belongs to another format or material."""
+    if registry is None or action is None:
+        return False
+
+    name = action.name
+
+    for entry in registry.animations:
+        for track in entry.tracks:
+            if track.action_name != name:
+                continue
+            if track.format != fmt or track.target != target:
+                return True
+
+    return False
+
+
 def _set_action_name(action, entry, registry, fmt, target):
     """Name a track action ``<animation>.<type>`` unless shared."""
     if action is None:
         return None
+
+    # Every material format of a clip shares one action.  Renaming it when a
+    # second format is added would invalidate the action_name stored by the
+    # first format's track, so a shared action keeps its current name.
+    if _action_shared_by_other_owner(registry, action, fmt, target):
+        return action.name
 
     if registry is not None and _action_used_elsewhere(registry, action.name,
                                                        exclude=entry):
@@ -594,7 +632,7 @@ def _prune_tracks(entry, registry, owner=None):
         track = entry.tracks[index]
         action = _track_action(track)
 
-        if action is not None and _has_keys(action):
+        if action is not None and _track_has_keys(track):
             continue
 
         if owner is not None:
@@ -650,12 +688,35 @@ def _apply_loop_mode(entry):
     except ValueError:
         mode = anim.LOOP_ONCE
 
-    for action_name in _entry_action_names(entry):
-        action = bpy.data.actions.get(action_name)
+    for track in entry.tracks:
+        action = _track_action(track)
 
         if action is not None:
             try:
                 action["bmd_loop_mode"] = int(mode)
+            except Exception:
+                pass
+
+
+def _apply_format_loop_modes(entry):
+    """Copy the clip's loop mode to the per-format export metadata.
+
+    Only an explicit loop-mode edit does this.  Activating a clip keeps the
+    loop mode each format was imported with, so files whose headers differ
+    still round-trip exactly.
+    """
+    try:
+        mode = anim.LOOP_NAMES.index(entry.loop_mode)
+    except ValueError:
+        mode = anim.LOOP_ONCE
+
+    for track in entry.tracks:
+        action = _track_action(track)
+
+        if action is not None:
+            try:
+                bc.set_format_action_prop(
+                    action, track.format, "bmd_loop_mode", int(mode))
             except Exception:
                 pass
 
@@ -867,10 +928,52 @@ def register_shape_action(mesh, action, name, frame_start=0,
     return entry
 
 
-def register_btp_action(owner, material, action, name, frame_start=0,
-                        frame_end=0, loop_mode="ONCE", select=True,
-                        sort=True):
-    """Add or update a BTP track for *material* in *owner*'s list."""
+def material_action_for(owner, material, name):
+    """Action that holds every material animation format of a clip.
+
+    A material can only have one active action, so BTP, BTK, BRK and BPK of the
+    same clip must share it.  Re-importing one format keeps the action and its
+    other curves.
+    """
+    if material is None:
+        return None
+
+    registry = registry_for(owner)
+    entry = find_animation(registry, name) if registry is not None else None
+
+    if entry is not None:
+        for track in entry.tracks:
+            if track.target != material.name:
+                continue
+            action = _track_action(track)
+            if action is not None:
+                return action
+
+    # A re-import after the track was pruned should still reuse the old
+    # material action instead of leaving another orphan behind.
+    for action in bpy.data.actions:
+        try:
+            if (action.get("j3d_material") == material.name
+                    and str(action.get("j3d_animation_name") or "") == name):
+                return action
+        except Exception:
+            pass
+
+    animation_data = material.animation_data
+    action = animation_data.action if animation_data is not None else None
+
+    if action is not None:
+        stored = str(action.get("j3d_animation_name") or "")
+        if stored == name:
+            return action
+
+    return None
+
+
+def register_material_action(owner, material, action, name, fmt=FORMAT_BTP,
+                             frame_start=0, frame_end=0, loop_mode="ONCE",
+                             select=True, sort=True):
+    """Add or update one material animation track in *owner*'s list."""
     migrate_registry(owner)
     registry = registry_for(owner)
 
@@ -884,16 +987,18 @@ def register_btp_action(owner, material, action, name, frame_start=0,
     if created:
         entry = _new_entry(registry, name, frame_start, frame_end, loop_mode)
 
-    action_name = _set_action_name(action, entry, registry, FORMAT_BTP,
+    action_name = _set_action_name(action, entry, registry, fmt,
                                    material.name)
-    _set_track(entry, FORMAT_BTP, material.name, action_name)
+    _set_track(entry, fmt, material.name, action_name)
     action.use_fake_user = True
-    _tag_action(action, FORMAT_BTP, material.name, entry.name)
-    try:
-        from . import btp_preview
-        btp_preview.set_step_interpolation(action)
-    except Exception:
-        pass
+    _tag_action(action, fmt, material.name, entry.name)
+
+    if fmt == FORMAT_BTP:
+        try:
+            from . import btp_preview
+            btp_preview.set_step_interpolation(action)
+        except Exception:
+            pass
 
     if created:
         _apply_loop_mode(entry)
@@ -908,6 +1013,16 @@ def register_btp_action(owner, material, action, name, frame_start=0,
         return find_animation(registry, entry_name) or entry
 
     return entry
+
+
+def register_btp_action(owner, material, action, name, frame_start=0,
+                        frame_end=0, loop_mode="ONCE", select=True,
+                        sort=True):
+    """Add or update a BTP track for *material* in *owner*'s list."""
+    return register_material_action(
+        owner, material, action, name, FORMAT_BTP,
+        frame_start=frame_start, frame_end=frame_end, loop_mode=loop_mode,
+        select=select, sort=sort)
 
 
 # ---------------------------------------------------------------------------
@@ -1048,6 +1163,47 @@ def _loop_changed(self, context):
         return
 
     _apply_loop_mode(self)
+    # The user edited the clip value; make every format's exported header
+    # follow it instead of keeping its imported value.
+    _apply_format_loop_modes(self)
+
+
+def _rename_entry_actions(entry, registry, name):
+    """Rename all actions of *entry* after an explicit clip rename.
+
+    The actions are grouped by pointer first: when several tracks share one
+    material action, renaming it through the first track would leave the other
+    tracks pointing at a stale action name.
+    """
+    groups = {}
+
+    for track in entry.tracks:
+        action = _track_action(track)
+
+        if action is None:
+            continue
+
+        key = action.as_pointer()
+
+        if key not in groups:
+            groups[key] = (action, [])
+
+        groups[key][1].append(track)
+
+    for action, tracks in groups.values():
+        if _action_used_elsewhere(registry, action.name, exclude=entry):
+            new_name = action.name
+        else:
+            desired = _unique_action_name(name, tracks[0].format, action)
+
+            if action.name != desired:
+                action.name = desired
+
+            new_name = action.name
+
+        for track in tracks:
+            track.action_name = new_name
+            _tag_action(action, track.format, track.target, name)
 
 
 def _name_changed(self, context):
@@ -1073,16 +1229,7 @@ def _name_changed(self, context):
 
             name = unique
 
-        for track in self.tracks:
-            action = _track_action(track)
-
-            if action is None:
-                continue
-
-            action_name = _set_action_name(action, self, registry,
-                                           track.format, track.target)
-            track.action_name = action_name
-            _tag_action(action, track.format, track.target, name)
+        _rename_entry_actions(self, registry, name)
     finally:
         _SYNCING = False
 

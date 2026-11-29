@@ -886,10 +886,16 @@ def _export_all(context, settings, operator):
                 if dedupe not in done_btp:
                     done_btp.add(dedupe)
                     pairs = []
+                    loop_mode = entry.loop_mode
                     for track in btp_tracks:
                         action = registry_data._track_action(track)
                         if action is None:
                             continue
+                        if not pairs:
+                            # The BTP header keeps its own loop mode when the
+                            # imported file differed from the clip value.
+                            loop_mode = btp_export.action_loop_mode(
+                                action, loop_mode)
                         material = bpy.data.materials.get(track.target)
                         name = (bc.material_export_name(material)
                                 if material is not None
@@ -910,12 +916,12 @@ def _export_all(context, settings, operator):
                         frame_end = max(len(frames)
                                         for _target, _tex_no, frames in pairs) - 1
                         length = btp_export.header_length(
-                            frame_end, entry.loop_mode)
+                            frame_end, loop_mode)
                         unknown = sum(len(frames)
                                       for _target, _tex_no, frames in pairs)
                         try:
                             btp_export.export_btp(
-                                path, pairs, entry.loop_mode,
+                                path, pairs, loop_mode,
                                 operator.report,
                                 length=length, unknown=unknown)
                             written += 1

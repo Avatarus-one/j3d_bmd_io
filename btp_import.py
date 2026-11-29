@@ -124,7 +124,13 @@ def import_btp(context, owner, animation, filepath, report=None, name=None):
 
     for key in order:
         material, items = groups[key]
-        action = bpy.data.actions.new(f"{material.name}.{stem}.btp")
+        action = registry_data.material_action_for(owner, material, stem)
+        if action is None:
+            action = bpy.data.actions.new(f"{material.name}.{stem}.mat")
+        else:
+            # Re-import replaces this format only; other material formats in
+            # the shared action keep their curves.
+            bc.clear_material_curves(action, "BTP")
         animation_data = (material.animation_data
                           or material.animation_data_create())
         animation_data.action = action
@@ -137,7 +143,12 @@ def import_btp(context, owner, animation, filepath, report=None, name=None):
         action.use_fake_user = True
         action["bmd_duration"] = frame_end
         action["bmd_loop_mode"] = int(animation.loop_mode)
+        bc.set_format_action_prop(action, "BTP", "bmd_duration", frame_end)
+        bc.set_format_action_prop(action, "BTP", "bmd_loop_mode",
+                                  int(animation.loop_mode))
         action["bmd_source"] = os.path.abspath(filepath)
+        bc.set_format_action_prop(action, "BTP", "bmd_source",
+                                  os.path.abspath(filepath))
 
         entry = registry_data.register_btp_action(
             owner, material, action, stem, 0, frame_end, loop_name,
@@ -157,14 +168,17 @@ def import_btp(context, owner, animation, filepath, report=None, name=None):
     return None
 
 
-def _action_source(action):
+def _action_source(action, fmt="BTP"):
+    """Source file recorded for one material format of a shared action."""
     if action is None:
         return ""
-    source = action.get("bmd_source")
+    source = action.get(f"bmd_source_{str(fmt).lower()}") if fmt else None
+    if source is None:
+        source = action.get("bmd_source")
     return os.path.normcase(os.path.abspath(str(source))) if source else ""
 
 
-def already_imported(owner, filepath):
+def already_imported(owner, filepath, fmt="BTP"):
     """True when an action from this file is already present on the model."""
     source = os.path.normcase(os.path.abspath(filepath))
     stem = os.path.splitext(os.path.basename(filepath))[0].casefold()
@@ -173,18 +187,19 @@ def already_imported(owner, filepath):
         action = animation_data.action if animation_data is not None else None
         if action is None:
             continue
-        if _action_source(action) == source:
+        if _action_source(action, fmt) == source:
             return True
-        if (not action.get("bmd_source")
+        if (fmt == "BTP" and not action.get("bmd_source_btp")
+                and not action.get("bmd_source")
                 and action.name.casefold().startswith(stem)):
             return True
     registry = registry_data.registry_for(owner)
     if registry is not None:
         for entry in registry.animations:
             for track in entry.tracks:
-                if track.format != registry_data.FORMAT_BTP:
+                if track.format != fmt:
                     continue
                 action = registry_data._track_action(track)
-                if _action_source(action) == source:
+                if _action_source(action, fmt) == source:
                     return True
     return False
