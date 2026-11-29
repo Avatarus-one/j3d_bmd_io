@@ -47,6 +47,8 @@ BMD_MESH_KEYS = frozenset({
 # name mismatch also reveals a copy while still preserving duplicate internal
 # names on import (foo, foo.001, ...).
 MATERIAL_LAST_NAME_PROP = "bmd_last_name"
+# Original datablock name recorded on copies made for another model.
+MATERIAL_COPY_OF_PROP = "bmd_copy_of"
 
 
 def bmd_scale_value(obj):
@@ -828,19 +830,60 @@ RENDER_ITEMS = [
 ]
 
 BTP_TRACK_DESCRIPTION = "BTP animation: TEX1 texture index"
+BTP_SLOT_COUNT = 8
 
 MATERIAL_TRACK_ITEMS = [
     ("BTP", "Texture Index", BTP_TRACK_DESCRIPTION),
 ]
 
 
-def _material_btp_index_changed(self, context):
+def btp_index_prop(slot):
+    """Animated Texture Index property for a material texture slot."""
+    slot = max(0, min(BTP_SLOT_COUNT - 1, int(slot)))
+    return "btp_texture_index" if slot == 0 else f"btp_texture_index_{slot}"
+
+
+def btp_index_paths(slot):
+    """F-curve paths that animate the Texture Index of *slot*."""
+    slot = max(0, min(BTP_SLOT_COUNT - 1, int(slot)))
+    paths = [f"bmd.{btp_index_prop(slot)}"]
+    if slot == 0:
+        paths.append('["bmd_btp_index"]')
+    return paths
+
+
+def btp_curve_slot_from_path(path):
+    """Material texture slot animated by an F-curve path, or ``None``."""
+    if path in ("bmd.btp_texture_index", '["bmd_btp_index"]'):
+        return 0
+    if path.startswith("bmd.btp_texture_index_"):
+        suffix = path[len("bmd.btp_texture_index_"):]
+        if suffix.isdigit() and 0 <= int(suffix) < BTP_SLOT_COUNT:
+            return int(suffix)
+    return None
+
+
+def btp_curve_slots(action):
+    """Material texture slots animated by *action*'s BTP curves."""
+    slots = set()
+    try:
+        curves = list(action.fcurves)
+    except Exception:
+        return slots
+    for curve in curves:
+        slot = btp_curve_slot_from_path(curve.data_path)
+        if slot is not None:
+            slots.add(slot)
+    return slots
+
+
+def _material_btp_slot_changed(self, context, slot):
     material = self.id_data
     if material is None:
         return
     try:
         from . import btp_preview
-        value = int(self.btp_texture_index)
+        value = int(getattr(self, btp_index_prop(slot)))
         screen = getattr(context, "screen", None) if context is not None else None
         if getattr(screen, "is_animation_playing", False):
             # Playback writes this property from the animation system.  Swapping
@@ -848,8 +891,42 @@ def _material_btp_index_changed(self, context):
             # middle of the evaluation; the frame handler swaps it once instead.
             return
         if not btp_preview.updates_suppressed():
-            btp_preview.auto_key(material, value, context)
-        btp_preview.show_index(material, value)
+            btp_preview.auto_key(material, value, slot, context)
+            btp_preview.show_index(material, value, slot)
+    except Exception:
+        pass
+
+
+def _material_btp_index_changed(self, context):
+    _material_btp_slot_changed(self, context, 0)
+
+
+def _make_btp_index_update(slot):
+    def update(self, context):
+        _material_btp_slot_changed(self, context, slot)
+    return update
+
+
+def _material_track_tex_no_changed(self, context):
+    """Move the track's animation when its material slot is edited."""
+    material = self.id_data
+    if material is None:
+        return
+    try:
+        from . import btp_preview
+        if "bmd_prev_tex_no" not in self:
+            # Tracks from older files have no history; the first edit cannot
+            # know the previous slot, so remember the current one.
+            self["bmd_prev_tex_no"] = int(self.tex_no)
+            return
+        old = int(self["bmd_prev_tex_no"])
+        new = int(self.tex_no)
+        if old != new:
+            if not btp_preview.retarget_slot(material, old, new):
+                self["bmd_prev_tex_no"] = old
+                self.tex_no = old
+                return
+        self["bmd_prev_tex_no"] = int(self.tex_no)
     except Exception:
         pass
 
@@ -875,6 +952,10 @@ class BMDMaterialTrack(PropertyGroup):
     """One animatable material field shown in the Material Animation box."""
     type: EnumProperty(name="Track", items=MATERIAL_TRACK_ITEMS, default="BTP",
                        options=set())
+    tex_no: IntProperty(
+        name="Texture Slot", default=0, min=0, max=7,
+        description="Material texture slot (texNo) this BTP track drives",
+        update=_material_track_tex_no_changed, options=set())
 
 
 class BMDMaterialProps(PropertyGroup):
@@ -891,6 +972,27 @@ class BMDMaterialProps(PropertyGroup):
         name="Texture Index", default=0, min=0, max=65535,
         description=BTP_TRACK_DESCRIPTION,
         update=_material_btp_index_changed)
+    btp_texture_index_1: IntProperty(
+        name="Texture Index", default=0, min=0, max=65535,
+        description=BTP_TRACK_DESCRIPTION, update=_make_btp_index_update(1))
+    btp_texture_index_2: IntProperty(
+        name="Texture Index", default=0, min=0, max=65535,
+        description=BTP_TRACK_DESCRIPTION, update=_make_btp_index_update(2))
+    btp_texture_index_3: IntProperty(
+        name="Texture Index", default=0, min=0, max=65535,
+        description=BTP_TRACK_DESCRIPTION, update=_make_btp_index_update(3))
+    btp_texture_index_4: IntProperty(
+        name="Texture Index", default=0, min=0, max=65535,
+        description=BTP_TRACK_DESCRIPTION, update=_make_btp_index_update(4))
+    btp_texture_index_5: IntProperty(
+        name="Texture Index", default=0, min=0, max=65535,
+        description=BTP_TRACK_DESCRIPTION, update=_make_btp_index_update(5))
+    btp_texture_index_6: IntProperty(
+        name="Texture Index", default=0, min=0, max=65535,
+        description=BTP_TRACK_DESCRIPTION, update=_make_btp_index_update(6))
+    btp_texture_index_7: IntProperty(
+        name="Texture Index", default=0, min=0, max=65535,
+        description=BTP_TRACK_DESCRIPTION, update=_make_btp_index_update(7))
     tracks: CollectionProperty(type=BMDMaterialTrack)
 
 
@@ -904,18 +1006,25 @@ def material_track_types(material):
         return []
 
 
-def ensure_material_track(material, track_type="BTP"):
-    """Add the material animation track unless it is already there."""
+def ensure_material_track(material, track_type="BTP", tex_no=0):
+    """Add the material animation track unless that slot is already there."""
     if material is None:
         return False
     try:
         tracks = material.bmd.tracks
     except Exception:
         return False
-    if any(track.type == track_type for track in tracks):
+    tex_no = max(0, min(BTP_SLOT_COUNT - 1, int(tex_no)))
+    if track_type == "BTP":
+        if any(track.type == "BTP" and int(track.tex_no) == tex_no
+               for track in tracks):
+            return False
+    elif any(track.type == track_type for track in tracks):
         return False
     track = tracks.add()
     track.type = track_type
+    track.tex_no = tex_no
+    track["bmd_prev_tex_no"] = tex_no
     return True
 
 
@@ -1644,6 +1753,20 @@ def material_slot_users(owner, index):
                if index in material_texture_slots(material, owner, store=False))
 
 
+def _auto_slot_needed_by_name(owner, slot):
+    """True when a material on *owner* still names this auto-created slot."""
+    name = strip_blender_suffix(str(slot.name or ""))
+    if not name:
+        return False
+    for material in _sync_materials(owner):
+        if not is_bmd_material(material):
+            continue
+        for key in material_texture_keys(material):
+            if key and strip_blender_suffix(str(key)) == name:
+                return True
+    return False
+
+
 def prune_auto_texture_slots(owner):
     """Remove empty slots the add-on created for a material that is gone.
 
@@ -1661,6 +1784,8 @@ def prune_auto_texture_slots(owner):
         if not getattr(slot, "auto_created", False):
             continue
         if slot.image is not None or slot.key:
+            continue
+        if _auto_slot_needed_by_name(owner, slot):
             continue
         if material_slot_users(owner, index) > 0:
             continue

@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import os
 
+from . import blender_common as bc
 from .j3d import anim
 from .j3d import btp as btp_data
 
 
-def frames_from_action(action):
+def frames_from_action(action, tex_no=0):
     if action is None:
         return []
-    for path in ("bmd.btp_texture_index", '["bmd_btp_index"]'):
+    for path in bc.btp_index_paths(tex_no):
         fcurve = next((curve for curve in action.fcurves
                        if curve.data_path == path), None)
         if fcurve is not None:
@@ -39,16 +40,21 @@ def frames_from_action(action):
 
 
 def build_btp(entries, loop_mode="ONCE", length=None, unknown=None):
-    """Build a :class:`j3d.btp.Btp` from ``[(name, frames)]``."""
+    """Build a :class:`j3d.btp.Btp` from ``[(name, tex_no, frames)]``."""
     animation = btp_data.Btp()
     try:
         animation.loop_mode = anim.LOOP_NAMES.index(loop_mode)
     except ValueError:
         animation.loop_mode = anim.LOOP_ONCE
-    for name, frames in entries:
-        animation.entries.append(btp_data.BtpEntry(name, frames))
-    longest = max((len(frames) for _name, frames in entries), default=0)
-    total = sum(len(frames) for _name, frames in entries)
+    for item in entries:
+        if len(item) >= 3:
+            name, tex_no, frames = item[0], item[1], item[2]
+        else:
+            name, frames = item[0], item[1]
+            tex_no = 0
+        animation.entries.append(btp_data.BtpEntry(name, frames, tex_no))
+    longest = max((len(item[-1]) for item in entries), default=0)
+    total = sum(len(item[-1]) for item in entries)
     if length is None:
         length = btp_data.header_length(max(0, longest - 1),
                                         animation.loop_mode)
@@ -66,9 +72,15 @@ def export_btp(filepath, entries, loop_mode="ONCE", report=None,
                length=None, unknown=None):
     """Write one BTP file.  Returns the number of material entries."""
     clean = []
-    for name, frames in entries:
+    for item in entries:
+        if len(item) >= 3:
+            name, tex_no, frames = item[0], item[1], item[2]
+        else:
+            name, frames = item[0], item[1]
+            tex_no = 0
         if frames:
-            clean.append((str(name), [int(v) & 0xFFFF for v in frames]))
+            clean.append((str(name), int(tex_no) & 0xFF,
+                          [int(v) & 0xFFFF for v in frames]))
     if not clean:
         raise ValueError("A BTP file needs at least one material track")
     animation = build_btp(clean, loop_mode, length, unknown)

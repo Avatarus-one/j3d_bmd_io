@@ -2921,6 +2921,8 @@ _TRANSFER_TIMER = False
 _TRANSFER_QUEUE = []
 _ASSIGNMENT_CACHE = {}
 _ASSIGNMENT_CACHE_READY = False
+_UNDO_RESTORED = False
+_UNDO_CLEANUP_TIMER = False
 
 
 def _texcol_name(slot):
@@ -3143,6 +3145,7 @@ def _ensure_material_group(group, material, cache):
         cache[group] = group
         return group
     copy = group.copy()
+    copy.use_fake_user = True
     copy.name = _group_copy_name(group, material)
     _set_group_owner(copy, material.name)
     cache[group] = copy
@@ -3227,6 +3230,26 @@ def _retag_material_groups(material, old_name):
             retag(node.node_tree)
 
 
+def _is_material_animation_target(material):
+    """BMD material that can own texture slots and material animation."""
+    if material is None or material.library is not None:
+        return False
+    return bool(material.get("bmd_material")
+                or material.get("bmd_shader_active")
+                or material.get("bmd_simple")
+                or material.get("bmd_simple_textures"))
+
+
+def _is_material_copy(material, old_name):
+    """True when *material* looks like a copy of the datablock *old_name*."""
+    if not old_name:
+        return False
+    original = bpy.data.materials.get(old_name)
+    if original is not None and original is not material:
+        return True
+    return _owned_groups_shared(material)
+
+
 def ensure_material_isolation():
     """Keep material copies independent from each other.
 
@@ -3234,11 +3257,14 @@ def ensure_material_isolation():
     a name change means a copy or a manual rename.  A copy still references the
     original's shared generated groups; those are rebuilt as unique copies.  A
     rename of an already isolated material only moves its owner tags.
+
+    Texture Index tracks belong to the original.  A copied material loses its
+    track fields and action assignment; the shared action and its keys stay on
+    the original.
     """
     materials = [material for material in bpy.data.materials
-                 if material.library is None
-                 and (material.get("bmd_material")
-                      or material.get("bmd_shader_active"))]
+                 if _is_material_animation_target(material)]
+    changed = False
     for material in materials:
         first_seen, old_name = _track_material_rename(material)
         if first_seen:
@@ -3246,13 +3272,22 @@ def ensure_material_isolation():
                 # A copy from a file saved before names were tracked.
                 material["bmd_name"] = str(material.name)
                 isolate_material_groups(material)
+                changed = True
             continue
         if old_name is None:
             continue
+        if _is_material_copy(material, old_name):
+            from . import btp_preview
+            if btp_preview.has_animation(material):
+                btp_preview.strip_animation(material)
+                changed = True
         if _owned_groups_shared(material):
             isolate_material_groups(material)
+            changed = True
         else:
             _retag_material_groups(material, old_name)
+            changed = True
+    return changed
 
 
 def _mesh_bmd_owner(obj):
@@ -3514,8 +3549,7 @@ def ensure_owner_material_copies(owner):
             continue
         for slot in obj.material_slots:
             material = slot.material
-            if material is None or not (material.get("bmd_material")
-                                        or material.get("bmd_shader_active")):
+            if material is None or not _is_material_animation_target(material):
                 continue
             material_owners.setdefault(material, set()).add(obj_owner)
 
@@ -3523,17 +3557,13 @@ def ensure_owner_material_copies(owner):
     for mesh in bc.owner_meshes(owner):
         for slot in mesh.material_slots:
             material = slot.material
-            if material is None or not (material.get("bmd_material")
-                                        or material.get("bmd_shader_active")):
+            if material is None or not _is_material_animation_target(material):
                 continue
             if len(material_owners.get(material, ())) <= 1:
                 continue
             target = copies.get(material)
             if target is None:
-                target = material.copy()
-                target["bmd_name"] = str(target.name)
-                target[bc.MATERIAL_LAST_NAME_PROP] = str(target.name)
-                isolate_material_groups(target)
+                target = _make_assignment_copy(material, owner)
                 copies[material] = target
             slot.material = target
             bc.retarget_material_texture_slots(owner, target)
@@ -3577,6 +3607,267 @@ def _forget_transfer_prompt(owner, candidates):
     ]
 
 
+def _animation_home_owner(material, material_entries, active_owner):
+    """Owner that should keep the original material animation."""
+    owners = []
+    for _obj, _index, _slot, _material, owner in material_entries:
+        if owner not in owners:
+            owners.append(owner)
+
+    active_new = False
+    if _ASSIGNMENT_CACHE_READY:
+        for obj, index, _slot, _material, owner in material_entries:
+            if owner != active_owner:
+                continue
+            if _ASSIGNMENT_CACHE.get((obj.as_pointer(), index)) != material.as_pointer():
+                active_new = True
+                break
+
+    try:
+        from . import animation_registry
+    except Exception:
+        animation_registry = None
+
+    homes = []
+    if animation_registry is not None:
+        for owner in owners:
+            registry = animation_registry.registry_for(owner)
+            if registry is None:
+                continue
+            for entry in registry.animations:
+                for track in entry.tracks:
+                    if (track.format == animation_registry.FORMAT_BTP
+                            and track.target == material.name
+                            and animation_registry._track_has_keys(track)):
+                        homes.append(owner)
+                        break
+                if owner in homes:
+                    break
+
+    # A material just assigned to the active model must not keep the tracks
+    # there; the other model is the original.
+    if active_new:
+        homes = [owner for owner in homes if owner != active_owner] or homes
+    if homes:
+        return homes[0]
+    if active_new:
+        others = [owner for owner in owners if owner != active_owner]
+        if others:
+            return others[0]
+    if active_owner in owners:
+        return active_owner
+    return owners[0]
+
+
+def _make_assignment_copy(material, owner):
+    """Create the per-model copy used for an assignment."""
+    from . import btp_preview
+
+    target = material.copy()
+    target.use_fake_user = True
+    target["bmd_name"] = str(target.name)
+    target[bc.MATERIAL_LAST_NAME_PROP] = str(target.name)
+    target[bc.MATERIAL_COPY_OF_PROP] = str(material.name)
+    btp_preview.strip_animation(target)
+    isolate_material_groups(target)
+    bc.retarget_material_texture_slots(owner, target)
+    return target
+
+
+def _isolate_animated_materials(entries, active_owner):
+    """Split an animated material between models, keeping tracks on the home.
+
+    Meshes that share one armature are one owner, so they may keep the same
+    material.  Every other owner gets a copy without animation.
+    """
+    from . import btp_preview
+
+    by_material = {}
+    for entry in entries:
+        by_material.setdefault(entry[3], []).append(entry)
+
+    changed = False
+    for material, material_entries in by_material.items():
+        if not btp_preview.has_animation(material):
+            continue
+        owners = {entry[4] for entry in material_entries}
+        if len(owners) <= 1:
+            continue
+        home = _animation_home_owner(material, material_entries, active_owner)
+        copies = {}
+        for _obj, _index, slot, _material, owner in material_entries:
+            if owner == home:
+                if bc.retarget_material_texture_slots(owner, material):
+                    changed = True
+                continue
+            target = copies.get(owner)
+            if target is None:
+                target = _make_assignment_copy(material, owner)
+                copies[owner] = target
+                changed = True
+            if slot.material != target:
+                slot.material = target
+                changed = True
+            if bc.retarget_material_texture_slots(owner, target):
+                changed = True
+    return changed
+
+
+def _material_owner(material):
+    """BMD owner that currently uses *material*."""
+    if material is None:
+        return None
+    for obj in bpy.data.objects:
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        if any(slot.material is material for slot in obj.material_slots):
+            return _mesh_bmd_owner(obj)
+    return None
+
+
+def _copy_source_material(material):
+    name = material.get(bc.MATERIAL_COPY_OF_PROP)
+    if name:
+        original = bpy.data.materials.get(str(name))
+        if original is not None and original is not material:
+            return original
+    base = bc.strip_blender_suffix(material.name)
+    for candidate in bpy.data.materials:
+        if candidate is material:
+            continue
+        if bc.strip_blender_suffix(candidate.name) == base:
+            return candidate
+    return None
+
+
+def _copies_equivalent(owner, material, original):
+    """True when *material* can be replaced by *original* on *owner*."""
+    if not bc.material_slots_match_owner(owner, original):
+        return False
+    if bc.material_texture_slots(material) != bc.material_texture_slots(original):
+        return False
+    if bc.active_material_json(material) != bc.active_material_json(original):
+        return False
+    if bool(material.get("bmd_simple")) != bool(original.get("bmd_simple")):
+        return False
+    if material.use_backface_culling != original.use_backface_culling:
+        return False
+    try:
+        if material.bmd.render_mode != original.bmd.render_mode:
+            return False
+        if int(material.bmd.alpha_ref) != int(original.bmd.alpha_ref):
+            return False
+    except Exception:
+        pass
+
+    source_owner = _material_owner(original)
+    source_slots = bc.material_texture_slots(original)
+    for slot_index, target_index in enumerate(
+            bc.material_texture_slots(material)):
+        if target_index is None:
+            continue
+        if not (0 <= target_index < len(owner.bmd_texture_list)):
+            return False
+        target_slot = owner.bmd_texture_list[target_index]
+        if source_owner is not None:
+            source_index = source_slots[slot_index]
+            if source_index is None or not (
+                    0 <= source_index < len(source_owner.bmd_texture_list)):
+                return False
+            source_slot = source_owner.bmd_texture_list[source_index]
+            if bc.texture_slot_key(source_slot) != bc.texture_slot_key(
+                    target_slot):
+                return False
+            if source_slot.image is not None and target_slot.image is None:
+                return False
+    return True
+
+
+def _other_material_owner(material, owner):
+    """A BMD owner other than *owner* that uses *material*."""
+    if material is None:
+        return None
+    for obj in bpy.data.objects:
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        if not any(slot.material is material for slot in obj.material_slots):
+            continue
+        candidate = _mesh_bmd_owner(obj)
+        if candidate is not None and candidate is not owner:
+            return candidate
+    return None
+
+
+def _animation_keeps_copy(owner, material, original):
+    from . import btp_preview
+    # A copy the user animated must not be thrown away.
+    if btp_preview.has_animation(material):
+        return True
+    if not btp_preview.has_animation(original):
+        return False
+    # Animation belongs to the original model; another model keeps its copy.
+    return _other_material_owner(original, owner) is not None
+
+
+def _clear_material_context(material):
+    """Drop UI references to a material that is about to be removed."""
+    for screen in bpy.data.screens:
+        for area in screen.areas:
+            for space in area.spaces:
+                for attr in ("pin_id", "id"):
+                    try:
+                        if getattr(space, attr, None) is material:
+                            setattr(space, attr, None)
+                    except Exception:
+                        pass
+    try:
+        bpy.context.view_layer.update()
+    except Exception:
+        pass
+
+
+def restore_redundant_material_copy(owner_name, material_name):
+    """Replace a transferred assignment copy with the original material.
+
+    When the target model now has the same texture indices and no animation
+    conflict, the copy is no longer needed.  Returns True when the original
+    was restored.
+    """
+    owner = bpy.data.objects.get(owner_name)
+    material = bpy.data.materials.get(material_name)
+    if owner is None or material is None:
+        return False
+    original = _copy_source_material(material)
+    if original is None or original is material:
+        return False
+    if _animation_keeps_copy(owner, material, original):
+        return False
+    if not _copies_equivalent(owner, material, original):
+        return False
+
+    replaced = False
+    for mesh in bc.owner_meshes(owner):
+        for slot in mesh.material_slots:
+            if slot.material is material:
+                slot.material = original
+                replaced = True
+    if not replaced:
+        return False
+
+    still_used = any(
+        obj.type == "MESH" and any(slot.material is material
+                                   for slot in obj.material_slots)
+        for obj in bpy.data.objects)
+    if not still_used:
+        _clear_material_context(material)
+        # Deleting the datablock from this operator is not reliable: Blender
+        # can crash in its icon-preview job, and Undo may not restore the
+        # removed material.
+        material.use_fake_user = False
+        material["bmd_unused_copy"] = 1
+    return True
+
+
 def ensure_foreign_material_slots():
     """Retarget BMD materials assigned to a different model.
 
@@ -3585,10 +3876,15 @@ def ensure_foreign_material_slots():
     slots are added for the material's missing textures and its slots are
     pointed at the new owner.  If the same material is still used by another
     model, this slot gets an independent copy so neither model is changed.
-    The copy is made only for the active model; an unselected model is never
-    modified just because it happens to share the material.
+
+    Animated materials are split between models: the model that owns the
+    animation keeps the original, and every other model gets a copy without
+    tracks.  Meshes under one armature are one model, so they may keep sharing
+    the material when its textures fit that armature.
     """
-    global _ASSIGNMENT_CACHE_READY
+    global _ASSIGNMENT_CACHE_READY, _UNDO_RESTORED
+    suppress_prompts = _UNDO_RESTORED
+    _UNDO_RESTORED = False
     entries = []
     owners = {}
     owner_objects = set()
@@ -3601,8 +3897,7 @@ def ensure_foreign_material_slots():
         owner_objects.add(owner)
         for index, slot in enumerate(obj.material_slots):
             material = slot.material
-            if material is None or not (material.get("bmd_material")
-                                        or material.get("bmd_shader_active")):
+            if material is None or not _is_material_animation_target(material):
                 continue
             entries.append((obj, index, slot, material, owner))
             owners.setdefault(material, set()).add(owner)
@@ -3611,6 +3906,18 @@ def ensure_foreign_material_slots():
     all_owners = set(owner_objects)
     if active_owner is None and len(all_owners) == 1:
         active_owner = next(iter(all_owners))
+
+    # Split animated materials across models before texture retargeting.
+    known_materials = {entry[3] for entry in entries}
+    changed = _isolate_animated_materials(entries, active_owner)
+    entries = [(obj, index, slot, slot.material, owner)
+               for obj, index, slot, _material, owner in entries
+               if slot.material is not None]
+    owners = {}
+    for _obj, _index, _slot, material, owner in entries:
+        owners.setdefault(material, set()).add(owner)
+    new_materials = {material for material in
+                     {entry[3] for entry in entries} - known_materials}
 
     current_assignments = {}
     prompt_candidates = {}
@@ -3621,31 +3928,60 @@ def ensure_foreign_material_slots():
         was_new = _ASSIGNMENT_CACHE.get(slot_key) != material.as_pointer()
         if not _ASSIGNMENT_CACHE_READY or not was_new:
             continue
+        if suppress_prompts:
+            continue
         candidates = texture_transfer_candidates(owner, material)
         if candidates:
             _forget_transfer_prompt(owner, candidates)
             prompt_candidates[(owner, material)] = candidates
 
+    from . import btp_preview
+    animated_cache = {}
     copies = {}
     for _obj, _index, slot, material, owner in entries:
         if owner != active_owner:
             continue
-        if bc.material_slots_match_owner(owner, material):
+        shared = len(owners.get(material, ())) > 1
+        animated = animated_cache.get(material)
+        if animated is None:
+            animated = btp_preview.has_animation(material)
+            animated_cache[material] = animated
+        matched = bc.material_slots_match_owner(owner, material)
+        if matched and not (animated and shared):
             continue
         target = material
-        if len(owners.get(material, ())) > 1:
+        if shared:
             key = (material, owner)
             target = copies.get(key)
             if target is None:
-                target = material.copy()
-                target["bmd_name"] = str(target.name)
-                target[bc.MATERIAL_LAST_NAME_PROP] = str(target.name)
-                isolate_material_groups(target)
+                target = _make_assignment_copy(material, owner)
                 copies[key] = target
                 owners.setdefault(target, set()).add(owner)
+                new_materials.add(target)
+                changed = True
             if slot.material != target:
                 slot.material = target
-        bc.retarget_material_texture_slots(owner, target)
+                changed = True
+        if bc.retarget_material_texture_slots(owner, target):
+            changed = True
+
+    # Newly created copies with empty slots must offer the transfer dialog
+    # even when the assignment cache already contains the slot.
+    if not suppress_prompts:
+        for _obj, _index, _slot, material, owner in entries:
+            if owner != active_owner or material not in new_materials:
+                continue
+            if (owner, material) in prompt_candidates:
+                continue
+            candidates = texture_transfer_candidates(owner, material)
+            if candidates:
+                source_name = material.get(bc.MATERIAL_COPY_OF_PROP)
+                source = (bpy.data.materials.get(str(source_name))
+                          if source_name else None)
+                if source is not None and (owner, source) in prompt_candidates:
+                    continue
+                _forget_transfer_prompt(owner, candidates)
+                prompt_candidates[(owner, material)] = candidates
 
     for _obj, _index, slot, _material, _owner in entries:
         if slot.material is not None:
@@ -3664,8 +4000,10 @@ def ensure_foreign_material_slots():
     _ASSIGNMENT_CACHE.update(current_assignments)
     _ASSIGNMENT_CACHE_READY = True
 
-    for owner in owner_objects:
-        bc.prune_auto_texture_slots(owner)
+    if not suppress_prompts:
+        for owner in owner_objects:
+            bc.prune_auto_texture_slots(owner)
+    return changed
 
 
 @bpy.app.handlers.persistent
@@ -3673,6 +4011,7 @@ def _texture_recovery_handler(scene=None, depsgraph=None):
     """Follow slot assignments; preview image swaps are ignored."""
     if _RECOVERY_UPDATING or _UNDO_BUSY:
         return
+    undo_recovery = _UNDO_RESTORED
     ensure_material_isolation()
     ensure_foreign_material_slots()
     key_images = None
@@ -3705,18 +4044,40 @@ def _fill_assignment_cache():
 
 
 @bpy.app.handlers.persistent
+def _purge_unused_material_copies(*_args):
+    """Drop assignment copies left unused by a previous session."""
+    for material in list(bpy.data.materials):
+        if not material.get("bmd_unused_copy"):
+            continue
+        used = any(
+            obj.type == "MESH" and any(slot.material is material
+                                       for slot in obj.material_slots)
+            for obj in bpy.data.objects)
+        if used:
+            continue
+        try:
+            bpy.data.materials.remove(material)
+        except Exception:
+            pass
+
+
+@bpy.app.handlers.persistent
 def _reset_transfer_cache(*_args):
     global _ASSIGNMENT_CACHE_READY, _TRANSFER_PENDING, _TRANSFER_TIMER
+    global _UNDO_RESTORED
+    _cancel_undo_cleanup()
     _fill_assignment_cache()
     _TRANSFER_PROMPTS.clear()
     _TRANSFER_PENDING = None
     _TRANSFER_TIMER = False
     _TRANSFER_QUEUE.clear()
+    _UNDO_RESTORED = False
 
 
 @bpy.app.handlers.persistent
 def _undo_busy_pre(*_args):
     global _UNDO_BUSY, _ASSIGNMENT_CACHE_READY, _TRANSFER_PENDING, _TRANSFER_TIMER
+    _cancel_undo_cleanup()
     _UNDO_BUSY = True
     # Undo restores the scene; never open a texture-transfer dialog from the
     # restored state.  Treat the next update as a fresh scan only.
@@ -3728,19 +4089,94 @@ def _undo_busy_pre(*_args):
     _ASSIGNMENT_CACHE_READY = False
 
 
-@bpy.app.handlers.persistent
-def _undo_cleanup_auto_slots(*_args):
-    """Drop empty assignment slots that no material uses after undo/redo."""
-    global _UNDO_BUSY, _ASSIGNMENT_CACHE_READY
+def _cancel_undo_cleanup():
+    global _UNDO_CLEANUP_TIMER
     try:
+        if bpy.app.timers.is_registered(_run_undo_cleanup):
+            bpy.app.timers.unregister(_run_undo_cleanup)
+    except Exception:
+        pass
+    _UNDO_CLEANUP_TIMER = False
+
+
+def _tag_redraw_all():
+    """Refresh every editor after undo/redo changed material slots."""
+    try:
+        for window in bpy.context.window_manager.windows:
+            for area in window.screen.areas:
+                area.tag_redraw()
+    except Exception:
+        pass
+
+
+def _mark_unused_assignment_copies():
+    """Mark copies that no mesh slot uses anymore."""
+    used = set()
+    for obj in bpy.data.objects:
+        if obj.type != "MESH":
+            continue
+        for slot in obj.material_slots:
+            if slot.material is not None:
+                used.add(slot.material)
+    for material in bpy.data.materials:
+        if not material.get(bc.MATERIAL_COPY_OF_PROP):
+            continue
+        if material in used:
+            continue
+        material["bmd_unused_copy"] = 1
+
+
+def _run_undo_cleanup():
+    """Finish undo/redo after the step is fully restored.
+
+    Running data changes directly from ``undo_post`` crashed Blender, so the
+    recovery handler, slot prune and redraw happen from this timer.
+    """
+    global _UNDO_BUSY, _UNDO_CLEANUP_TIMER, _UNDO_RESTORED
+    _UNDO_CLEANUP_TIMER = False
+    try:
+        _fill_assignment_cache()
+        _UNDO_BUSY = False
+        # Consume the undo-recovery flag here, with the restored scene, instead
+        # of leaving it for the user's next material assignment.
+        try:
+            _texture_recovery_handler()
+        except Exception:
+            pass
+        _UNDO_RESTORED = False
+        try:
+            bpy.context.view_layer.update()
+        except Exception:
+            pass
+        # The restored materials are retargeted now, so auto-created slots that
+        # are not named by any material can be removed immediately.
         for owner in bpy.data.objects:
             if owner.type in {"ARMATURE", "MESH"}:
                 try:
                     bc.prune_auto_texture_slots(owner)
                 except Exception:
                     pass
+        _mark_unused_assignment_copies()
     finally:
-        _fill_assignment_cache()
+        _UNDO_BUSY = False
+        _UNDO_RESTORED = False
+        _tag_redraw_all()
+    return None
+
+
+@bpy.app.handlers.persistent
+def _undo_cleanup_auto_slots(*_args):
+    """Drop empty assignment slots that no material uses after undo/redo."""
+    global _UNDO_RESTORED, _UNDO_CLEANUP_TIMER
+    _UNDO_RESTORED = True
+    if _UNDO_CLEANUP_TIMER:
+        return
+    _UNDO_CLEANUP_TIMER = True
+    try:
+        bpy.app.timers.register(_run_undo_cleanup, first_interval=0.2)
+    except Exception:
+        _UNDO_CLEANUP_TIMER = False
+        global _UNDO_BUSY
         _UNDO_BUSY = False
 
 
@@ -3756,6 +4192,8 @@ def install_texture_recovery():
             handlers.append(_undo_cleanup_auto_slots)
     if _reset_transfer_cache not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_reset_transfer_cache)
+    if _purge_unused_material_copies not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_purge_unused_material_copies)
     _reset_transfer_cache()
     _RECOVERY_SIGNATURE.clear()
 
@@ -3772,6 +4210,9 @@ def uninstall_texture_recovery():
             handlers.remove(_undo_cleanup_auto_slots)
     if _reset_transfer_cache in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_reset_transfer_cache)
+    if _purge_unused_material_copies in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_purge_unused_material_copies)
+    _cancel_undo_cleanup()
     _RECOVERY_SIGNATURE.clear()
 
 

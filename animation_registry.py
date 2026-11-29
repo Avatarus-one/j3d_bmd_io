@@ -418,9 +418,7 @@ def _has_btp_action(action):
     if action is None:
         return False
     try:
-        return any(curve.data_path in ("bmd.btp_texture_index",
-                                       '["bmd_btp_index"]')
-                   for curve in action.fcurves)
+        return bool(bc.btp_curve_slots(action))
     except Exception:
         return False
 
@@ -746,6 +744,7 @@ def activate_animation(context, owner, entry):
 
     _LAST_SYNC = None
     migrate_registry(owner)
+    repair_registry_targets(owner)
     registry = registry_for(owner)
 
     reset_to_rest(context, owner)
@@ -754,7 +753,29 @@ def activate_animation(context, owner, entry):
         _prune_tracks(entry, registry, owner)
 
     for track in entry.tracks:
+        if track.format == FORMAT_BTP:
+            try:
+                from . import btp_preview
+                material = bpy.data.materials.get(track.target)
+                action = _track_action(track)
+                slots = bc.btp_curve_slots(action) if action else {0}
+                if material is not None:
+                    for tex_no in slots:
+                        btp_preview.prepare_preview(
+                            material, owner, None, tex_no)
+            except Exception:
+                pass
         _assign_track(owner, track)
+
+    # The material track list mirrors every slot animated by its actions.
+    try:
+        from . import btp_preview
+        for mesh in _owner_meshes(owner):
+            for slot in mesh.material_slots:
+                if slot.material is not None:
+                    btp_preview.sync_material_track_fields(slot.material)
+    except Exception:
+        pass
 
     _apply_range(context, entry)
     _apply_loop_mode(entry)
@@ -1297,6 +1318,8 @@ def scan_actions(context, owner, select=True):
     if registry is None:
         return 0
 
+    repair_registry_targets(owner)
+
     _LAST_SYNC = None
     migrate_registry(owner)
     ensure_default_animation(context, owner, select=False)
@@ -1379,6 +1402,9 @@ def scan_actions(context, owner, select=True):
         try:
             from . import btp_preview
             btp_preview.set_step_interpolation(action)
+            material = bpy.data.materials.get(target)
+            if material is not None:
+                btp_preview.sync_material_track_fields(material)
         except Exception:
             pass
         count += 1
@@ -1448,6 +1474,114 @@ def _tag_redraw():
 # Lazy track attachment
 # ---------------------------------------------------------------------------
 
+def _match_registry_item(name, items, properties=()):
+    """Find an owner object/material whose base name matches *name*."""
+    base = bc.strip_blender_suffix(str(name))
+    for item in items:
+        names = [item.name]
+        names.extend(str(item.get(prop) or "") for prop in properties)
+        if any(candidate and bc.strip_blender_suffix(candidate) == base
+               for candidate in names):
+            return item
+    return None
+
+
+def _copy_registry_actions(registry, owner):
+    """Give a duplicated registry its own action datablocks."""
+    copies = {}
+    for entry in registry.animations:
+        for track in entry.tracks:
+            old = _track_action(track)
+            if old is None:
+                continue
+            key = old.as_pointer()
+            new = copies.get(key)
+            if new is None:
+                new = old.copy()
+                new.use_fake_user = True
+                new.name = _unique_action_name(entry.name, track.format, new)
+                for meta in ("j3d_owner", "j3d_mesh", "j3d_material",
+                             "j3d_animation_name"):
+                    if meta in new:
+                        del new[meta]
+                copies[key] = new
+            _tag_action(new, track.format, track.target, entry.name)
+            track.action_name = new.name
+            action_owner = _format_owner(track.format, track.target)
+            animation_data = (getattr(action_owner, "animation_data", None)
+                              if action_owner is not None else None)
+            if animation_data is not None and animation_data.action is old:
+                try:
+                    animation_data.action = new
+                except Exception:
+                    pass
+    return bool(copies)
+
+
+def repair_registry_targets(owner):
+    """Retarget tracks copied with a duplicated armature/mesh.
+
+    Blender copies the registry and its track target names, but the duplicated
+    objects and materials get ``.001`` names.  Without this pass activating a
+    clip on the copy would assign actions to the original objects.  The copied
+    registry also gets its own action datablocks so editing one model does not
+    change the other.
+    """
+    registry = registry_for(owner)
+    if registry is None:
+        return False
+
+    meshes = _owner_meshes(owner)
+    mesh_names = {mesh.name for mesh in meshes}
+    materials = []
+    seen = set()
+    for mesh in meshes:
+        for slot in mesh.material_slots:
+            material = slot.material
+            if material is None or material.name in seen:
+                continue
+            seen.add(material.name)
+            materials.append(material)
+
+    changed = False
+    copied = False
+    for entry in registry.animations:
+        for track in entry.tracks:
+            if track.format == FORMAT_BCK:
+                if owner.type == "ARMATURE" and track.target != owner.name:
+                    original = bpy.data.objects.get(track.target)
+                    if original is not None and original is not owner:
+                        copied = True
+                    track.target = owner.name
+                    changed = True
+            elif track.format == FORMAT_BLK:
+                if not meshes or track.target in mesh_names:
+                    continue
+                original = bpy.data.objects.get(track.target)
+                if original is not None and original not in meshes:
+                    copied = True
+                target = _match_registry_item(track.target, meshes)
+                if target is None and len(meshes) == 1:
+                    target = meshes[0]
+                if target is not None:
+                    track.target = target.name
+                    changed = True
+            elif track.format == FORMAT_BTP:
+                if track.target in seen:
+                    continue
+                original = bpy.data.materials.get(track.target)
+                if original is not None and original not in materials:
+                    copied = True
+                target = _match_registry_item(
+                    track.target, materials, properties=("bmd_name",))
+                if target is not None:
+                    track.target = target.name
+                    changed = True
+    if copied:
+        _copy_registry_actions(registry, owner)
+    return changed
+
+
 def _attach_active_actions(entry, owner, registry):
     changed = False
 
@@ -1480,6 +1614,8 @@ def _attach_active_actions(entry, owner, registry):
                 try:
                     from . import btp_preview
                     btp_preview.set_step_interpolation(action)
+                    if action_owner is not None:
+                        btp_preview.sync_material_track_fields(action_owner)
                 except Exception:
                     pass
 
@@ -1500,6 +1636,9 @@ def _sync_active_entry():
     if registry is None:
         _LAST_SYNC = None
         return None
+
+    if repair_registry_targets(owner):
+        _tag_redraw()
 
     if not registry.animations:
         if ensure_default_animation(context, owner, select=False) is None:

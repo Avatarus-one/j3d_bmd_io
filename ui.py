@@ -13,7 +13,7 @@ import os
 import bpy
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty,
                        IntProperty, PointerProperty, StringProperty)
-from bpy.types import Operator, Panel, PropertyGroup, UIList
+from bpy.types import Menu, Operator, Panel, PropertyGroup, UIList
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 from . import blender_common as bc
@@ -125,31 +125,133 @@ def _texture_index_cell(row):
     return cell
 
 
+def _btp_slot_texture(material, owner, slot):
+    """BMD texture index/image bound to a material texture slot."""
+    slot = int(slot)
+    slots = bc.material_texture_slots(material, owner)
+    index = slots[slot] if 0 <= slot < len(slots) else None
+    image = None
+    if (index is not None and owner is not None
+            and 0 <= index < len(owner.bmd_texture_list)):
+        image = owner.bmd_texture_list[index].image
+    return index, image
+
+
+def _btp_texture_name(owner, index):
+    if owner is None or index is None:
+        return ""
+    index = int(index)
+    if not (0 <= index < len(owner.bmd_texture_list)):
+        return ""
+    slot = owner.bmd_texture_list[index]
+    return slot.name or bc.texture_slot_key(slot) or (
+        slot.image.name if slot.image is not None else "")
+
+
+def _btp_texture_label(owner, index):
+    index = int(index)
+    name = _btp_texture_name(owner, index)
+    return f"{index:02d} · {name}" if name else f"{index:02d}"
+
+
+def _btp_available_slots(material, owner):
+    """Material texture slots that actually reference a BMD texture."""
+    slots = bc.material_texture_slots(material, owner)
+    result = []
+    for slot, index in enumerate(slots):
+        if index is None:
+            continue
+        if owner is not None and not (0 <= index < len(owner.bmd_texture_list)):
+            continue
+        result.append(slot)
+    return result
+
+
+def _btp_slot_valid(material, owner, tex_no):
+    return int(tex_no) in _btp_available_slots(material, owner)
+
+
+def _btp_slot_label(material, owner, slot):
+    index, _image = _btp_slot_texture(material, owner, slot)
+    if index is None:
+        return f"[{int(slot)}] (empty)"
+    name = _btp_texture_name(owner, index)
+    return (f"[{int(slot)}] {index:02d} · {name}" if name
+            else f"[{int(slot)}] {index:02d}")
+
+
+def _btp_texture_operator(layout, operator_id, text, image, **props):
+    icon_value = _preview_icon(image) if image is not None else 0
+    if icon_value:
+        op = layout.operator(operator_id, text=text, icon_value=icon_value)
+    else:
+        op = layout.operator(operator_id, text=text, icon="TEXTURE")
+    for name, value in props.items():
+        setattr(op, name, value)
+    return op
+
+
+def _btp_menu(layout, menu_id, text, image, alert=False):
+    if alert:
+        return layout.menu(menu_id, text=text, icon="ERROR")
+    icon_value = _preview_icon(image) if image is not None else 0
+    if icon_value:
+        return layout.menu(menu_id, text=text, icon_value=icon_value)
+    return layout.menu(menu_id, text=text, icon="TEXTURE")
+
+
 def _draw_btp_box(layout, mat, owner):
     box = layout.box()
     box.label(text="Material Animation", icon="ANIM")
     tracks = mat.bmd.tracks
+    owner_name = owner.name if owner is not None else ""
     for index, track in enumerate(tracks):
         row = box.row(align=True)
         if track.type == "BTP":
-            row.label(text="Texture Index")
-            row.prop(mat.bmd, "btp_texture_index", text="")
+            tex_no = int(track.tex_no)
+            value = int(getattr(mat.bmd, bc.btp_index_prop(tex_no)))
+            missing = not _btp_slot_valid(mat, owner, tex_no)
+            type_label = next(
+                (label for identifier, label, _description
+                 in bc.MATERIAL_TRACK_ITEMS if identifier == track.type),
+                track.type)
+            row.label(text=type_label)
+            row.alert = missing
+            _index, slot_image = _btp_slot_texture(mat, owner, tex_no)
+            slot_label = (f"[{tex_no}] (missing)" if missing
+                          else _btp_slot_label(mat, owner, tex_no))
+            _btp_menu(row, BTP_SLOT_MENUS[tex_no].__name__,
+                      slot_label, slot_image, alert=missing)
+            row.alert = False
+            row.separator(factor=2.0)
+            image = None
+            if owner is not None and 0 <= value < len(owner.bmd_texture_list):
+                image = owner.bmd_texture_list[value].image
+            _btp_menu(row, BTP_TEXTURE_MENUS[tex_no].__name__,
+                      _btp_texture_label(owner, value), image)
         else:
             row.label(text=track.type)
         refresh = row.operator("bmd.material_track_refresh", text="",
                                icon="FILE_REFRESH")
         refresh.index = index
         refresh.material_name = mat.name
-        refresh.owner_name = owner.name if owner is not None else ""
+        refresh.owner_name = owner_name
         op = row.operator("bmd.material_track_remove", text="", icon="X")
         op.index = index
         op.material_name = mat.name
-    if len(tracks) < len(bc.MATERIAL_TRACK_ITEMS):
-        box.operator_context = "INVOKE_DEFAULT"
-        add = box.operator("bmd.material_track_menu", text="Add Track",
-                           icon="ADD")
-        add.material_name = mat.name
-        add.owner_name = owner.name if owner is not None else ""
+    used_slots = {int(track.tex_no) for track in tracks if track.type == "BTP"}
+    texture_slots = _btp_available_slots(mat, owner)
+    if texture_slots:
+        btp_available = any(slot not in used_slots for slot in texture_slots)
+    else:
+        btp_available = False
+    can_add = any(
+        (item[0] == "BTP" and btp_available)
+        or (item[0] != "BTP"
+            and not any(track.type == item[0] for track in tracks))
+        for item in bc.MATERIAL_TRACK_ITEMS)
+    if can_add:
+        box.menu("BMD_MT_btp_add_track", text="Add Track", icon="ADD")
 
 
 def _draw_bmd_prop(layout, data, prop, label, factor=0.42, alert=False):
@@ -1428,12 +1530,13 @@ def _run_material_track_add(operator, context, track_type):
                 if operator.material_name else context.material)
     if material is None:
         return {"CANCELLED"}
-    bc.ensure_material_track(material, track_type)
+    tex_no = int(getattr(operator, "tex_no", 0) or 0)
+    bc.ensure_material_track(material, track_type, tex_no)
     owner = (bpy.data.objects.get(operator.owner_name)
              if operator.owner_name else _texture_owner(context))
     if track_type == "BTP" and owner is not None:
         # Build the BTP texture mapping as soon as the field is added.
-        btp_preview.prepare_preview(material, owner)
+        btp_preview.prepare_preview(material, owner, None, tex_no)
     return {"FINISHED"}
 
 
@@ -1449,6 +1552,7 @@ def _make_track_operator(track_type, label, description):
 
         material_name: StringProperty(options={"HIDDEN"})
         owner_name: StringProperty(options={"HIDDEN"})
+        tex_no: IntProperty(default=0, min=0, max=7)
 
         def execute(self, context):
             return _run_material_track_add(self, context, track_type)
@@ -1472,42 +1576,206 @@ class BMD_OT_material_track_add(Operator):
                              default="BTP")
     material_name: StringProperty(options={"HIDDEN"})
     owner_name: StringProperty(options={"HIDDEN"})
+    tex_no: IntProperty(name="Texture Slot", default=0, min=0, max=7)
 
     def execute(self, context):
         return _run_material_track_add(self, context, self.track_type)
 
 
-class BMD_OT_material_track_menu(Operator):
-    bl_idname = "bmd.material_track_menu"
-    bl_label = "Add Material Track"
-    bl_description = "Add an animatable field to the Material Animation list"
-    bl_options = {"INTERNAL"}
+class BMD_MT_btp_add_slots(Menu):
+    bl_label = "Texture Index"
+
+    def draw(self, context):
+        material = _active_material(context)
+        owner = _texture_owner(context)
+        if material is None:
+            self.layout.label(text="No material")
+            return
+        used = {int(track.tex_no) for track in material.bmd.tracks
+                if track.type == "BTP"}
+        items = [slot for slot in _btp_available_slots(material, owner)
+                 if slot not in used]
+        if not items:
+            self.layout.label(text="No material textures left to animate")
+            return
+        owner_name = owner.name if owner is not None else ""
+        for slot in items:
+            _slot_index, image = _btp_slot_texture(material, owner, slot)
+            _btp_texture_operator(
+                self.layout, "bmd.material_track_add",
+                _btp_slot_label(material, owner, slot), image,
+                track_type="BTP", tex_no=slot,
+                material_name=material.name, owner_name=owner_name)
+
+
+class BMD_MT_btp_add_track(Menu):
+    bl_label = "Add Track"
+
+    def draw(self, context):
+        material = _active_material(context)
+        owner = _texture_owner(context)
+        if material is None:
+            self.layout.label(text="No material")
+            return
+        used = {int(track.tex_no) for track in material.bmd.tracks
+                if track.type == "BTP"}
+        owner_name = owner.name if owner is not None else ""
+        added = False
+        for track_type, label, _description in bc.MATERIAL_TRACK_ITEMS:
+            if track_type == "BTP":
+                if not any(slot not in used
+                           for slot in _btp_available_slots(material, owner)):
+                    continue
+                # Slot selection lives in a submenu, so more material
+                # animation types can be added next to it later.
+                self.layout.menu("BMD_MT_btp_add_slots", text=label)
+                added = True
+                continue
+            operator_id = f"bmd.material_track_add_{track_type.lower()}"
+            op = self.layout.operator(operator_id, text=label)
+            op.material_name = material.name
+            op.owner_name = owner_name
+            op.tex_no = 0
+            added = True
+        if not added:
+            self.layout.label(text="No available material tracks")
+
+
+def _make_btp_slot_menu(from_tex_no):
+    from_tex_no = max(0, min(bc.BTP_SLOT_COUNT - 1, int(from_tex_no)))
+    class_name = f"BMD_MT_btp_slot_{from_tex_no}"
+
+    class _SlotMenu(Menu):
+        bl_label = "Texture Slot"
+
+        def draw(self, context):
+            material = _active_material(context)
+            owner = _texture_owner(context)
+            if material is None:
+                self.layout.label(text="No material")
+                return
+            slots = _btp_available_slots(material, owner)
+            if from_tex_no not in slots:
+                alert = self.layout.column()
+                alert.alert = True
+                alert.label(text=f"[{from_tex_no}] (missing)  (current)")
+            used = {int(track.tex_no) for track in material.bmd.tracks
+                    if track.type == "BTP"}
+            for candidate in slots:
+                label = _btp_slot_label(material, owner, candidate)
+                if candidate == from_tex_no:
+                    self.layout.label(text=f"{label}  (current)")
+                    continue
+                if candidate in used:
+                    self.layout.label(text=f"{label}  (used)")
+                    continue
+                _slot_index, image = _btp_slot_texture(
+                    material, owner, candidate)
+                _btp_texture_operator(
+                    self.layout, "bmd.btp_track_set_slot", label, image,
+                    material_name=material.name,
+                    from_tex_no=from_tex_no, tex_no=candidate)
+
+    _SlotMenu.__name__ = class_name
+    _SlotMenu.__qualname__ = class_name
+    return _SlotMenu
+
+
+def _make_btp_texture_menu(tex_no):
+    tex_no = max(0, min(bc.BTP_SLOT_COUNT - 1, int(tex_no)))
+    class_name = f"BMD_MT_btp_texture_{tex_no}"
+
+    class _TextureMenu(Menu):
+        bl_label = "Texture Index"
+
+        def draw(self, context):
+            material = _active_material(context)
+            owner = _texture_owner(context)
+            if material is None or owner is None:
+                self.layout.label(text="No BMD texture list")
+                return
+            items = list(enumerate(owner.bmd_texture_list))
+            if not items:
+                self.layout.label(text="The model has no textures")
+                return
+            for index, texture_slot in items:
+                image = texture_slot.image
+                _btp_texture_operator(
+                    self.layout, "bmd.btp_set_index",
+                    _btp_texture_label(owner, index), image,
+                    material_name=material.name, owner_name=owner.name,
+                    tex_no=tex_no, value=int(index))
+
+    _TextureMenu.__name__ = class_name
+    _TextureMenu.__qualname__ = class_name
+    return _TextureMenu
+
+
+BTP_SLOT_MENUS = tuple(_make_btp_slot_menu(i)
+                       for i in range(bc.BTP_SLOT_COUNT))
+BTP_TEXTURE_MENUS = tuple(_make_btp_texture_menu(i)
+                          for i in range(bc.BTP_SLOT_COUNT))
+
+
+class BMD_OT_btp_track_set_slot(Operator):
+    bl_idname = "bmd.btp_track_set_slot"
+    bl_label = "Move BTP Track"
+    bl_description = "Move this track to another material texture slot"
+    bl_options = {"REGISTER", "UNDO"}
 
     material_name: StringProperty(options={"HIDDEN"})
-    owner_name: StringProperty(options={"HIDDEN"})
+    from_tex_no: IntProperty(default=0, min=0, max=7)
+    tex_no: IntProperty(default=0, min=0, max=7)
 
-    def invoke(self, context, event):
+    def execute(self, context):
         material = (bpy.data.materials.get(self.material_name)
                     if self.material_name else context.material)
         if material is None:
             return {"CANCELLED"}
-        existing = set(bc.material_track_types(material))
-        items = [(operator, item) for operator, item
-                 in zip(TRACK_ADD_OPERATORS, bc.MATERIAL_TRACK_ITEMS)
-                 if item[0] not in existing]
-        if not items:
-            self.report({"INFO"}, "All material tracks are already added")
-            return {"CANCELLED"}
+        for track in material.bmd.tracks:
+            if (track.type == "BTP"
+                    and int(track.tex_no) == int(self.from_tex_no)):
+                old = int(track.tex_no)
+                new = int(self.tex_no)
+                if old == new:
+                    return {"FINISHED"}
+                track["bmd_prev_tex_no"] = old
+                track.tex_no = new
+                if int(track.tex_no) != new:
+                    self.report(
+                        {"WARNING"},
+                        "Cannot move the track: the target slot already "
+                        "has animation")
+                return {"FINISHED"}
+        return {"CANCELLED"}
+
+
+class BMD_OT_btp_set_index(Operator):
+    bl_idname = "bmd.btp_set_index"
+    bl_label = "Set BTP Texture"
+    bl_description = "Set this BTP texture index at the current frame"
+    bl_options = {"UNDO"}
+
+    material_name: StringProperty(options={"HIDDEN"})
+    owner_name: StringProperty(options={"HIDDEN"})
+    tex_no: IntProperty(default=0, min=0, max=7)
+    value: IntProperty(default=0, min=0, max=65535)
+
+    def execute(self, context):
+        from . import btp_preview
+        material = (bpy.data.materials.get(self.material_name)
+                    if self.material_name else context.material)
         owner = (bpy.data.objects.get(self.owner_name)
                  if self.owner_name else _texture_owner(context))
-
-        def draw(menu, _context):
-            for operator, (_track_type, label, _description) in items:
-                item = menu.layout.operator(operator.bl_idname, text=label)
-                item.material_name = material.name
-                item.owner_name = owner.name if owner is not None else ""
-
-        context.window_manager.popup_menu(draw, title="Add Track", icon="ADD")
+        if material is None:
+            return {"CANCELLED"}
+        tex_no = max(0, min(bc.BTP_SLOT_COUNT - 1, int(self.tex_no)))
+        if owner is not None:
+            btp_preview.prepare_preview(material, owner, None, tex_no)
+        try:
+            setattr(material.bmd, bc.btp_index_prop(tex_no), int(self.value))
+        except Exception:
+            return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -1532,10 +1800,12 @@ class BMD_OT_material_track_refresh(Operator):
             return {"CANCELLED"}
         tracks = material.bmd.tracks
         track_type = "BTP"
+        tex_no = 0
         if 0 <= self.index < len(tracks):
             track_type = tracks[self.index].type
+            tex_no = int(tracks[self.index].tex_no)
         if track_type == "BTP" and owner is not None:
-            btp_preview.prepare_preview(material, owner)
+            btp_preview.prepare_preview(material, owner, None, tex_no)
         return {"FINISHED"}
 
 
@@ -1554,8 +1824,29 @@ class BMD_OT_material_track_remove(Operator):
         if material is None:
             return {"CANCELLED"}
         tracks = material.bmd.tracks
-        if 0 <= self.index < len(tracks):
-            tracks.remove(self.index)
+        if not (0 <= self.index < len(tracks)):
+            return {"CANCELLED"}
+        track = tracks[self.index]
+        track_type = track.type
+        tex_no = int(track.tex_no) if track_type == "BTP" else 0
+        # Remove the field first so the frame handler cannot put the BTP
+        # texture back while the keys are being deleted.
+        tracks.remove(self.index)
+        if track_type == "BTP":
+            from . import animation_registry, btp_preview
+            btp_preview.remove_slot_keys(material, tex_no)
+            # Drop animation tracks that no longer have any BTP keys.
+            owner = btp_preview._owner_for_material(material, context)
+            registry = (animation_registry.registry_for(owner)
+                        if owner is not None else None)
+            if registry is not None:
+                for entry in registry.animations:
+                    animation_registry._prune_tracks(entry, registry, owner)
+            if not any(track.type == "BTP" for track in tracks):
+                # Nothing left to preview: stop the frame handler from touching
+                # this material's texture nodes.
+                material.pop(btp_preview.SLOT_PROP, None)
+                material.pop(btp_preview.OWNER_PROP, None)
         return {"FINISHED"}
 
 
@@ -1585,12 +1876,12 @@ class BMD_OT_btp_insert_key(Operator):
             value = 0
 
         if owner is not None:
-            btp_preview.prepare_preview(material, owner)
+            btp_preview.prepare_preview(material, owner, None, 0)
         animation_data = material.animation_data
         if animation_data is not None and animation_data.action is not None:
             btp_preview.migrate_action(animation_data.action)
 
-        btp_preview.set_field(material, value)
+        btp_preview.set_field(material, value, 0)
         material.keyframe_insert(data_path="bmd.btp_texture_index",
                                  frame=context.scene.frame_current)
         animation_data = material.animation_data
@@ -1685,10 +1976,15 @@ class BMD_OT_material_transfer_textures(Operator):
             })
         count = blender_mat.apply_texture_transfer(
             self.owner_name, self.material_name, selected)
+        restored = blender_mat.restore_redundant_material_copy(
+            self.owner_name, self.material_name)
         if count:
             self.report({"INFO"}, f"Transferred {count} texture(s)")
         else:
             self.report({"WARNING"}, "No textures were transferred")
+        if restored:
+            self.report({"INFO"},
+                        "Textures now match: restored the original material")
         blender_mat.prompt_next_transfer()
         return {"FINISHED"}
 
@@ -1723,9 +2019,14 @@ CLASSES = (
     BMD_OT_material_shader_apply,
     BMD_OT_material_shader_export,
     *CREATE_OPERATORS,
-    BMD_OT_material_track_menu,
+    BMD_MT_btp_add_track,
+    BMD_MT_btp_add_slots,
+    *BTP_SLOT_MENUS,
+    *BTP_TEXTURE_MENUS,
     BMD_OT_material_track_add,
     *TRACK_ADD_OPERATORS,
+    BMD_OT_btp_track_set_slot,
+    BMD_OT_btp_set_index,
     BMD_OT_material_track_refresh,
     BMD_OT_material_track_remove,
     BMD_OT_btp_insert_key,

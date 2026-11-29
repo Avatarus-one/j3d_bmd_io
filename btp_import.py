@@ -68,16 +68,16 @@ def find_compatible_owner(context, animations):
     return None
 
 
-def _assign_frames(material, frames, action):
-    """Animate the material's BTP texture index."""
-    btp_preview.set_field(material, frames[0])
-    material.keyframe_insert(data_path="bmd.btp_texture_index", frame=0)
+def _assign_frames(material, frames, action, tex_no=0):
+    """Animate the material's BTP texture index for one texture slot."""
+    path = f"bmd.{bc.btp_index_prop(tex_no)}"
+    btp_preview.set_field(material, frames[0], tex_no)
+    material.keyframe_insert(data_path=path, frame=0)
     previous = frames[0]
     for frame, index in enumerate(frames[1:], 1):
         if index != previous:
-            btp_preview.set_field(material, index)
-            material.keyframe_insert(data_path="bmd.btp_texture_index",
-                                     frame=frame)
+            btp_preview.set_field(material, index, tex_no)
+            material.keyframe_insert(data_path=path, frame=frame)
             previous = index
     for fcurve in action.fcurves:
         for point in fcurve.keyframe_points:
@@ -102,6 +102,10 @@ def import_btp(context, owner, animation, filepath, report=None, name=None):
     last_entry_name = None
     imported = 0
 
+    # A material can have one BTP entry per texture slot; all of them must live
+    # in the same action so the slots animate together.
+    groups = {}
+    order = []
     for item in animation.entries:
         material = available.get(item.name)
         if material is None:
@@ -112,20 +116,28 @@ def import_btp(context, owner, animation, filepath, report=None, name=None):
         frames = list(item.frames)
         if not frames:
             continue
+        key = material.name
+        if key not in groups:
+            groups[key] = (material, [])
+            order.append(key)
+        groups[key][1].append((int(item.tex_no) & 0xFF, frames))
 
+    for key in order:
+        material, items = groups[key]
         action = bpy.data.actions.new(f"{material.name}.{stem}.btp")
         animation_data = (material.animation_data
                           or material.animation_data_create())
         animation_data.action = action
-        _assign_frames(material, frames, action)
+        for tex_no, frames in items:
+            _assign_frames(material, frames, action, tex_no)
+            # Only materials animated by this BTP get the Texture Index field.
+            bc.ensure_material_track(material, "BTP", tex_no)
+            btp_preview.prepare_preview(material, owner, frames, tex_no)
+            btp_preview.set_field(material, frames[0], tex_no)
         action.use_fake_user = True
         action["bmd_duration"] = frame_end
         action["bmd_loop_mode"] = int(animation.loop_mode)
         action["bmd_source"] = os.path.abspath(filepath)
-        # Only materials animated by this BTP get the Texture Index field.
-        bc.ensure_material_track(material, "BTP")
-        btp_preview.prepare_preview(material, owner, frames)
-        btp_preview.set_field(material, frames[0])
 
         entry = registry_data.register_btp_action(
             owner, material, action, stem, 0, frame_end, loop_name,
@@ -133,7 +145,7 @@ def import_btp(context, owner, animation, filepath, report=None, name=None):
         if entry is not None:
             last_entry = entry
             last_entry_name = entry.name
-            imported += 1
+            imported += len(items)
 
     if imported:
         registry = registry_data.registry_for(owner)

@@ -43,26 +43,45 @@ def updates_suppressed():
     return _SUPPRESS > 0
 
 
-def set_field(material, value):
+def set_field(material, value, tex_no=0):
     """Set the Texture Index without triggering automatic key insertion."""
     if material is None:
         return
     begin_update()
     try:
-        material.bmd.btp_texture_index = int(value)
+        setattr(material.bmd, bc.btp_index_prop(tex_no), int(value))
     except Exception:
         pass
     finally:
         end_update()
 
 
-def default_index(material):
+def default_index(material, tex_no=0):
+    return slot_base(material, tex_no)
+
+
+def slot_base(material, tex_no=0):
+    """Texture index the slot shows outside the BTP animation."""
     if material is None:
         return 0
-    try:
-        return int(material.get(BASE_PROP, 0))
-    except (TypeError, ValueError):
-        return 0
+    tex_no = int(tex_no)
+    # The material's own texture slot is authoritative: it may have been
+    # changed since the BTP track was created.
+    slots = bc.material_texture_slots(material)
+    if 0 <= tex_no < len(slots) and slots[tex_no] is not None:
+        return int(slots[tex_no])
+    key = f"{BASE_PROP}_{tex_no}"
+    if key in material:
+        try:
+            return int(material[key])
+        except (TypeError, ValueError):
+            pass
+    if tex_no == 0:
+        try:
+            return int(material.get(BASE_PROP, 0))
+        except (TypeError, ValueError):
+            pass
+    return 0
 
 
 def _owner_meshes(owner):
@@ -178,11 +197,12 @@ def _main_image(material, slot):
     return node.image if node is not None else None
 
 
-def prepare_preview(material, owner, frames=None):
+def prepare_preview(material, owner, frames=None, tex_no=0):
     """Use/recreate the material's own ``bmd_tex<N>`` node for BTP.
 
-    Runs without any texture in the model: an empty node is created and a
-    texture assigned later (Textures list or material slot) fills it in.
+    ``tex_no`` is the material texture slot the BTP entry drives.  Runs without
+    any texture in the model: an empty node is created and a texture assigned
+    later (Textures list or material slot) fills it in.
     """
     if material is None or owner is None:
         return None
@@ -194,9 +214,11 @@ def prepare_preview(material, owner, frames=None):
     if material.node_tree is None:
         return None
 
-    slot, slot_base = _material_slot(material, owner)
-    base = slot_base if slot_base is not None else (
-        frames[0] if frames else 0)
+    tex_no = max(0, min(bc.BTP_SLOT_COUNT - 1, int(tex_no)))
+    slots = bc.material_texture_slots(material, owner)
+    initial = slots[tex_no] if tex_no < len(slots) else None
+    base = initial if initial is not None else (
+        frames[0] if frames else slot_base(material, tex_no))
     had_mapping = bool(material.get(IMAGES_PROP))
     mapping = _image_mapping(owner)
     if not mapping:
@@ -207,22 +229,29 @@ def prepare_preview(material, owner, frames=None):
             except Exception:
                 mapping = {}
 
-    if slot is None or slot < 0:
-        slot = 0
     base_image = _base_image(mapping, base)
     if base_image is None:
-        base_image = _main_image(material, slot)
+        base_image = _main_image(material, tex_no)
 
-    node = texture_node(material, slot, fallback=False)
+    node = texture_node(material, tex_no, fallback=False)
     created = node is None
     if created:
         from . import blender_mat
-        node = blender_mat.ensure_texture_node(material, slot, base_image,
+        node = blender_mat.ensure_texture_node(material, tex_no, base_image,
                                                attach_uv=True)
     if node is None:
         return None
     if base_image is not None and node.image is not base_image:
         node.image = base_image
+
+    if created:
+        from . import blender_mat
+        try:
+            blender_mat.layout_material_tree(material)
+            blender_mat.clear_simple_uv_maps(material)
+            blender_mat._mark_simple_textures(material)
+        except Exception:
+            pass
 
     if not any(link.from_node == node for link in material.node_tree.links):
         if not any(link.from_node.type == "TEX_IMAGE"
@@ -238,25 +267,27 @@ def prepare_preview(material, owner, frames=None):
         if legacy.name == "bmd_btp_preview" or legacy.label == "BTP preview":
             material.node_tree.nodes.remove(legacy)
 
-    material[SLOT_PROP] = int(slot)
+    material[SLOT_PROP] = int(tex_no)
     if mapping:
         material[IMAGES_PROP] = json.dumps(mapping, separators=(",", ":"))
     else:
         material.pop(IMAGES_PROP, None)
-    material[BASE_PROP] = int(base)
+    material[f"{BASE_PROP}_{tex_no}"] = int(base)
+    if tex_no == 0:
+        material[BASE_PROP] = int(base)
     material[OWNER_PROP] = owner.name
     if frames is None and (not had_mapping or created):
-        set_field(material, base)
+        set_field(material, base, tex_no)
 
     return node
 
 
-def ensure_preview(material, owner):
+def ensure_preview(material, owner, tex_no=0):
     """Ensure the material's ``bmd_tex<N>`` node exists for BTP."""
-    return prepare_preview(material, owner, None)
+    return prepare_preview(material, owner, None, tex_no)
 
 
-def show_index(material, index):
+def show_index(material, index, tex_no=0):
     """Show a texture index immediately (used by the material property)."""
     if material is None or material.node_tree is None:
         return
@@ -270,11 +301,8 @@ def show_index(material, index):
     name = mapping.get(str(index))
     image = bpy.data.images.get(name) if name else None
     if image is None:
-        try:
-            image = _main_image(material, int(material.get(SLOT_PROP, -1)))
-        except (TypeError, ValueError):
-            image = None
-    node = texture_node(material)
+        image = _main_image(material, int(tex_no))
+    node = texture_node(material, int(tex_no), fallback=(int(tex_no) == 0))
     if image is not None and node is not None and node.image != image:
         node.image = image
 
@@ -303,10 +331,10 @@ def _connect_fallback(tree, preview):
                 "Alpha" if socket_name == "Alpha" else "Color"], socket)
 
 
-def _find_btp_curve(action):
+def _find_btp_curve(action, tex_no=0):
     if action is None:
         return None
-    for path in ("bmd.btp_texture_index", '["bmd_btp_index"]'):
+    for path in bc.btp_index_paths(tex_no):
         for fcurve in action.fcurves:
             if fcurve.data_path == path:
                 return fcurve
@@ -330,9 +358,9 @@ def _curve_index(fcurve, frame):
     return None if value is None else int(round(value))
 
 
-def _frame_index(action, frame, default=None):
+def _frame_index(action, frame, default=None, tex_no=0):
     """Frame index from the action's keys only."""
-    fcurve = _find_btp_curve(action)
+    fcurve = _find_btp_curve(action, tex_no)
     if fcurve is None:
         return default
     index = _curve_index(fcurve, frame)
@@ -343,15 +371,19 @@ def set_step_interpolation(action):
     """BTP indices are step values, never interpolated."""
     if action is None:
         return
-    fcurve = _find_btp_curve(action)
-    if fcurve is None:
-        return
     try:
-        for point in fcurve.keyframe_points:
-            if point.interpolation != "CONSTANT":
-                point.interpolation = "CONSTANT"
+        curves = list(action.fcurves)
     except Exception:
-        pass
+        return
+    for fcurve in curves:
+        if bc.btp_curve_slot_from_path(fcurve.data_path) is None:
+            continue
+        try:
+            for point in fcurve.keyframe_points:
+                if point.interpolation != "CONSTANT":
+                    point.interpolation = "CONSTANT"
+        except Exception:
+            pass
 
 
 def _owner_for_material(material, context):
@@ -374,7 +406,7 @@ def _owner_for_material(material, context):
     return None
 
 
-def auto_key(material, value, context=None):
+def auto_key(material, value, tex_no=0, context=None):
     """Insert/update a BTP key at the current frame after a UI change."""
     if material is None or updates_suppressed():
         return
@@ -383,18 +415,24 @@ def auto_key(material, value, context=None):
     if scene is None:
         return
     frame = int(scene.frame_current)
+    tex_no = max(0, min(bc.BTP_SLOT_COUNT - 1, int(tex_no)))
+    try:
+        bc.ensure_material_track(material, "BTP", tex_no)
+    except Exception:
+        pass
     animation_data = material.animation_data
     action = animation_data.action if animation_data is not None else None
 
     if action is not None:
         migrate_action(action)
-        fcurve = _find_btp_curve(action)
+        fcurve = _find_btp_curve(action, tex_no)
         if fcurve is not None:
             current = _curve_index(fcurve, frame)
             if current is not None and current == int(value):
                 return
 
-    material.keyframe_insert(data_path="bmd.btp_texture_index", frame=frame)
+    material.keyframe_insert(
+        data_path=f"bmd.{bc.btp_index_prop(tex_no)}", frame=frame)
     animation_data = material.animation_data
     action = animation_data.action if animation_data is not None else None
     set_step_interpolation(action)
@@ -418,12 +456,28 @@ def auto_key(material, value, context=None):
         pass
 
 
+def _material_btp_slots(material):
+    """Texture slots followed by the material's BTP fields."""
+    bmd = getattr(material, "bmd", None)
+    tracks = getattr(bmd, "tracks", None)
+    if tracks is not None:
+        slots = sorted({int(track.tex_no) for track in tracks
+                        if track.type == "BTP"})
+        if slots:
+            return slots
+    value = material.get(SLOT_PROP, None)
+    if value is None:
+        return []
+    try:
+        slot = int(value)
+    except (TypeError, ValueError):
+        return []
+    return [slot] if slot >= 0 else []
+
+
 def update_material(material, frame):
     global _UPDATING
     if material is None or material.node_tree is None or _UPDATING:
-        return
-    node = texture_node(material)
-    if node is None:
         return
     raw = material.get(IMAGES_PROP)
     if not raw:
@@ -433,36 +487,41 @@ def update_material(material, frame):
     except Exception:
         return
 
-    base = default_index(material)
-    index = None
     animation_data = material.animation_data
     action = animation_data.action if animation_data is not None else None
     if action is not None:
         set_step_interpolation(action)
-        index = _frame_index(action, frame, base)
-    if index is None:
-        bmd = getattr(material, "bmd", None)
-        if bmd is not None:
-            try:
-                index = int(bmd.btp_texture_index)
-            except (TypeError, ValueError):
-                index = None
-    if index is None:
-        index = base
+    bmd = getattr(material, "bmd", None)
 
     _UPDATING = True
     try:
-        try:
-            if int(material.bmd.btp_texture_index) != int(index):
-                set_field(material, index)
-        except Exception:
-            pass
-        name = mapping.get(str(index))
-        image = bpy.data.images.get(name) if name else None
-        if image is None:
-            image = _base_image(mapping, base)
-        if image is not None and node.image != image:
-            node.image = image
+        for tex_no in _material_btp_slots(material):
+            node = texture_node(material, tex_no, fallback=(tex_no == 0))
+            if node is None:
+                continue
+            base = slot_base(material, tex_no)
+            index = None
+            if action is not None:
+                index = _frame_index(action, frame, base, tex_no)
+            if index is None and bmd is not None:
+                try:
+                    index = int(getattr(bmd, bc.btp_index_prop(tex_no)))
+                except (AttributeError, TypeError, ValueError):
+                    index = None
+            if index is None:
+                index = base
+            if bmd is not None:
+                try:
+                    if int(getattr(bmd, bc.btp_index_prop(tex_no))) != int(index):
+                        set_field(material, index, tex_no)
+                except Exception:
+                    pass
+            name = mapping.get(str(index))
+            image = bpy.data.images.get(name) if name else None
+            if image is None:
+                image = _base_image(mapping, base)
+            if image is not None and node.image != image:
+                node.image = image
     finally:
         _UPDATING = False
 
@@ -491,7 +550,7 @@ def _depsgraph_update(scene, _depsgraph=None):
         action = animation_data.action if animation_data is not None else None
         if action is None:
             continue
-        if _find_btp_curve(action) is not None:
+        if bc.btp_curve_slots(action):
             update_material(material, frame)
 
 
@@ -521,25 +580,294 @@ def uninstall():
 def reset_material(material):
     if material is None or material.node_tree is None:
         return
-    node = texture_node(material)
     raw = material.get(IMAGES_PROP)
-    if node is None or not raw:
+    if not raw:
         return
     try:
         mapping = json.loads(raw)
     except Exception:
         return
-    try:
-        base = int(material.get(BASE_PROP, 0))
-    except (TypeError, ValueError):
-        base = 0
-    set_field(material, base)
-    image = _base_image(mapping, base)
-    if image is None:
+    for tex_no in _material_btp_slots(material):
+        node = texture_node(material, tex_no, fallback=(tex_no == 0))
+        if node is None:
+            continue
+        base = slot_base(material, tex_no)
+        set_field(material, base, tex_no)
+        image = _base_image(mapping, base)
+        if image is None:
+            image = _main_image(material, tex_no)
+        if image is not None:
+            node.image = image
+
+
+def _btp_actions_for_material(material):
+    """Every action that may hold this material's BTP curves."""
+    actions = []
+    seen = set()
+
+    def _add(action):
+        if action is None:
+            return
         try:
-            slot = int(material.get(SLOT_PROP, -1))
-        except (TypeError, ValueError):
-            slot = -1
-        image = _main_image(material, slot)
-    if image is not None:
+            pointer = action.as_pointer()
+        except Exception:
+            return
+        if pointer in seen:
+            return
+        seen.add(pointer)
+        actions.append(action)
+
+    animation_data = material.animation_data
+    if animation_data is not None:
+        _add(animation_data.action)
+
+    # Actions imported / keyed by the add-on carry the material name.
+    for action in bpy.data.actions:
+        try:
+            if action.get("j3d_material") == material.name:
+                _add(action)
+        except Exception:
+            pass
+
+    # Legacy registries without the material tag.
+    try:
+        from . import animation_registry
+        owners = []
+        for obj in bpy.data.objects:
+            if obj.type == "MESH":
+                if not any(slot.material is material
+                           for slot in obj.material_slots):
+                    continue
+            elif obj.type != "ARMATURE":
+                continue
+            owner = animation_registry.owner_for(obj)
+            if owner is not None and owner not in owners:
+                owners.append(owner)
+            elif obj.type == "ARMATURE" and obj not in owners:
+                owners.append(obj)
+        for owner in owners:
+            registry = animation_registry.registry_for(owner)
+            if registry is None:
+                continue
+            for entry in registry.animations:
+                for track in entry.tracks:
+                    if track.format != animation_registry.FORMAT_BTP:
+                        continue
+                    if track.target != material.name:
+                        continue
+                    _add(animation_registry._track_action(track))
+    except Exception:
+        pass
+    return actions
+
+
+def retarget_slot(material, old, new):
+    """Move this material's animation from texture slot *old* to *new*.
+
+    The move is atomic: when any action already animates *new*, nothing is
+    changed and ``False`` is returned, so the caller can restore the field.
+    """
+    if material is None:
+        return False
+    old = max(0, min(bc.BTP_SLOT_COUNT - 1, int(old)))
+    new = max(0, min(bc.BTP_SLOT_COUNT - 1, int(new)))
+    if old == new:
+        return True
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return False
+
+    # Another field on the target slot would fight over the same curves.
+    if sum(1 for track in bmd.tracks
+           if track.type == "BTP" and int(track.tex_no) == new) > 1:
+        return False
+
+    try:
+        value = int(getattr(bmd, bc.btp_index_prop(old)))
+    except (AttributeError, TypeError, ValueError):
+        value = 0
+
+    old_paths = set(bc.btp_index_paths(old))
+    new_paths = set(bc.btp_index_paths(new))
+    moves = []
+    for action in _btp_actions_for_material(material):
+        try:
+            curves = list(action.fcurves)
+        except Exception:
+            continue
+        if any(curve.data_path in new_paths for curve in curves):
+            # The destination already has keys in this animation.
+            return False
+        old_curves = [curve for curve in curves
+                      if curve.data_path in old_paths]
+        if old_curves:
+            moves.append((action, old_curves))
+
+    new_path = f"bmd.{bc.btp_index_prop(new)}"
+    for action, curves in moves:
+        keep = None
+        for curve in curves:
+            if keep is None:
+                curve.data_path = new_path
+                keep = curve
+            else:
+                # A legacy alias and the current path both described this slot.
+                action.fcurves.remove(curve)
+
+    old_key = f"{BASE_PROP}_{old}"
+    new_key = f"{BASE_PROP}_{new}"
+    base = slot_base(material, old)
+    if old_key in material:
+        del material[old_key]
+    if old == 0:
+        material.pop(BASE_PROP, None)
+    material[new_key] = int(base)
+    if new == 0:
+        material[BASE_PROP] = int(base)
+
+    owner = _owner_for_material(material, bpy.context)
+    if owner is not None:
+        prepare_preview(material, owner, None, new)
+    begin_update()
+    try:
+        setattr(bmd, bc.btp_index_prop(new), int(value))
+    except Exception:
+        pass
+    finally:
+        end_update()
+    show_index(material, value, new)
+    return True
+
+
+def restore_slot_visual(material, tex_no):
+    """Show the material's own texture for a slot (no BTP preview)."""
+    if material is None:
+        return
+    tex_no = max(0, min(bc.BTP_SLOT_COUNT - 1, int(tex_no)))
+    slots = bc.material_texture_slots(material)
+    slot_index = slots[tex_no] if 0 <= tex_no < len(slots) else None
+    raw = material.get(IMAGES_PROP)
+    mapping = {}
+    if raw:
+        try:
+            mapping = json.loads(raw)
+        except Exception:
+            mapping = {}
+    image = None
+    if slot_index is not None:
+        image = _base_image(mapping, slot_index)
+        if image is None:
+            owner = _owner_for_material(material, bpy.context)
+            if (owner is not None
+                    and 0 <= slot_index < len(owner.bmd_texture_list)):
+                image = owner.bmd_texture_list[slot_index].image
+    node = texture_node(material, tex_no, fallback=(tex_no == 0))
+    if node is not None:
+        # Clearing is intentional for an empty/runtime slot.
         node.image = image
+    value = int(slot_index) if slot_index is not None else 0
+    begin_update()
+    try:
+        setattr(material.bmd, bc.btp_index_prop(tex_no), value)
+    except Exception:
+        pass
+    finally:
+        end_update()
+
+
+def has_animation(material):
+    """True when *material* has Texture Index fields or an active BTP action."""
+    if material is None:
+        return False
+    bmd = getattr(material, "bmd", None)
+    if bmd is not None:
+        for track in bmd.tracks:
+            if track.type == "BTP":
+                return True
+    animation_data = material.animation_data
+    action = animation_data.action if animation_data is not None else None
+    return bool(action is not None and bc.btp_curve_slots(action))
+
+
+# Copy and assignment paths only strip animation from the new material.  Moving
+# tracks to another material is a separate, explicit operation: it must move
+# the track fields, retag ``j3d_material`` on every action and update all
+# registry track targets.  It must never run automatically here.
+def strip_animation(material):
+    """Remove material animation from a copy without touching its source.
+
+    The copy shares the action datablock with the original; only the copy's
+    assignment and Texture Index fields are removed.  Keys and the action stay
+    with the original material.
+    """
+    if material is None:
+        return False
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return False
+    slots = {int(track.tex_no) for track in bmd.tracks
+             if track.type == "BTP"}
+    animation_data = material.animation_data
+    action = animation_data.action if animation_data is not None else None
+    if action is not None:
+        slots.update(bc.btp_curve_slots(action))
+    slots = sorted(slots)
+    had = bool(slots) or animation_data is not None
+    if action is not None:
+        # Keep the shared action alive for the original material.
+        action.use_fake_user = True
+    while len(bmd.tracks):
+        bmd.tracks.remove(0)
+    if material.animation_data is not None:
+        material.animation_data_clear()
+    for tex_no in slots:
+        restore_slot_visual(material, tex_no)
+    for key in (SLOT_PROP, OWNER_PROP, IMAGES_PROP, BASE_PROP):
+        material.pop(key, None)
+    for key in [key for key in material.keys()
+                if key.startswith(BASE_PROP + "_")]:
+        material.pop(key, None)
+    return had
+
+
+def remove_slot_keys(material, tex_no):
+    """Delete a slot's BTP curves from every animation of the material."""
+    if material is None:
+        return 0
+    tex_no = max(0, min(bc.BTP_SLOT_COUNT - 1, int(tex_no)))
+    paths = set(bc.btp_index_paths(tex_no))
+    removed = 0
+    for action in _btp_actions_for_material(material):
+        try:
+            curves = list(action.fcurves)
+        except Exception:
+            continue
+        for curve in curves:
+            if curve.data_path in paths:
+                action.fcurves.remove(curve)
+                removed += 1
+
+    # Restore the material's own texture for this slot.  Do not fall back to
+    # the node's current image: that is the BTP frame being removed.
+    restore_slot_visual(material, tex_no)
+    material.pop(f"{BASE_PROP}_{tex_no}", None)
+    if tex_no == 0:
+        material.pop(BASE_PROP, None)
+    return removed
+
+
+def sync_material_track_fields(material):
+    """Add Texture Index fields for slots animated in any material action."""
+    if material is None:
+        return []
+    for track in material.bmd.tracks:
+        if track.type == "BTP" and "bmd_prev_tex_no" not in track:
+            track["bmd_prev_tex_no"] = int(track.tex_no)
+    slots = set()
+    for action in _btp_actions_for_material(material):
+        slots.update(bc.btp_curve_slots(action))
+    added = []
+    for tex_no in sorted(slots):
+        if bc.ensure_material_track(material, "BTP", tex_no):
+            added.append(tex_no)
+    return added

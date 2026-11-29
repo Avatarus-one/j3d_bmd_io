@@ -1,8 +1,10 @@
 """J3D texture-pattern animations (``.btp``, chunk ``TPT1``).
 
-A BTP entry names a material and stores one texture index per frame.  The
-index is the global TEX1 texture index of the model, so a clip swaps whole
-textures (eyes, facial expressions, ...), not palette entries.
+A BTP entry names a material, the material texture slot (``texNo``) it drives
+and one texture index per frame.  The index is the global TEX1 texture index of
+the model, so a clip swaps whole textures (eyes, facial expressions, ...), not
+palette entries.  One entry animates one slot; a material that needs several
+animated textures has one entry per slot.
 """
 
 from __future__ import annotations
@@ -22,9 +24,10 @@ from .common import (
 
 
 class BtpEntry:
-    def __init__(self, name="", frames=None):
+    def __init__(self, name="", frames=None, tex_no=0):
         self.name = name
         self.frames = list(frames or [])
+        self.tex_no = int(tex_no) & 0xFF
 
 
 class Btp:
@@ -75,11 +78,12 @@ def parse_btp(data):
         e = entries_off + 8 * i
         if e + 8 > len(data):
             raise J3DError("Truncated BTP entry table")
-        frame_count, first = struct.unpack_from(">HH", data, e)
+        frame_count, first, tex_no = struct.unpack_from(">HHB", data, e)
         frames = [u16(data, bank_off + 2 * (first + j))
                   for j in range(frame_count)]
         btp.entries.append(BtpEntry(
-            names[i] if i < len(names) else f"material{i}", frames))
+            names[i] if i < len(names) else f"material{i}", frames,
+            tex_no))
     return btp
 
 
@@ -119,8 +123,9 @@ def write_btp(btp):
     first = 0
     for i, entry in enumerate(entries):
         e = entries_off + 8 * i
-        struct.pack_into(">HHHH", body, e, len(entry.frames), first,
-                         0x00FF, 0xFFFF)
+        struct.pack_into(">HHBBH", body, e, len(entry.frames), first,
+                         int(getattr(entry, "tex_no", 0)) & 0xFF, 0xFF,
+                         0xFFFF)
         first += len(entry.frames)
 
     return j3d_file_header(b"J3D1btp1", len(body)) + bytes(body)

@@ -888,13 +888,18 @@ def _export_all(context, settings, operator):
                     pairs = []
                     for track in btp_tracks:
                         action = registry_data._track_action(track)
-                        frames = btp_export.frames_from_action(action)
-                        if frames:
-                            material = bpy.data.materials.get(track.target)
-                            name = (bc.material_export_name(material)
-                                    if material is not None
-                                    else bc.strip_blender_suffix(track.target))
-                            pairs.append((name, frames))
+                        if action is None:
+                            continue
+                        material = bpy.data.materials.get(track.target)
+                        name = (bc.material_export_name(material)
+                                if material is not None
+                                else bc.strip_blender_suffix(track.target))
+                        # One BTP entry per animated texture slot.
+                        for tex_no in sorted(bc.btp_curve_slots(action)):
+                            frames = btp_export.frames_from_action(
+                                action, tex_no)
+                            if frames:
+                                pairs.append((name, tex_no, frames))
 
                     if pairs:
                         path = _unique_path(
@@ -902,10 +907,12 @@ def _export_all(context, settings, operator):
                             used_paths)
                         # Header fields are derived from the clip's keys and
                         # loop mode (the BTP file's own range).
-                        frame_end = max(len(frames) for _target, frames in pairs) - 1
+                        frame_end = max(len(frames)
+                                        for _target, _tex_no, frames in pairs) - 1
                         length = btp_export.header_length(
                             frame_end, entry.loop_mode)
-                        unknown = sum(len(frames) for _target, frames in pairs)
+                        unknown = sum(len(frames)
+                                      for _target, _tex_no, frames in pairs)
                         try:
                             btp_export.export_btp(
                                 path, pairs, entry.loop_mode,
