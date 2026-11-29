@@ -110,7 +110,99 @@ class MATERIAL_PT_bmd(Panel):
                 add.owner_name = owner.name
                 add.add = True
 
+        _draw_shader_params_box(layout, mat, owner)
         _draw_btp_box(layout, mat, owner)
+
+
+def _shader_param_label(layout, text, used=True):
+    """Property name, right-aligned like Blender's native field labels."""
+    name = layout.row(align=True)
+    name.alignment = "RIGHT"
+    name.enabled = bool(used)
+    name.label(text=text)
+    return name
+
+
+def _draw_shader_color_row(layout, mat, params, kind, index, label, prop,
+                           used=True):
+    row = layout.row(align=True)
+    split = row.split(factor=0.42)
+    # Values of an unused register are still valid MAT3 data (the game may read
+    # them in another stage), so the field stays editable.  Only the name is
+    # greyed out to show that this shader does not read it.
+    _shader_param_label(split, label, used)
+    values = split.row(align=True)
+    values.prop(params, prop, text="")
+    op = values.operator("bmd.shader_param_reset", text="",
+                         icon="LOOP_BACK")
+    op.material_name = mat.name
+    op.kind = kind
+    op.index = index
+
+
+def _draw_shader_xy_row(layout, group, prop, label):
+    row = layout.row(align=True)
+    split = row.split(factor=0.42)
+    _shader_param_label(split, label)
+    values = split.row(align=True)
+    halves = values.split(factor=0.5)
+    halves.prop(group, prop, index=0, text="X")
+    halves.prop(group, prop, index=1, text="Y")
+
+
+def _draw_shader_params_box(layout, mat, owner):
+    """Editable MAT3 colours and texture matrices used by the shader."""
+    from . import blender_mat as bm
+
+    colors = bm.shader_color_parameters(mat)
+    matrices = bm.shader_matrix_parameters(mat)
+    if not colors and not matrices:
+        return
+    bm.schedule_shader_parameter_sync(mat)
+
+    params = mat.bmd.shader_params
+
+    if colors:
+        box = layout.box()
+        box.label(text="Shader Colors", icon="COLOR")
+
+        mat_color = next((row for row in colors if row[0] == "matColor"),
+                         None)
+        if mat_color is not None:
+            _draw_shader_color_row(box, mat, params, *mat_color)
+
+        split = box.split(factor=0.5)
+        c_column = split.column(align=True)
+        k_column = split.column(align=True)
+        for row in colors:
+            kind, index, label, prop, used = row
+            if kind == "tevColor":
+                _draw_shader_color_row(c_column, mat, params, *row)
+            elif kind == "kColor":
+                _draw_shader_color_row(k_column, mat, params, *row)
+
+    if matrices:
+        box = layout.box()
+        box.label(text="Shader Matrices", icon="OBJECT_ORIGIN")
+
+        for index, label in matrices:
+            item = box.box()
+            header = item.row(align=True)
+            header.label(text=label)
+            op = header.operator("bmd.shader_param_reset", text="",
+                                 icon="LOOP_BACK")
+            op.material_name = mat.name
+            op.kind = "texMtx"
+            op.index = index
+
+            group = getattr(params, f"tex{index}")
+            _draw_shader_xy_row(item, group, "location", "Location")
+            rotation = item.row(align=True)
+            split = rotation.split(factor=0.42)
+            _shader_param_label(split, "Rotation")
+            # Native ANGLE field: Blender draws the degree sign inside it.
+            split.row(align=True).prop(group, "rotation", text="")
+            _draw_shader_xy_row(item, group, "scale", "Scale")
 
 
 def _texture_index_cell(row):
@@ -1514,6 +1606,28 @@ class BMD_OT_material_create_menu(Operator):
         return {"FINISHED"}
 
 
+class BMD_OT_shader_param_reset(Operator):
+    bl_idname = "bmd.shader_param_reset"
+    bl_label = "Reset Shader Parameter"
+    bl_description = "Reset this shader parameter to its original value"
+    bl_options = {"REGISTER", "UNDO"}
+
+    material_name: StringProperty(options={"HIDDEN"})
+    kind: StringProperty()
+    index: IntProperty(default=0)
+
+    def execute(self, context):
+        from . import blender_mat as bm
+
+        material = (bpy.data.materials.get(self.material_name)
+                    if self.material_name else context.material)
+        if material is None:
+            return {"CANCELLED"}
+        if not bm.reset_shader_parameter(material, self.kind, int(self.index)):
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
 def _run_material_track_add(operator, context, track_type):
     from . import btp_preview
     material = (bpy.data.materials.get(operator.material_name)
@@ -2010,6 +2124,7 @@ CLASSES = (
     BMD_OT_material_shader_import,
     BMD_OT_material_shader_apply,
     BMD_OT_material_shader_export,
+    BMD_OT_shader_param_reset,
     *CREATE_OPERATORS,
     BMD_MT_btp_add_track,
     BMD_MT_btp_add_slots,

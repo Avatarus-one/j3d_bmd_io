@@ -8,8 +8,8 @@ from dataclasses import dataclass
 import numpy as np
 import bpy
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty,
-                       FloatProperty, IntProperty, PointerProperty,
-                       StringProperty)
+                       FloatProperty, FloatVectorProperty, IntProperty,
+                       PointerProperty, StringProperty)
 from bpy.types import PropertyGroup
 
 from .j3d import gx_texture as gx
@@ -1005,6 +1005,94 @@ class BMDMaterialTrack(PropertyGroup):
         update=_material_track_tex_no_changed, options=set())
 
 
+def _shader_color_update(prop, kind, index):
+    def update(self, context):
+        from . import blender_mat
+        blender_mat.write_shader_color(
+            self.id_data, kind, index, getattr(self, prop))
+    return update
+
+
+def _shader_matrix_part_update(part):
+    def update(self, context):
+        from . import blender_mat
+        path = self.path_from_id()
+        name = path.rsplit(".", 1)[-1]
+        try:
+            index = int(name[3:]) if name.startswith("tex") else int(self.matrix_index)
+        except (TypeError, ValueError):
+            index = int(self.matrix_index)
+        blender_mat.write_shader_matrix_part(
+            self.id_data, index, part, getattr(self, part))
+    return update
+
+
+class BMDShaderMatrix(PropertyGroup):
+    """Mapping-style Location / Rotation / Scale of one texture matrix."""
+
+    matrix_index: IntProperty(default=0, options=set())
+    location: FloatVectorProperty(
+        name="Location", size=2, default=(0.0, 0.0),
+        soft_min=-10.0, soft_max=10.0,
+        update=_shader_matrix_part_update("location"), options=set())
+    rotation: FloatProperty(
+        name="Rotation", subtype="ANGLE", default=0.0,
+        soft_min=math.radians(-180.0), soft_max=math.radians(180.0),
+        update=_shader_matrix_part_update("rotation"), options=set())
+    scale: FloatVectorProperty(
+        name="Scale", size=2, default=(1.0, 1.0),
+        soft_min=-10.0, soft_max=10.0,
+        update=_shader_matrix_part_update("scale"), options=set())
+
+
+class BMDShaderParams(PropertyGroup):
+    """Editable MAT3 parameter values shown in the BMD Material panel.
+
+    The values live in the material's active MAT3 JSON; these properties are
+    mirrored from it before drawing and write back on edit, so shader export
+    and BMD export always see the edited values.
+    """
+
+    mat_color: FloatVectorProperty(
+        name="Material Color", size=4, subtype="COLOR", min=0.0, max=1.0,
+        default=(1.0, 1.0, 1.0, 1.0),
+        update=_shader_color_update("mat_color", "matColor", 0), options=set())
+    c0: FloatVectorProperty(
+        name="C0", size=4, subtype="COLOR", min=0.0, max=1.0, default=(0.0, 0.0, 0.0, 1.0),
+        update=_shader_color_update("c0", "tevColor", 0), options=set())
+    c1: FloatVectorProperty(
+        name="C1", size=4, subtype="COLOR", min=0.0, max=1.0, default=(0.0, 0.0, 0.0, 1.0),
+        update=_shader_color_update("c1", "tevColor", 1), options=set())
+    c2: FloatVectorProperty(
+        name="C2", size=4, subtype="COLOR", min=0.0, max=1.0, default=(0.0, 0.0, 0.0, 1.0),
+        update=_shader_color_update("c2", "tevColor", 2), options=set())
+    c3: FloatVectorProperty(
+        name="C3", size=4, subtype="COLOR", min=0.0, max=1.0, default=(0.0, 0.0, 0.0, 1.0),
+        update=_shader_color_update("c3", "tevColor", 3), options=set())
+    k0: FloatVectorProperty(
+        name="K0", size=4, subtype="COLOR", min=0.0, max=1.0, default=(1.0, 1.0, 1.0, 1.0),
+        update=_shader_color_update("k0", "kColor", 0), options=set())
+    k1: FloatVectorProperty(
+        name="K1", size=4, subtype="COLOR", min=0.0, max=1.0, default=(1.0, 1.0, 1.0, 1.0),
+        update=_shader_color_update("k1", "kColor", 1), options=set())
+    k2: FloatVectorProperty(
+        name="K2", size=4, subtype="COLOR", min=0.0, max=1.0, default=(1.0, 1.0, 1.0, 1.0),
+        update=_shader_color_update("k2", "kColor", 2), options=set())
+    k3: FloatVectorProperty(
+        name="K3", size=4, subtype="COLOR", min=0.0, max=1.0, default=(1.0, 1.0, 1.0, 1.0),
+        update=_shader_color_update("k3", "kColor", 3), options=set())
+    tex0: PointerProperty(type=BMDShaderMatrix)
+    tex1: PointerProperty(type=BMDShaderMatrix)
+    tex2: PointerProperty(type=BMDShaderMatrix)
+    tex3: PointerProperty(type=BMDShaderMatrix)
+    tex4: PointerProperty(type=BMDShaderMatrix)
+    tex5: PointerProperty(type=BMDShaderMatrix)
+    tex6: PointerProperty(type=BMDShaderMatrix)
+    tex7: PointerProperty(type=BMDShaderMatrix)
+    tex8: PointerProperty(type=BMDShaderMatrix)
+    tex9: PointerProperty(type=BMDShaderMatrix)
+
+
 class BMDMaterialProps(PropertyGroup):
     render_mode: EnumProperty(name="Render Mode", items=RENDER_ITEMS, default="AUTO",
                               description="How the game renders this material",
@@ -1041,6 +1129,7 @@ class BMDMaterialProps(PropertyGroup):
         name="Texture Index", default=0, min=0, max=65535,
         description=BTP_TRACK_DESCRIPTION, update=_make_btp_index_update(7))
     tracks: CollectionProperty(type=BMDMaterialTrack)
+    shader_params: PointerProperty(type=BMDShaderParams)
 
 
 def material_track_types(material):
@@ -2840,8 +2929,9 @@ def _register_type_property(owner, name, prop):
 
 
 def register_classes():
-    for cls in (BMDMaterialTrack, BMDMaterialProps, BMDImageProps,
-                BMDTextureSlot, BMD_VertexFormatSettings):
+    for cls in (BMDMaterialTrack, BMDShaderMatrix, BMDShaderParams,
+                BMDMaterialProps, BMDImageProps, BMDTextureSlot,
+                BMD_VertexFormatSettings):
         try:
             bpy.utils.register_class(cls)
         except Exception:
@@ -2904,7 +2994,8 @@ def unregister_classes():
     _remove_type_property(bpy.types.Scene, "bmd_dithered_translucency")
 
     for cls in (BMD_VertexFormatSettings, BMDTextureSlot,
-                BMDImageProps, BMDMaterialProps, BMDMaterialTrack):
+                BMDImageProps, BMDMaterialProps, BMDShaderParams,
+                BMDShaderMatrix, BMDMaterialTrack):
         try:
             bpy.utils.unregister_class(cls)
         except Exception:

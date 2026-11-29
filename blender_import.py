@@ -444,6 +444,7 @@ def _create_material(bmd, index, m, images, warn=None, scale=0.01,
     if import_shaders:
         mat["bmd_material"] = _get_json_material(m)
         mat.bmd.render_mode = "AUTO"
+        blender_mat.capture_shader_defaults(mat)
     try:
         samplers = {texture.key: {
             "wrap_s": int(texture.wrap_s),

@@ -562,6 +562,41 @@ def _action_used_elsewhere(registry, action_name, exclude=None):
     return False
 
 
+def _animation_data_owners():
+    """Yield every datablock that can own animation data for our formats."""
+    for obj in bpy.data.objects:
+        yield obj
+        data = obj.data
+        if data is not None:
+            yield data
+    for material in bpy.data.materials:
+        yield material
+        tree = getattr(material, "node_tree", None)
+        if tree is not None:
+            yield tree
+    yield from bpy.data.shape_keys
+    yield from bpy.data.node_groups
+    yield from bpy.data.scenes
+    yield from bpy.data.worlds
+
+
+def _action_is_assigned(action):
+    """True while any datablock still uses *action* as its active action.
+
+    Removing such an action frees it underneath the depsgraph and the owner's
+    animation data, which crashes later in Blender's action-slot lookup.
+    """
+    if action is None:
+        return False
+
+    for owner in _animation_data_owners():
+        animation_data = getattr(owner, "animation_data", None)
+        if animation_data is not None and animation_data.action is action:
+            return True
+
+    return False
+
+
 def _unique_action_name(base, fmt, action):
     """Return ``<base>.<type>`` (or ``<base>.001.<type>``)."""
     # Material formats share one action, so they all use .mat.
@@ -624,7 +659,7 @@ def _set_action_name(action, entry, registry, fmt, target):
     return action.name
 
 
-def _prune_tracks(entry, registry, owner=None):
+def _prune_tracks(entry, registry, owner=None, remove_actions=True):
     """Remove tracks whose actions are missing or have no keys."""
     changed = False
 
@@ -641,9 +676,9 @@ def _prune_tracks(entry, registry, owner=None):
         entry.tracks.remove(index)
         changed = True
 
-        if action is not None and not _action_used_elsewhere(registry,
-                                                             action.name):
-            if action.users <= 1:
+        if (remove_actions and action is not None
+                and not _action_used_elsewhere(registry, action.name)):
+            if action.users <= 1 and not _action_is_assigned(action):
                 try:
                     bpy.data.actions.remove(action)
                 except Exception:
@@ -1105,7 +1140,7 @@ def delete_animation(context, owner, entry):
 
         action = bpy.data.actions.get(action_name)
 
-        if action is None or action.users > 1:
+        if action is None or action.users > 1 or _action_is_assigned(action):
             continue
 
         try:
@@ -1633,6 +1668,24 @@ def _match_registry_item(name, items, properties=()):
     return None
 
 
+def _match_material_copy(name, materials):
+    """Material on this owner that is a copy of exactly *name*.
+
+    Unlike `_match_registry_item` this does not fall back to the base name, so a
+    material assigned from another model cannot capture the track of the same
+    base name that originally belonged to this owner.
+    """
+    name = str(name)
+    for material in materials:
+        if material.name == name:
+            return material
+        if str(material.get("bmd_name") or "") == name:
+            return material
+        if str(material.get(bc.MATERIAL_COPY_OF_PROP) or "") == name:
+            return material
+    return None
+
+
 def _copy_registry_actions(registry, owner):
     """Give a duplicated registry its own action datablocks."""
     copies = {}
@@ -1716,11 +1769,12 @@ def repair_registry_targets(owner):
             elif track.format == FORMAT_BTP:
                 if track.target in seen:
                     continue
-                original = bpy.data.materials.get(track.target)
-                if original is not None and original not in materials:
-                    copied = True
-                target = _match_registry_item(
-                    track.target, materials, properties=("bmd_name",))
+                # Only follow a real duplicate of this material.  A material
+                # assigned from another model (or the per-model copy made for
+                # that assignment) must not take over this track, and it must
+                # not make the registry look duplicated: that would copy every
+                # action of the model and swap its armature action.
+                target = _match_material_copy(track.target, materials)
                 if target is not None:
                     track.target = target.name
                     changed = True
@@ -1817,7 +1871,7 @@ def _sync_active_entry():
     _LAST_SYNC = signature
     _attach_active_actions(entry, owner, registry)
 
-    if _prune_tracks(entry, registry, owner):
+    if _prune_tracks(entry, registry, owner, remove_actions=False):
         _tag_redraw()
 
     # Switching to another mesh/armature applies that target's active clip

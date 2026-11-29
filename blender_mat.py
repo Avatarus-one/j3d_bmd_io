@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import math
 import struct
+import copy
 
 import bpy
 from mathutils import Matrix
@@ -1952,6 +1953,714 @@ def _used_stages(data):
     count = min(int(data.get("tevStageCount", 0) or 0), len(entries))
     return [(index, entries[index]) for index in range(count)
             if entries[index]]
+
+
+SHADER_DEFAULTS_PROP = "bmd_param_defaults"
+SHADER_DEFAULT_KEYS = ("matColor", "tevColor", "kColor", "texMtx")
+_SHADER_SYNCING = False
+_SHADER_SYNC_PENDING = set()
+
+
+def _shader_color_value(data, kind, index):
+    values = _shader_color_values(data, kind, index)
+    return tuple(_bmd_component(value, wrap=True) for value in values)
+
+
+def _shader_matrix_value(data, index):
+    entry = _shader_matrix_entry(data, index) or _IDENTITY_TEXMTX
+    location, rotation, scale = _texmtx_srt(entry)
+    # The panel property is a native Blender angle field (radians internally).
+    return (float(location[0]), float(location[1]),
+            float(rotation), float(scale[0]), float(scale[1]))
+
+
+def _shader_param_value(params, path):
+    if "." in path:
+        group_name, attr = path.split(".", 1)
+        group = getattr(params, group_name)
+        value = getattr(group, attr)
+    else:
+        value = getattr(params, path)
+    if isinstance(value, float):
+        return (float(value),)
+    return tuple(float(item) for item in value)
+
+
+def _shader_param_assign(params, path, values):
+    if "." in path:
+        group_name, attr = path.split(".", 1)
+        group = getattr(params, group_name)
+        try:
+            group.matrix_index = int(group_name[3:])
+        except (TypeError, ValueError):
+            pass
+        if attr == "rotation":
+            group.rotation = float(values[0])
+        else:
+            setattr(group, attr, values)
+    else:
+        setattr(params, path, values)
+
+
+def _shader_parameter_updates(material):
+    """Current panel values for every shader parameter property."""
+    params = getattr(getattr(material, "bmd", None), "shader_params", None)
+    if params is None:
+        return None, None
+    data = material_data(material)
+    if not data:
+        return None, None
+
+    updates = {"mat_color": _shader_color_value(data, "matColor", 0)}
+    for index in range(4):
+        updates[f"c{index}"] = _shader_color_value(data, "tevColor", index)
+        updates[f"k{index}"] = _shader_color_value(data, "kColor", index)
+    for index in range(10):
+        value = _shader_matrix_value(data, index)
+        updates[f"tex{index}.location"] = (value[0], value[1])
+        updates[f"tex{index}.rotation"] = (value[2],)
+        updates[f"tex{index}.scale"] = (value[3], value[4])
+    return params, updates
+
+
+def _shader_parameter_differs(params, updates):
+    for prop, values in updates.items():
+        current = _shader_param_value(params, prop)
+        if len(current) != len(values):
+            return True
+        if prop.endswith(".rotation"):
+            # Angle properties are stored in radians.
+            tolerance = 1e-4
+        else:
+            tolerance = 0.01 if prop.startswith("tex") else (1.0 / 255.0)
+        if any(abs(float(a) - float(b)) > tolerance
+               for a, b in zip(current, values)):
+            return True
+    return False
+
+
+def sync_shader_parameters(material, force=False):
+    """Mirror the active MAT3 values into the panel properties."""
+    global _SHADER_SYNCING
+
+    params, updates = _shader_parameter_updates(material)
+    if params is None:
+        return False
+    if not force and not _shader_parameter_differs(params, updates):
+        return False
+
+    _SHADER_SYNCING = True
+    try:
+        for prop, values in updates.items():
+            _shader_param_assign(params, prop, values)
+    finally:
+        _SHADER_SYNCING = False
+    try:
+        _SHADER_SYNC_PENDING.discard(material.as_pointer())
+    except Exception:
+        pass
+    return True
+
+
+def schedule_shader_parameter_sync(material):
+    """Queue a property sync after the current draw has finished.
+
+    Blender forbids writing ID data from a panel draw callback, so the values
+    are refreshed from a short timer instead.
+    """
+    if material is None:
+        return False
+    params, updates = _shader_parameter_updates(material)
+    if params is None or not _shader_parameter_differs(params, updates):
+        return False
+    try:
+        key = material.as_pointer()
+    except Exception:
+        return False
+    if key in _SHADER_SYNC_PENDING:
+        return False
+    _SHADER_SYNC_PENDING.add(key)
+
+    def run():
+        _SHADER_SYNC_PENDING.discard(key)
+        try:
+            sync_shader_parameters(material, force=True)
+            _tag_redraw_all()
+        except Exception:
+            pass
+        return None
+
+    bpy.app.timers.register(run, first_interval=0.01)
+    return True
+
+
+
+def _shader_defaults(material, data):
+    """Static values of the shader parameters, captured before the first edit."""
+    raw = material.get(SHADER_DEFAULTS_PROP) if material is not None else None
+    if raw:
+        try:
+            return json.loads(raw)
+        except Exception:
+            pass
+    defaults = {}
+    for key in SHADER_DEFAULT_KEYS:
+        if key in data:
+            defaults[key] = copy.deepcopy(data.get(key))
+    if material is not None:
+        try:
+            material[SHADER_DEFAULTS_PROP] = json.dumps(
+                defaults, separators=(",", ":"))
+        except Exception:
+            pass
+    return defaults
+
+
+def capture_shader_defaults(material):
+    """Remember the imported shader values used by the reset buttons."""
+    data = material_data(material)
+    if data is None:
+        return False
+    if material.get(SHADER_DEFAULTS_PROP):
+        material.pop(SHADER_DEFAULTS_PROP, None)
+    _shader_defaults(material, data)
+    sync_shader_parameters(material, force=True)
+    return True
+
+
+def _shader_color_values(data, kind, index):
+    if kind == "matColor":
+        entries = data.get("matColor") or []
+        raw = entries[0] if entries else [255, 255, 255, 255]
+    elif kind == "kColor":
+        entries = data.get("kColor") or []
+        raw = (entries[index] if 0 <= index < len(entries) and entries[index]
+               else [255, 255, 255, 255])
+    elif kind == "tevColor":
+        entries = data.get("tevColor") or []
+        raw = (entries[index] if 0 <= index < len(entries) and entries[index]
+               else [0, 0, 0, 255])
+    else:
+        raw = [255, 255, 255, 255]
+    values = list(raw)[:4]
+    values += [255] * (4 - len(values))
+    return values
+
+
+def get_shader_color(material, kind, index):
+    data = material_data(material) or {}
+    values = _shader_color_values(data, kind, index)
+    return tuple(_bmd_component(value, wrap=True) for value in values)
+
+
+def write_shader_color(material, kind, index, value):
+    """Store a colour edit from the panel property in the active MAT3 JSON."""
+    global _SHADER_SYNCING
+
+    if _SHADER_SYNCING:
+        return
+    data = material_data(material)
+    if data is None:
+        return
+    _shader_defaults(material, data)
+    values = [max(0, min(255, int(round(float(v) * 255.0))))
+              for v in list(value)[:4]]
+    values += [255] * (4 - len(values))
+    if kind == "matColor":
+        entries = data.setdefault("matColor", [])
+        if not entries:
+            entries.append([255, 255, 255, 255])
+        entries[0] = values
+    elif kind == "kColor":
+        entries = data.setdefault("kColor", [])
+        while len(entries) <= index:
+            entries.append([255, 255, 255, 255])
+        entries[index] = values
+    elif kind == "tevColor":
+        entries = data.setdefault("tevColor", [])
+        while len(entries) <= index:
+            entries.append([0, 0, 0, 255])
+        entries[index] = values
+    else:
+        return
+    _write_shader_data(material, data)
+    _update_shader_parameter_nodes(material, kind, index, data)
+
+
+def set_shader_color(material, kind, index, value):
+    """Programmatic colour update; also refreshes the panel properties."""
+    write_shader_color(material, kind, index, value)
+    sync_shader_parameters(material, force=True)
+
+
+def get_shader_register(material, index):
+    data = material_data(material) or {}
+    entries = data.get("tevColor") or []
+    raw = (entries[index] if 0 <= index < len(entries) and entries[index]
+           else [0, 0, 0, 255])
+    values = [int(value) for value in list(raw)[:4]]
+    values += [0] * (4 - len(values))
+    return values
+
+
+def set_shader_register(material, index, value):
+    data = material_data(material)
+    if data is None:
+        return
+    _shader_defaults(material, data)
+    values = [max(-32768, min(32767, int(round(float(v)))))
+              for v in list(value)[:4]]
+    values += [0] * (4 - len(values))
+    entries = data.setdefault("tevColor", [])
+    while len(entries) <= index:
+        entries.append([0, 0, 0, 255])
+    entries[index] = values
+    _write_shader_data(material, data)
+    _update_shader_parameter_nodes(material, "tevColor", index, data)
+
+
+def _shader_matrix_entry(data, index):
+    entries = data.get("texMtx") or []
+    entry = entries[index] if 0 <= index < len(entries) else None
+    return entry if isinstance(entry, dict) else None
+
+
+def get_shader_matrix(material, index):
+    data = material_data(material) or {}
+    entry = _shader_matrix_entry(data, index) or _IDENTITY_TEXMTX
+    location, rotation, scale = _texmtx_srt(entry)
+    return (float(location[0]), float(location[1]),
+            float(rotation), float(scale[0]), float(scale[1]))
+
+
+def write_shader_matrix(material, index, value):
+    """Store a Mapping-node edit in the active MAT3 texture matrix.
+
+    The rotation component is in radians, matching the panel's ANGLE property.
+    """
+    global _SHADER_SYNCING
+
+    if _SHADER_SYNCING:
+        return
+    data = material_data(material)
+    if data is None:
+        return
+    _shader_defaults(material, data)
+    entries = data.setdefault("texMtx", [])
+    while len(entries) <= index:
+        entries.append(None)
+    entry = entries[index]
+    if not isinstance(entry, dict):
+        entry = copy.deepcopy(_IDENTITY_TEXMTX)
+        entries[index] = entry
+
+    values = list(value)[:5]
+    values += [0.0] * (5 - len(values))
+    location_x, location_y, rotation_rad, scale_x, scale_y = values
+    center = list(entry.get("center") or [0.5, 0.5, 0.5])
+    center += [0.5] * (3 - len(center))
+    ox = float(center[0])
+    oy = 1.0 - float(center[1])
+    sx = float(scale_x)
+    sy = float(scale_y)
+    # _texmtx_srt() returns the Mapping node rotation (the MAT3 rotation is
+    # negated because the preview V-flip conjugates the matrix).
+    mat_rotation = -float(rotation_rad)
+    c, s = math.cos(mat_rotation), math.sin(mat_rotation)
+    px = c * sx * ox + s * sy * oy
+    py = -s * sx * ox + c * sy * oy
+    tx = float(location_x) - ox + px
+    ty = float(location_y) - oy + py
+
+    entry["scale"] = [sx, sy]
+    entry["rotation"] = int(round(mat_rotation * 32768.0 / math.pi))
+    entry["translation"] = [tx, -ty]
+    _write_shader_data(material, data)
+    _update_shader_parameter_nodes(material, "texMtx", index, data)
+
+
+def write_shader_matrix_part(material, index, part, value):
+    """Update one Location/Rotation/Scale component of a texture matrix."""
+    data = material_data(material)
+    if data is None:
+        return
+    values = list(_shader_matrix_value(data, index))
+    if part == "location":
+        values[0] = float(value[0])
+        values[1] = float(value[1])
+    elif part == "rotation":
+        values[2] = float(value)
+    elif part == "scale":
+        values[3] = float(value[0])
+        values[4] = float(value[1])
+    else:
+        return
+    write_shader_matrix(material, index, values)
+
+
+def set_shader_matrix(material, index, value):
+    """Programmatic matrix update; also refreshes the panel properties."""
+    write_shader_matrix(material, index, value)
+    sync_shader_parameters(material, force=True)
+
+
+def _write_shader_data(material, data):
+    bc.set_active_mat3_json(material, json.dumps(data, separators=(",", ":")))
+    try:
+        material.update_tag()
+    except Exception:
+        pass
+
+
+def _material_preview_owner(material):
+    active = getattr(bpy.context, "active_object", None)
+    objects = ([active] if active is not None else [])
+    objects.extend(obj for obj in bpy.data.objects if obj is not active)
+    for obj in objects:
+        if obj.type == "MESH":
+            if not any(slot.material is material for slot in obj.material_slots):
+                continue
+            arm = bc.target_armature(obj)
+            if arm is not None and bc.is_bmd_object(arm):
+                return arm
+            return obj
+        if obj.type != "ARMATURE" or not bc.is_bmd_object(obj):
+            continue
+        for mesh in bc.owner_meshes(obj):
+            if any(slot.material is material for slot in mesh.material_slots):
+                return obj
+    return None
+
+
+def refresh_material_preview(material):
+    """Rebuild generated preview nodes from the current MAT3 data."""
+    data = material_data(material)
+    owner = _material_preview_owner(material) if material is not None else None
+    if data is None or owner is None:
+        return False
+    images, samplers, _names = _owner_texture_maps(owner)
+    try:
+        build_import_nodes(material, data, images,
+                           _material_scale(material, owner),
+                           samplers=samplers)
+    except Exception:
+        return False
+    try:
+        from . import btp_preview
+        btp_preview.update_material(material, bpy.context.scene.frame_current)
+    except Exception:
+        pass
+    return True
+
+
+def _update_shader_parameter_nodes(material, kind, index, data):
+    tree = getattr(material, "node_tree", None)
+    if tree is None:
+        return
+
+    if kind == "texMtx":
+        entry = _shader_matrix_entry(data, index) or _IDENTITY_TEXMTX
+        rebuild = False
+        created = False
+        location, rotation, scale = _texmtx_srt(entry)
+        for node in tree.nodes:
+            if node.get(ANIM_PROP) != ANIM_BTK:
+                continue
+            if int(node.get("bmd_btk_post", 0) or 0):
+                continue
+            try:
+                node_index = int(node.get("bmd_btk_matrix", -1))
+            except (TypeError, ValueError):
+                continue
+            if node_index != index:
+                continue
+            if node.type == "MAPPING":
+                node.inputs["Location"].default_value = (
+                    location[0], location[1], 0.0)
+                node.inputs["Rotation"].default_value = (
+                    0.0, 0.0, rotation)
+                node.inputs["Scale"].default_value = (
+                    scale[0], scale[1], 1.0)
+            else:
+                rebuild = True
+        # Identity matrices have no BTK node by default.  Editing the matrix
+        # to a non-identity value creates the missing Mapping now, before the
+        # indirect offset and Wrap nodes (the same position the importer uses).
+        for slot, info in _matrix_uv_slots(data, index):
+            if tree.nodes.get(f"bmd_btk_tex{slot}") is not None:
+                continue
+            if _ensure_btk_node(material, slot, info) is not None:
+                created = True
+        if created:
+            try:
+                layout_material_tree(material)
+            except Exception:
+                pass
+            # A new BTK Mapping is taller than the row it joins: refresh the
+            # editors so the TEV frame height and the blocks below it update.
+            _tag_redraw_all()
+        if rebuild:
+            refresh_material_preview(material)
+        else:
+            try:
+                tree.update_tag()
+            except Exception:
+                pass
+        return
+
+    values = _shader_color_values(data, kind, index)
+
+    for node in tree.nodes:
+        role = node.get(ANIM_PROP)
+        table = node.get("bmd_anim_table")
+        component = node.get("bmd_anim_component")
+        try:
+            node_index = int(node.get("bmd_anim_index", -1))
+        except (TypeError, ValueError):
+            continue
+
+        if kind == "matColor":
+            if role != ANIM_BPK or table != "mat" or node_index != 0:
+                continue
+            wrap = True
+        elif kind == "tevColor":
+            if role != ANIM_BRK or table != "c" or node_index != index:
+                continue
+            wrap = not str(node.name).endswith("_d")
+        elif kind == "kColor":
+            if role != ANIM_BRK or table != "k" or node_index != index:
+                continue
+            wrap = True
+        else:
+            continue
+
+        if component == "rgb":
+            node.outputs[0].default_value = _bmd_rgba(values, wrap)
+        elif component == "alpha":
+            node.outputs[0].default_value = _bmd_component(values[3], wrap)
+
+    try:
+        tree.update_tag()
+    except Exception:
+        pass
+
+
+def _shader_usage(data):
+    """Return (material colour used, used C, used K, used matrices)."""
+    channels = data.get("colorChan") or []
+    uses_material_color = (not channels or any(
+        channel and channel[0] and len(channel) > 1 and int(channel[1]) == 0
+        for channel in channels))
+
+    used_c = set()
+    used_k = set()
+    written_color = set()
+    written_alpha = set()
+    color_selectors = data.get("kColorSel") or []
+    alpha_selectors = data.get("kAlphaSel") or []
+
+    def _selector(values, stage_index):
+        if stage_index >= len(values):
+            return None
+        try:
+            return int(values[stage_index])
+        except (TypeError, ValueError):
+            return None
+
+    def _k_index(selector, alpha_only=False):
+        """K constant index read by a selector, or ``None``.
+
+        Mirrors `_TevBuilder._konst_color` / `_konst_alpha`: only stages whose
+        input actually selects KONST create a K node, and the alpha input does
+        not use the 12..15 (K colour) range.
+        """
+        if 12 <= selector <= 15 and not alpha_only:
+            return selector - 12
+        if 16 <= selector <= 27:
+            return (selector - 16) % 4
+        if 28 <= selector <= 31:
+            return selector - 28
+        return None
+
+    for stage_index, stage in _used_stages(data):
+        color_in = []
+        for value in stage.get("colorIn") or []:
+            try:
+                color_in.append(int(value))
+            except (TypeError, ValueError):
+                pass
+        alpha_in = []
+        for value in stage.get("alphaIn") or []:
+            try:
+                alpha_in.append(int(value))
+            except (TypeError, ValueError):
+                pass
+
+        # A C/A node exists only when a stage reads the register before any
+        # earlier stage overwrote it.  `_TevBuilder._register` returns the
+        # writing stage's output socket once a register is written, so a
+        # register that is only written (colorReg / alphaReg) has no editable
+        # MAT3 node at all.
+        for argument in color_in:
+            if 2 <= argument <= 7:
+                index = (argument - 2) // 2
+                written = written_alpha if argument & 1 else written_color
+                if index not in written:
+                    used_c.add(index)
+        for argument in alpha_in:
+            if 1 <= argument <= 3:
+                index = argument - 1
+                if index not in written_alpha:
+                    used_c.add(index)
+
+        # K constants are read only where the stage selects KONST (14 in the
+        # colour inputs, 6 in the alpha inputs).
+        if 14 in color_in:
+            selector = _selector(color_selectors, stage_index)
+            index = None if selector is None else _k_index(selector)
+            if index is not None:
+                used_k.add(index)
+        if 6 in alpha_in:
+            selector = _selector(alpha_selectors, stage_index)
+            index = None if selector is None else _k_index(selector, True)
+            if index is not None:
+                used_k.add(index)
+
+        # The stage writes its destination after reading its inputs.
+        try:
+            color_reg = int(stage.get("colorReg", 0) or 0)
+        except (TypeError, ValueError):
+            color_reg = 0
+        if color_reg in (1, 2, 3):
+            written_color.add(color_reg - 1)
+        try:
+            alpha_reg = int(stage.get("alphaReg", 0) or 0)
+        except (TypeError, ValueError):
+            alpha_reg = 0
+        if alpha_reg in (1, 2, 3):
+            written_alpha.add(alpha_reg - 1)
+
+    used_matrices = set()
+    used_texcoords = set()
+    orders = data.get("tevOrder") or []
+    for stage_index, _stage in _used_stages(data):
+        if stage_index < len(orders) and orders[stage_index]:
+            used_texcoords.add(int(orders[stage_index][0]))
+    try:
+        for stage in _indirect_stages(data):
+            used_texcoords.add(int(stage.get("texcoord")))
+    except Exception:
+        pass
+    coords = data.get("texCoord") or []
+    for texcoord in used_texcoords:
+        if not (0 <= texcoord < len(coords)):
+            continue
+        entry = coords[texcoord]
+        if not entry or len(entry) < 3:
+            continue
+        post, slot = _tex_matrix_slot(entry[2])
+        if slot is not None and not post and 0 <= slot < 10:
+            used_matrices.add(slot)
+
+    return uses_material_color, used_c, used_k, used_matrices
+
+
+def shader_color_parameters(material):
+    """All colour rows, with a flag telling whether the shader uses them."""
+    if not has_tev_graph(material):
+        return []
+    data = material_data(material)
+    if not data:
+        return []
+
+    uses_material_color, used_c, used_k, _used_matrices = _shader_usage(data)
+    rows = [("matColor", 0, "Material Color", "mat_color",
+             uses_material_color)]
+    for index in range(4):
+        rows.append(("tevColor", index, f"C{index}", f"c{index}",
+                     index in used_c))
+    for index in range(4):
+        rows.append(("kColor", index, f"K{index}", f"k{index}",
+                     index in used_k))
+    return rows
+
+
+def shader_matrix_parameters(material):
+    """Texture matrices used by the shader, in display order."""
+    if not has_tev_graph(material):
+        return []
+    data = material_data(material)
+    if not data:
+        return []
+    _mat, _c, _k, used_matrices = _shader_usage(data)
+    return [(index, f"Texture Matrix {index}")
+            for index in sorted(used_matrices)]
+
+
+def shader_parameters(material):
+    """Parameters the material's TEV shader actually uses, in display order."""
+    rows = []
+    for kind, index, label, prop, used in shader_color_parameters(material):
+        if used:
+            rows.append((kind, index, label, prop))
+    for index, label in shader_matrix_parameters(material):
+        rows.append(("texMtx", index, label, f"tex{index}"))
+    return rows
+
+
+def reset_shader_parameter(material, kind, index):
+    data = material_data(material)
+    if data is None:
+        return False
+    defaults = _shader_defaults(material, data)
+
+    if kind == "texMtx":
+        entries = defaults.get("texMtx") or []
+        if not (0 <= index < len(entries)) or not entries[index]:
+            return False
+        default = entries[index]
+        current = data.setdefault("texMtx", [])
+        while len(current) <= index:
+            current.append(None)
+        entry = current[index]
+        if not isinstance(entry, dict):
+            current[index] = copy.deepcopy(default)
+        else:
+            for key in ("scale", "rotation", "translation"):
+                if key in default:
+                    entry[key] = copy.deepcopy(default[key])
+    elif kind == "matColor":
+        entries = defaults.get("matColor") or []
+        if not entries or not entries[0]:
+            return False
+        target = data.setdefault("matColor", [])
+        if not target:
+            target.append([255, 255, 255, 255])
+        target[0] = copy.deepcopy(entries[0])
+        index = 0
+    elif kind == "kColor":
+        entries = defaults.get("kColor") or []
+        if not (0 <= index < len(entries)) or not entries[index]:
+            return False
+        target = data.setdefault("kColor", [])
+        while len(target) <= index:
+            target.append([255, 255, 255, 255])
+        target[index] = copy.deepcopy(entries[index])
+    elif kind == "tevColor":
+        entries = defaults.get("tevColor") or []
+        if not (0 <= index < len(entries)) or not entries[index]:
+            return False
+        target = data.setdefault("tevColor", [])
+        while len(target) <= index:
+            target.append([0, 0, 0, 255])
+        target[index] = copy.deepcopy(entries[index])
+    else:
+        return False
+
+    _write_shader_data(material, data)
+    _update_shader_parameter_nodes(material, kind, index, data)
+    sync_shader_parameters(material, force=True)
+    return True
 
 
 def _raster_tainted_stages(stages):
@@ -4158,6 +4867,7 @@ def _reset_transfer_cache(*_args):
     _TRANSFER_TIMER = False
     _TRANSFER_QUEUE.clear()
     _UNDO_RESTORED = False
+    _SHADER_SYNC_PENDING.clear()
 
 
 @bpy.app.handlers.persistent
@@ -4288,6 +4998,7 @@ def install_texture_recovery():
 
 
 def uninstall_texture_recovery():
+    _SHADER_SYNC_PENDING.clear()
     handlers = bpy.app.handlers.depsgraph_update_post
     if _texture_recovery_handler in handlers:
         handlers.remove(_texture_recovery_handler)
@@ -4475,6 +5186,15 @@ def _texmtx_srt(matrix):
     return ((tx + ox - px, ty + oy - py), -rotation, (sx, sy))
 
 
+def _matrix_is_identity(matrix):
+    """True when a texture matrix would leave the UVs unchanged."""
+    location, rotation, scale = _texmtx_srt(matrix)
+    return (abs(location[0]) < 1e-6 and abs(location[1]) < 1e-6
+            and abs(scale[0] - 1.0) < 1e-6
+            and abs(scale[1] - 1.0) < 1e-6
+            and abs(rotation) < 1e-6)
+
+
 def _btk_node(tree, slot, info):
     matrix = info.get("matrix")
     if matrix is None:
@@ -4483,12 +5203,9 @@ def _btk_node(tree, slot, info):
     node = tree.nodes.get(name)
     if node is not None:
         return node
-    location, rotation, scale = _texmtx_srt(matrix)
-    if (abs(location[0]) < 1e-6 and abs(location[1]) < 1e-6
-            and abs(scale[0] - 1.0) < 1e-6
-            and abs(scale[1] - 1.0) < 1e-6
-            and abs(rotation) < 1e-6):
+    if _matrix_is_identity(matrix):
         return None
+    location, rotation, scale = _texmtx_srt(matrix)
     node = tree.nodes.new("ShaderNodeMapping")
     node.name = name
     node.label = f"BTK texMtx {_matrix_label(info)}"
@@ -4499,6 +5216,94 @@ def _btk_node(tree, slot, info):
     node.inputs["Location"].default_value = (location[0], location[1], 0.0)
     node.inputs["Rotation"].default_value = (0.0, 0.0, rotation)
     node.inputs["Scale"].default_value = (scale[0], scale[1], 1.0)
+    return node
+
+
+def _matrix_uv_slots(data, index):
+    """``(slot, texgen_info)`` pairs whose UVs use matrix *index*."""
+    found = {}
+    orders = data.get("tevOrder") or []
+    for stage_index, _stage in _used_stages(data):
+        if stage_index >= len(orders) or not orders[stage_index]:
+            continue
+        try:
+            texcoord = int(orders[stage_index][0])
+            slot = int(orders[stage_index][1])
+        except (IndexError, TypeError, ValueError):
+            continue
+        info = _texgen_info(data, texcoord)
+        if info.get("matrix_index") != int(index):
+            continue
+        if info.get("matrix_post"):
+            continue
+        # Vertex texgen keeps the matrix inside its node group; those slots
+        # are handled by rebuilding the preview.
+        if info.get("source") in (0, 1, 2, 3):
+            continue
+        if info.get("matrix") is None:
+            continue
+        found.setdefault(slot, info)
+    return list(found.items())
+
+
+def _insert_btk_node(material, slot, info, mapping):
+    """Insert *mapping* between the slot's UV node and the rest of its chain.
+
+    The texture matrix is applied before the indirect offset and before the
+    per-axis Wrap group, so the node goes right after the UV (or texgen)
+    source, not next to the texture node.
+    """
+    tree = material.node_tree
+    if tree is None:
+        return False
+    texture = tree.nodes.get(f"bmd_tex{slot}")
+    if texture is None:
+        return False
+    uv = tree.nodes.get(f"bmd_uv_tex{slot}")
+    if uv is None:
+        uv = _uv_node(tree, material, info.get("uv_index", 0), slot)
+        _place_uv_node(uv, texture)
+
+    source = uv.outputs["UV"]
+    consumer = source.links[0].to_socket if source.is_linked else None
+    if consumer is None:
+        consumer = texture.inputs["Vector"]
+    _link(tree, mapping.inputs["Vector"], source)
+    _link(tree, consumer, mapping.outputs["Vector"])
+    return True
+
+
+def _ensure_btk_node(material, slot, info):
+    """Create/update the BTK mapping for one slot; ``None`` for identity."""
+    tree = getattr(material, "node_tree", None)
+    matrix = info.get("matrix")
+    if tree is None or matrix is None:
+        return None
+    name = f"bmd_btk_tex{slot}"
+    node = tree.nodes.get(name)
+    if node is not None and node.type != "MAPPING":
+        # Vertex texgen group or another generated node owns this slot.
+        return None
+    if node is None:
+        if (tree.nodes.get(f"bmd_tex{slot}") is None
+                or _matrix_is_identity(matrix)):
+            return None
+        node = tree.nodes.new("ShaderNodeMapping")
+        node.name = name
+        node.vector_type = "POINT"
+        created = True
+    else:
+        created = False
+    location, rotation, scale = _texmtx_srt(matrix)
+    node.label = f"BTK texMtx {_matrix_label(info)}"
+    node[ANIM_PROP] = ANIM_BTK
+    node["bmd_anim_component"] = "srt"
+    _tag_btk(node, slot, info)
+    node.inputs["Location"].default_value = (location[0], location[1], 0.0)
+    node.inputs["Rotation"].default_value = (0.0, 0.0, rotation)
+    node.inputs["Scale"].default_value = (scale[0], scale[1], 1.0)
+    if created:
+        _insert_btk_node(material, slot, info, node)
     return node
 
 
@@ -5644,6 +6449,7 @@ def apply_shader_preset(material, owner, preset):
         if key in material:
             del material[key]
     material["bmd_material"] = json.dumps(data, separators=(",", ":"))
+    capture_shader_defaults(material)
     bc.set_material_texture_slots(material, slots)
 
     _apply_data_settings(material, data)
