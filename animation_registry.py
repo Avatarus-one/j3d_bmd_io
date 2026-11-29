@@ -1681,8 +1681,8 @@ def _sync_active_entry():
     return None
 
 
-@bpy.app.handlers.persistent
-def _depsgraph_update_post(_scene, _depsgraph):
+def _schedule_sync():
+    """Queue ``_sync_active_entry`` once, outside the current evaluation."""
     global _SYNC_SCHEDULED
 
     if _SYNCING:
@@ -1699,6 +1699,21 @@ def _depsgraph_update_post(_scene, _depsgraph):
 
 
 @bpy.app.handlers.persistent
+def _depsgraph_update_post(_scene, _depsgraph):
+    _schedule_sync()
+
+
+@bpy.app.handlers.persistent
+def _frame_change_post(_scene, _depsgraph=None):
+    # Animation playback changes the frame without running the depsgraph update
+    # handlers, so switching the active armature/mesh mid-playback was only
+    # noticed when the selection change happened to tag the depsgraph.  Checking
+    # the owner on every frame change makes the scene range follow the active
+    # model while playing as well.
+    _schedule_sync()
+
+
+@bpy.app.handlers.persistent
 def _load_post_ensure_animations(*_args):
     global _SYNC_SCHEDULED
 
@@ -1708,6 +1723,9 @@ def _load_post_ensure_animations(*_args):
     # in case this module was registered by an older build or a reload.
     if _depsgraph_update_post not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(_depsgraph_update_post)
+
+    if _frame_change_post not in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.append(_frame_change_post)
 
     context = bpy.context
 
@@ -1751,6 +1769,9 @@ def register_properties():
     if _depsgraph_update_post not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(_depsgraph_update_post)
 
+    if _frame_change_post not in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.append(_frame_change_post)
+
     if not bpy.app.timers.is_registered(_scan_all_registries):
         bpy.app.timers.register(_scan_all_registries, first_interval=0.5)
 
@@ -1785,6 +1806,11 @@ def unregister_properties():
 
     try:
         bpy.app.handlers.depsgraph_update_post.remove(_depsgraph_update_post)
+    except ValueError:
+        pass
+
+    try:
+        bpy.app.handlers.frame_change_post.remove(_frame_change_post)
     except ValueError:
         pass
 
