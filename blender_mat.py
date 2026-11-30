@@ -2095,6 +2095,18 @@ def schedule_shader_parameter_sync(material):
 
 
 
+def _stored_shader_defaults(material):
+    """Imported shader defaults without writing anything (safe in draw)."""
+    raw = material.get(SHADER_DEFAULTS_PROP) if material is not None else None
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def _shader_defaults(material, data):
     """Static values of the shader parameters, captured before the first edit."""
     raw = material.get(SHADER_DEFAULTS_PROP) if material is not None else None
@@ -2333,9 +2345,29 @@ def _material_preview_owner(material):
 
 
 def refresh_material_preview(material):
-    """Rebuild generated preview nodes from the current MAT3 data."""
+    """Rebuild generated preview nodes from the current material data."""
+    if material is None:
+        return False
     data = material_data(material)
-    owner = _material_preview_owner(material) if material is not None else None
+    owner = _material_preview_owner(material)
+    if material.get("bmd_simple"):
+        # Simple materials (Create BMD Material / Import Shaders off) have no
+        # TEV graph; rebuild them through the simple preview path.
+        if owner is None:
+            return False
+        if data:
+            images, samplers, _names = _owner_texture_maps(owner)
+            try:
+                build_simple_import_material(material, data, images,
+                                             samplers=samplers)
+            except Exception:
+                return False
+            return True
+        try:
+            return bool(create_material(material, owner,
+                                        material.bmd.render_mode))
+        except Exception:
+            return False
     if data is None or owner is None:
         return False
     images, samplers, _names = _owner_texture_maps(owner)
@@ -2359,10 +2391,7 @@ def _update_shader_parameter_nodes(material, kind, index, data):
         return
 
     if kind == "texMtx":
-        entry = _shader_matrix_entry(data, index) or _IDENTITY_TEXMTX
-        rebuild = False
         created = False
-        location, rotation, scale = _texmtx_srt(entry)
         for node in tree.nodes:
             if node.get(ANIM_PROP) != ANIM_BTK:
                 continue
@@ -2374,38 +2403,36 @@ def _update_shader_parameter_nodes(material, kind, index, data):
                 continue
             if node_index != index:
                 continue
-            if node.type == "MAPPING":
-                node.inputs["Location"].default_value = (
-                    location[0], location[1], 0.0)
-                node.inputs["Rotation"].default_value = (
-                    0.0, 0.0, rotation)
-                node.inputs["Scale"].default_value = (
-                    scale[0], scale[1], 1.0)
-            else:
-                rebuild = True
-        # Identity matrices have no BTK node by default.  Editing the matrix
-        # to a non-identity value creates the missing Mapping now, before the
-        # indirect offset and Wrap nodes (the same position the importer uses).
-        for slot, info in _matrix_uv_slots(data, index):
-            if tree.nodes.get(f"bmd_btk_tex{slot}") is not None:
+            slot = int(node.get("bmd_btk_slot", -1))
+            info = _slot_info(data, slot, index)
+            if info is None:
                 continue
-            if _ensure_btk_node(material, slot, info) is not None:
-                created = True
+            if node.type == "MAPPING":
+                values = _mapping_values(info)
+                if values is not None:
+                    _set_mapping_values(node, values)
+            else:
+                # Texgen: the matrix lives inside the group.  Rewrite only the
+                # row-value nodes; never the group structure or the material.
+                final = _texgen_matrix(info.get("matrix"))
+                _update_texgen_group(node.node_tree, final, info)
+        # UV slots have an external Mapping.  Identity matrices have none;
+        # editing one to a non-identity value creates it in place.
+        for slot, info in _matrix_slots(data, index):
+            _node, made = _ensure_btk_node(material, slot, info)
+            created = created or made
         if created:
             try:
                 layout_material_tree(material)
             except Exception:
                 pass
-            # A new BTK Mapping is taller than the row it joins: refresh the
+            # A new Mapping is taller than the row it joins: refresh the
             # editors so the TEV frame height and the blocks below it update.
             _tag_redraw_all()
-        if rebuild:
-            refresh_material_preview(material)
-        else:
-            try:
-                tree.update_tag()
-            except Exception:
-                pass
+        try:
+            tree.update_tag()
+        except Exception:
+            pass
         return
 
     values = _shader_color_values(data, kind, index)
@@ -2585,6 +2612,19 @@ def shader_color_parameters(material):
     return rows
 
 
+def _matrix_usage(data, index):
+    """Usage labels of one texMtx, e.g. ``UV`` or ``Normal texGen``."""
+    usages = set()
+    for _slot, info in _matrix_slots(data, index):
+        source = info.get("source")
+        if source in (0, 1, 2, 3):
+            kind = _TEXGEN_KINDS.get(source, "Pos")
+            usages.add(f"{kind} texGen")
+        else:
+            usages.add("UV")
+    return usages
+
+
 def shader_matrix_parameters(material):
     """Texture matrices used by the shader, in display order."""
     if not has_tev_graph(material):
@@ -2593,8 +2633,11 @@ def shader_matrix_parameters(material):
     if not data:
         return []
     _mat, _c, _k, used_matrices = _shader_usage(data)
-    return [(index, f"Texture Matrix {index}")
-            for index in sorted(used_matrices)]
+    rows = []
+    for index in sorted(used_matrices):
+        kinds = ", ".join(sorted(_matrix_usage(data, index)))
+        rows.append((index, f"texMtx {index} · {kinds or 'unused'}"))
+    return rows
 
 
 def shader_parameters(material):
@@ -2660,6 +2703,214 @@ def reset_shader_parameter(material, kind, index):
     _write_shader_data(material, data)
     _update_shader_parameter_nodes(material, kind, index, data)
     sync_shader_parameters(material, force=True)
+    return True
+
+
+def shader_parameter_is_default(material, kind, index, data=None,
+                                defaults=None):
+    """True when a colour/matrix still equals its imported value."""
+    if data is None:
+        data = material_data(material)
+    if defaults is None:
+        defaults = _stored_shader_defaults(material)
+    if data is None or defaults is None:
+        return True
+
+    index = int(index)
+    if kind == "texMtx":
+        entries = data.get("texMtx") or []
+        default_entries = defaults.get("texMtx") or []
+        current = entries[index] if 0 <= index < len(entries) else None
+        default = (default_entries[index]
+                   if 0 <= index < len(default_entries) else None)
+        if not isinstance(current, dict) or not isinstance(default, dict):
+            return True
+        for key in ("scale", "rotation", "translation"):
+            if key not in default:
+                continue
+            left = current.get(key)
+            right = default.get(key)
+            if left is None or right is None:
+                return False
+            try:
+                if isinstance(left, (int, float)):
+                    left = [float(left)]
+                else:
+                    left = [float(value) for value in left]
+                if isinstance(right, (int, float)):
+                    right = [float(right)]
+                else:
+                    right = [float(value) for value in right]
+            except (TypeError, ValueError):
+                return False
+            if len(left) != len(right):
+                return False
+            if any(abs(a - b) > 1e-5 for a, b in zip(left, right)):
+                return False
+        return True
+
+    if kind == "matColor":
+        current = (data.get("matColor") or [None])[0]
+        default = (defaults.get("matColor") or [None])[0]
+    elif kind == "tevColor":
+        current = _shader_color_entry(data, "tevColor", index)
+        default = _shader_color_entry(defaults, "tevColor", index)
+    elif kind == "kColor":
+        current = _shader_color_entry(data, "kColor", index)
+        default = _shader_color_entry(defaults, "kColor", index)
+    else:
+        return True
+    if current is None or default is None:
+        return True
+    try:
+        return [int(value) for value in current[:4]] == [
+            int(value) for value in default[:4]]
+    except (TypeError, ValueError):
+        return False
+
+
+def _shader_color_entry(data, table, index):
+    entries = data.get(table) or []
+    if not (0 <= index < len(entries)):
+        return None
+    entry = entries[index]
+    return list(entry)[:4] if entry else None
+
+
+def shader_clipboard_matches(kind, text):
+    """True when clipboard *text* can be pasted into this field kind."""
+    try:
+        payload = json.loads(text or "")
+    except (TypeError, ValueError):
+        return False
+    if (not isinstance(payload, dict)
+            or payload.get("bmd_shader") != SHADER_CLIP_FORMAT):
+        return False
+    if kind == "texMtx":
+        if payload.get("kind") != "matrix":
+            return False
+        try:
+            location = [float(value)
+                        for value in list(payload.get("location") or [])[:2]]
+            scale = [float(value)
+                     for value in list(payload.get("scale") or [])[:2]]
+            rotation = float(payload.get("rotation", 0.0))
+        except (TypeError, ValueError):
+            return False
+        return (len(location) == 2 and len(scale) == 2
+                and all(math.isfinite(value)
+                        for value in location + scale + [rotation]))
+    if payload.get("kind") != "color":
+        return False
+    try:
+        values = [float(value)
+                  for value in list(payload.get("value") or [])[:4]]
+    except (TypeError, ValueError):
+        return False
+    return len(values) == 4 and all(math.isfinite(value) for value in values)
+
+
+SHADER_CLIP_FORMAT = "bmd-shader-v1"
+
+
+def _shader_clipboard_group(material, index):
+    params = getattr(getattr(material, "bmd", None), "shader_params", None)
+    if params is None:
+        return None
+    return getattr(params, f"tex{int(index)}", None)
+
+
+def _shader_clipboard_prop(material, kind, index):
+    params = getattr(getattr(material, "bmd", None), "shader_params", None)
+    if params is None:
+        return None, None
+    if kind == "matColor":
+        return params, "mat_color"
+    if kind == "tevColor":
+        return params, f"c{int(index)}"
+    if kind == "kColor":
+        return params, f"k{int(index)}"
+    return None, None
+
+
+def shader_value_text(material, kind, index):
+    """Serialize one shader colour or texture matrix for the clipboard.
+
+    Rotation is stored in degrees so the copied text stays readable; the
+    property itself uses radians, like any Blender angle field.
+    """
+    if material is None:
+        return ""
+    if kind == "texMtx":
+        group = _shader_clipboard_group(material, index)
+        if group is None:
+            return ""
+        payload = {
+            "bmd_shader": SHADER_CLIP_FORMAT,
+            "kind": "matrix",
+            "location": [float(group.location[0]), float(group.location[1])],
+            "rotation": math.degrees(float(group.rotation)),
+            "scale": [float(group.scale[0]), float(group.scale[1])],
+        }
+    else:
+        params, prop = _shader_clipboard_prop(material, kind, index)
+        if params is None or prop is None:
+            return ""
+        payload = {
+            "bmd_shader": SHADER_CLIP_FORMAT,
+            "kind": "color",
+            "value": [float(value) for value in getattr(params, prop)],
+        }
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def apply_shader_value_text(material, kind, index, text):
+    """Paste a colour or texture matrix copied with `shader_value_text`."""
+    if material is None:
+        return False
+    try:
+        payload = json.loads(text or "")
+    except (TypeError, ValueError):
+        return False
+    if (not isinstance(payload, dict)
+            or payload.get("bmd_shader") != SHADER_CLIP_FORMAT):
+        return False
+
+    if kind == "texMtx":
+        if payload.get("kind") != "matrix":
+            return False
+        try:
+            location = [float(value)
+                        for value in list(payload.get("location") or [])[:2]]
+            scale = [float(value)
+                     for value in list(payload.get("scale") or [])[:2]]
+            rotation = float(payload.get("rotation", 0.0))
+        except (TypeError, ValueError):
+            return False
+        if (len(location) != 2 or len(scale) != 2
+                or not all(math.isfinite(value)
+                           for value in location + scale + [rotation])):
+            return False
+        write_shader_matrix(
+            material, index,
+            (location[0], location[1], math.radians(rotation),
+             scale[0], scale[1]))
+        sync_shader_parameters(material, force=True)
+        return True
+
+    if payload.get("kind") != "color":
+        return False
+    params, prop = _shader_clipboard_prop(material, kind, index)
+    if params is None or prop is None:
+        return False
+    try:
+        values = [float(value)
+                  for value in list(payload.get("value") or [])[:4]]
+    except (TypeError, ValueError):
+        return False
+    if len(values) != 4 or not all(math.isfinite(value) for value in values):
+        return False
+    setattr(params, prop, [max(0.0, min(1.0, value)) for value in values])
     return True
 
 
@@ -3224,6 +3475,16 @@ def _env_srt_translation(srt):
     return out
 
 
+_TEXGEN_ENV = Matrix(((0.5, 0.0, 0.5, 0.0),
+                      (0.0, -0.5, 0.5, 0.0),
+                      (0.0, 0.0, 1.0, 0.0),
+                      (0.0, 0.0, 0.0, 1.0)))
+_TEXGEN_ENV_OLD = Matrix(((0.5, 0.0, 0.0, 0.5),
+                          (0.0, -0.5, 0.0, 0.5),
+                          (0.0, 0.0, 1.0, 0.0),
+                          (0.0, 0.0, 0.0, 1.0)))
+
+
 def _texgen_matrix(matrix):
     """Final 4x4 texture matrix for a MAT3 texMtx entry.
 
@@ -3239,14 +3500,8 @@ def _texgen_matrix(matrix):
     projection = Matrix((raw[0:4], raw[4:8], raw[8:12], raw[12:16]))
     srt = _texgen_srt(matrix)
     effect, _maya = _texgen_effect(matrix)
-    env = Matrix(((0.5, 0.0, 0.5, 0.0),
-                  (0.0, -0.5, 0.5, 0.0),
-                  (0.0, 0.0, 1.0, 0.0),
-                  (0.0, 0.0, 0.0, 1.0)))
-    env_old = Matrix(((0.5, 0.0, 0.0, 0.5),
-                      (0.0, -0.5, 0.0, 0.5),
-                      (0.0, 0.0, 1.0, 0.0),
-                      (0.0, 0.0, 0.0, 1.0)))
+    env = _TEXGEN_ENV
+    env_old = _TEXGEN_ENV_OLD
     tex = srt.copy()
     tex[0][2] = tex[0][3]
     tex[1][2] = tex[1][3]
@@ -3391,49 +3646,74 @@ _TEXGEN_KINDS = {0: "Pos", 1: "Normal", 2: "Binormal", 3: "Tangent"}
 _TEXGEN_VIEW_EFFECTS = (1, 6, 7)        # ENVMAP_BASIC / ENVMAP_OLD / ENVMAP
 
 
-def _new_pos_texgen_group(material, slot, info, kind="Pos"):
-    """Node group evaluating a vertex-vector texMtx 3x4/2x4 matrix.
+def _reset_node_group(name, owner, signature, inputs, outputs):
+    """Reuse a generated node group, rebuilding it when its inputs change.
 
-    The whole chain lives inside the group: the Geometry node, the optional
-    camera transform of the view-space effects, the axis conversion and the
-    matrix rows.  Only the unit scale is an input.
+    A group that is open in a Node Editor must not be freed, so stale contents
+    are rebuilt in place rather than replacing the datablock.
     """
-    matrix = info.get("matrix")
-    gen_type = info.get("gen_type")
-    if matrix is None or gen_type not in (0, 1):
-        return None
-    final = _texgen_matrix(matrix)
-    if final is None:
-        return None
-    effect, _maya = _texgen_effect(matrix)
-    name = (f"BMD {kind} TexGen {material.name} S{slot} "
-            f"M{_matrix_label(info)} T{gen_type} E{effect}")
+    signature_text = repr(signature)
     group = bpy.data.node_groups.get(name)
     if group is not None:
-        return group
-    group = bpy.data.node_groups.new(name, "ShaderNodeTree")
-    group["bmd_pos_texgen_owner"] = material.name
+        if (group.get("bmd_pos_texgen_owner") == owner
+                and group.get("bmd_group_signature") == signature_text):
+            return group, False
+        # Rebuild the contents but keep the interface sockets: replacing them
+        # recreates the group node's sockets and silently breaks its links in
+        # the material tree (the "texgen node detaches" bug).
+        group.nodes.clear()
+    else:
+        group = bpy.data.node_groups.new(name, "ShaderNodeTree")
+    group["bmd_pos_texgen_owner"] = owner
+    group["bmd_group_signature"] = signature_text
     interface = getattr(group, "interface", None)
     if interface is not None:
-        interface.new_socket("Unit Scale", in_out="INPUT",
-                             socket_type="NodeSocketFloat")
-        interface.new_socket("UV", in_out="OUTPUT",
-                             socket_type="NodeSocketVector")
+        existing = {item.name for item in interface.items_tree
+                    if getattr(item, "in_out", None) in {"INPUT", "OUTPUT"}}
+        for label, socket_type in inputs:
+            if label not in existing:
+                interface.new_socket(label, in_out="INPUT",
+                                     socket_type=socket_type)
+        for label, socket_type in outputs:
+            if label not in existing:
+                interface.new_socket(label, in_out="OUTPUT",
+                                     socket_type=socket_type)
     else:  # Blender < 4.0
-        group.inputs.new("NodeSocketFloat", "Unit Scale")
-        group.outputs.new("NodeSocketVector", "UV")
+        for label, socket_type in inputs:
+            if label not in group.inputs:
+                group.inputs.new(socket_type, label)
+        for label, socket_type in outputs:
+            if label not in group.outputs:
+                group.outputs.new(socket_type, label)
+    return group, True
 
+
+def _texgen_group_interface_ok(group):
+    """True when a generated group still exposes the sockets it needs."""
+    interface = getattr(group, "interface", None)
+    if interface is not None:
+        names = {(item.in_out, item.name) for item in interface.items_tree
+                 if getattr(item, "in_out", None) in {"INPUT", "OUTPUT"}}
+        return (("INPUT", "Unit Scale") in names
+                and ("OUTPUT", "UV") in names)
+    return "Unit Scale" in group.inputs and "UV" in group.outputs
+
+
+def _build_texgen_group_nodes(group, source, gen_type, view, final):
+    """(Re)build the generated math inside *group*.
+
+    The group interface is intentionally untouched: external links target its
+    sockets, so recreating the interface would detach the group node.
+    """
+    group.nodes.clear()
     node_in = group.nodes.new("NodeGroupInput")
     node_in.location = (-1100.0, 0.0)
     node_out = group.nodes.new("NodeGroupOutput")
     node_out.location = (900.0, 0.0)
 
-    # The imported mesh is stored in Blender axes: the group converts the
-    # vector back to J3D axes and scales positions to raw BMD units.
     geometry = group.nodes.new("ShaderNodeNewGeometry")
     geometry.name = "Geometry"
     geometry.location = (-1000.0, 0.0)
-    source = int(info.get("source", 0) or 0)
     if source == 2:                          # binormal = normal x tangent
         cross = group.nodes.new("ShaderNodeVectorMath")
         cross.operation = "CROSS_PRODUCT"
@@ -3444,13 +3724,13 @@ def _new_pos_texgen_group(material, slot, info, kind="Pos"):
     else:
         output = {0: "Position", 1: "Normal", 3: "Tangent"}.get(source)
         if output is None:
-            return group
+            group.links.new(geometry.outputs["Position"],
+                            node_out.inputs["UV"])
+            _layout_tree(group)
+            return
         vector = geometry.outputs[output]
 
-    view = effect in _TEXGEN_VIEW_EFFECTS
     if view:
-        # These effects follow the camera rotation.  GX view space is
-        # (right, up, backward); Blender's camera space is (right, up, -forward).
         transform = group.nodes.new("ShaderNodeVectorTransform")
         transform.vector_type = "VECTOR"
         transform.convert_from = "WORLD"
@@ -3465,15 +3745,13 @@ def _new_pos_texgen_group(material, slot, info, kind="Pos"):
     unit = node_in.outputs["Unit Scale"]
 
     def scaled(channel, sign=1.0, y=0.0):
-        node = _new_math(group, "MULTIPLY", separate.outputs[channel], unit,
-                         (-340.0, y))
+        node = _new_math(group, "MULTIPLY", separate.outputs[channel],
+                         unit, (-340.0, y))
         if sign != 1.0:
             node = _new_math(group, "MULTIPLY", node.outputs[0], sign,
                              (-200.0, y))
         return node.outputs[0]
 
-    # Axis conversion, fused with the view swizzle: object vectors become
-    # (x, z, -y), camera vectors (x, y, -z).
     combine_position = group.nodes.new("ShaderNodeCombineXYZ")
     combine_position.location = (-40.0, 0.0)
     group.links.new(scaled("X", y=120.0), combine_position.inputs["X"])
@@ -3489,31 +3767,25 @@ def _new_pos_texgen_group(material, slot, info, kind="Pos"):
 
     def row(index):
         dot = _new_vmath(
-            group, "DOT_PRODUCT", position,
-            (final[index][0], final[index][1], final[index][2]),
-            (100.0, 100.0 - index * 160.0)
-        ).outputs["Value"]
-        translation = final[index][3]
-        if abs(translation) < 1e-6:
-            return dot
-        return _new_math(
-            group, "ADD", dot, translation,
-            (280.0, 100.0 - index * 160.0)
-        ).outputs[0]
+            group, "DOT_PRODUCT", position, (0.0, 0.0, 0.0),
+            (100.0, 100.0 - index * 160.0)).outputs["Value"]
+        dot.node.name = f"bmd_texmtx_row{index}"
+        add = _new_math(
+            group, "ADD", dot, 0.0,
+            (280.0, 100.0 - index * 160.0)).outputs[0]
+        add.node.name = f"bmd_texmtx_row{index}_add"
+        return add
 
     s = row(0)
     t = row(1)
+    q = row(2)
     if gen_type == 0:                       # Matrix3x4: divide by Q
-        q = row(2)
         u = _new_math(group, "DIVIDE", s, q,
                       (440.0, 100.0)).outputs[0]
         v = _new_math(group, "DIVIDE", t, q,
                       (440.0, -60.0)).outputs[0]
     else:                                   # Matrix2x4
         u, v = s, t
-    # GX texcoords put V=0 at the top of the texture, imported UV layers are
-    # flipped for Blender's bottom-left origin.  Flip the generated V the same
-    # way so the projection matches the texture orientation of the game.
     v = _new_math(group, "SUBTRACT", 1.0, v,
                   (580.0, -60.0)).outputs[0]
     combine = group.nodes.new("ShaderNodeCombineXYZ")
@@ -3523,32 +3795,93 @@ def _new_pos_texgen_group(material, slot, info, kind="Pos"):
     combine.inputs["Z"].default_value = 0.0
     group.links.new(combine.outputs["Vector"], node_out.inputs["UV"])
     _layout_tree(group)
+
+
+def _new_texgen_group(material, slot, info, kind, matrix):
+    """Group holding the texMtx SRT/projection and the Geometry source.
+
+    The matrix stays inside the group.  Only the row-value nodes are rewritten
+    when the matrix changes; the group itself and its links are never rebuilt
+    for a value edit.  Groups saved by older builds are migrated in place once,
+    on their first edit.
+    """
+    final = _texgen_matrix(matrix)
+    if final is None:
+        return None
+    source = int(info.get("source", 0) or 0)
+    gen_type = info.get("gen_type")
+    effect = _texgen_effect(matrix)[0]
+    view = effect in _TEXGEN_VIEW_EFFECTS
+    signature = ("texgen", source, gen_type, bool(view))
+    label = _matrix_label(info)
+    name = (f"BMD {kind} texGen {label} {material.name} S{slot} "
+            f"T{gen_type}")
+    group, rebuilt = _reset_node_group(
+        name, material.name, signature,
+        [("Unit Scale", "NodeSocketFloat")],
+        [("UV", "NodeSocketVector")])
+    if rebuilt:
+        _build_texgen_group_nodes(group, source, gen_type, view, final)
+    _update_texgen_group(group, final)
     return group
 
 
-def _vector_texgen(material, tree, node, slot, info, unit_scale):
-    """UV from position/normal/binormal/tangent through a texMtx group.
+def _update_texgen_group(group, final, info=None):
+    """Refresh only the row math nodes of an existing texgen group.
 
-    The Geometry node and the camera transform live inside the group, so the
-    tree keeps only the group node next to the texture it feeds.
+    Groups saved by older addon versions used Blender's default node names
+    (``Vector Math``, ``Math.001``, ...), so there is nothing to update in
+    place.  When *info* is supplied, migrate such a group by rebuilding its
+    internals; its interface, name and external links are preserved.
     """
+    if group is None or final is None:
+        return False
+    if group.nodes.get("bmd_texmtx_row0") is None:
+        matrix = info.get("matrix") if info is not None else None
+        if matrix is None or not _texgen_group_interface_ok(group):
+            return False
+        effect = _texgen_effect(matrix)[0]
+        _build_texgen_group_nodes(
+            group, int(info.get("source", 0) or 0), info.get("gen_type"),
+            effect in _TEXGEN_VIEW_EFFECTS, final)
+        _update_texgen_group(group, final)
+        return True
+    changed = False
+    for index in range(3):
+        dot = group.nodes.get(f"bmd_texmtx_row{index}")
+        if dot is not None and len(dot.inputs) > 1:
+            value = (float(final[index][0]), float(final[index][1]),
+                     float(final[index][2]))
+            if tuple(dot.inputs[1].default_value) != value:
+                dot.inputs[1].default_value = value
+                changed = True
+        add = group.nodes.get(f"bmd_texmtx_row{index}_add")
+        if add is not None and len(add.inputs) > 1:
+            value = float(final[index][3])
+            if abs(float(add.inputs[1].default_value) - value) > 1e-7:
+                add.inputs[1].default_value = value
+                changed = True
+    return changed
+
+
+def _vector_texgen(material, tree, node, slot, info, unit_scale):
+    """UV from position/normal/binormal/tangent through a texgen group."""
     source = int(info.get("source", 0) or 0)
     kind = _TEXGEN_KINDS.get(source, "Pos")
-    group = _new_pos_texgen_group(material, slot, info, kind)
+    matrix = info.get("matrix")
+    group = _new_texgen_group(material, slot, info, kind, matrix)
     if group is None:
         return None
-    # A slot can be sampled by several TEV stages; reuse the group node.
-    suffix = "pos_texgen" if source == 0 else f"{kind.lower()}_texgen"
-    name = f"bmd_{suffix}{slot}"
-    existing = tree.nodes.get(name)
-    if (existing is not None and existing.type == "GROUP"
-            and existing.node_tree == group):
-        return existing.outputs["UV"]
-    if existing is not None:
-        tree.nodes.remove(existing)
-    group_node = tree.nodes.new("ShaderNodeGroup")
-    group_node.node_tree = group
-    group_node.name = name
+    prefix = "pos" if source == 0 else kind.lower()
+    name = f"bmd_{prefix}_texgen{slot}"
+    group_node = tree.nodes.get(name)
+    if (group_node is None or group_node.type != "GROUP"
+            or group_node.node_tree != group):
+        if group_node is not None:
+            tree.nodes.remove(group_node)
+        group_node = tree.nodes.new("ShaderNodeGroup")
+        group_node.name = name
+        group_node.node_tree = group
     group_node.label = f"{kind} texGen {_matrix_label(info)}"
     _tag_btk(group_node, slot, info)
     group_node.location = (node.location.x - 780.0, node.location.y - 420.0)
@@ -5196,6 +5529,7 @@ def _matrix_is_identity(matrix):
 
 
 def _btk_node(tree, slot, info):
+    """External Mapping for a UV texture-coordinate slot."""
     matrix = info.get("matrix")
     if matrix is None:
         return None
@@ -5208,7 +5542,7 @@ def _btk_node(tree, slot, info):
     location, rotation, scale = _texmtx_srt(matrix)
     node = tree.nodes.new("ShaderNodeMapping")
     node.name = name
-    node.label = f"BTK texMtx {_matrix_label(info)}"
+    node.label = f"texMtx {_matrix_label(info)}"
     node[ANIM_PROP] = ANIM_BTK
     node["bmd_anim_component"] = "srt"
     _tag_btk(node, slot, info)
@@ -5219,8 +5553,34 @@ def _btk_node(tree, slot, info):
     return node
 
 
-def _matrix_uv_slots(data, index):
-    """``(slot, texgen_info)`` pairs whose UVs use matrix *index*."""
+def _set_mapping_values(node, values):
+    location, rotation, scale = values
+    changed = False
+    for name, value in (
+            ("Location", (location[0], location[1], 0.0)),
+            ("Rotation", (0.0, 0.0, rotation)),
+            ("Scale", (scale[0], scale[1], 1.0))):
+        socket = node.inputs.get(name)
+        if socket is None:
+            continue
+        current = tuple(float(item) for item in socket.default_value)
+        wanted = tuple(float(item) for item in value)
+        if current != wanted:
+            socket.default_value = wanted
+            changed = True
+    return changed
+
+
+def _mapping_values(info):
+    """Mapping Location/Rotation/Scale for a UV slot's texture matrix."""
+    matrix = info.get("matrix")
+    if matrix is None or info.get("source") in (0, 1, 2, 3):
+        return None
+    return _texmtx_srt(matrix)
+
+
+def _matrix_slots(data, index):
+    """All texture slots driven by matrix *index* (UV and texgen)."""
     found = {}
     orders = data.get("tevOrder") or []
     for stage_index, _stage in _used_stages(data):
@@ -5236,23 +5596,34 @@ def _matrix_uv_slots(data, index):
             continue
         if info.get("matrix_post"):
             continue
-        # Vertex texgen keeps the matrix inside its node group; those slots
-        # are handled by rebuilding the preview.
-        if info.get("source") in (0, 1, 2, 3):
-            continue
         if info.get("matrix") is None:
             continue
         found.setdefault(slot, info)
     return list(found.items())
 
 
-def _insert_btk_node(material, slot, info, mapping):
-    """Insert *mapping* between the slot's UV node and the rest of its chain.
+def _slot_info(data, slot, matrix_index=None):
+    """First texgen info for texture *slot* (optionally matrix *index*)."""
+    orders = data.get("tevOrder") or []
+    for stage_index, _stage in _used_stages(data):
+        if stage_index >= len(orders) or not orders[stage_index]:
+            continue
+        try:
+            if int(orders[stage_index][1]) != int(slot):
+                continue
+            texcoord = int(orders[stage_index][0])
+        except (IndexError, TypeError, ValueError):
+            continue
+        info = _texgen_info(data, texcoord)
+        if (matrix_index is not None
+                and info.get("matrix_index") != int(matrix_index)):
+            continue
+        return info
+    return None
 
-    The texture matrix is applied before the indirect offset and before the
-    per-axis Wrap group, so the node goes right after the UV (or texgen)
-    source, not next to the texture node.
-    """
+
+def _insert_btk_node(material, slot, info, mapping):
+    """Insert the Mapping after the slot's UV node."""
     tree = material.node_tree
     if tree is None:
         return False
@@ -5274,37 +5645,38 @@ def _insert_btk_node(material, slot, info, mapping):
 
 
 def _ensure_btk_node(material, slot, info):
-    """Create/update the BTK mapping for one slot; ``None`` for identity."""
+    """Create/update the external Mapping for a UV slot."""
     tree = getattr(material, "node_tree", None)
     matrix = info.get("matrix")
     if tree is None or matrix is None:
-        return None
+        return None, False
+    if info.get("source") in (0, 1, 2, 3):
+        return None, False
+    values = _mapping_values(info)
+    if values is None:
+        return None, False
     name = f"bmd_btk_tex{slot}"
     node = tree.nodes.get(name)
     if node is not None and node.type != "MAPPING":
-        # Vertex texgen group or another generated node owns this slot.
-        return None
+        return None, False
     if node is None:
         if (tree.nodes.get(f"bmd_tex{slot}") is None
                 or _matrix_is_identity(matrix)):
-            return None
+            return None, False
         node = tree.nodes.new("ShaderNodeMapping")
         node.name = name
         node.vector_type = "POINT"
         created = True
     else:
         created = False
-    location, rotation, scale = _texmtx_srt(matrix)
-    node.label = f"BTK texMtx {_matrix_label(info)}"
+    node.label = f"texMtx {_matrix_label(info)}"
     node[ANIM_PROP] = ANIM_BTK
     node["bmd_anim_component"] = "srt"
     _tag_btk(node, slot, info)
-    node.inputs["Location"].default_value = (location[0], location[1], 0.0)
-    node.inputs["Rotation"].default_value = (0.0, 0.0, rotation)
-    node.inputs["Scale"].default_value = (scale[0], scale[1], 1.0)
+    _set_mapping_values(node, values)
     if created:
         _insert_btk_node(material, slot, info, node)
-    return node
+    return node, created
 
 
 def _attach_texgen(material, node, slot, info, offset=None, unit_scale=1.0):
@@ -5348,12 +5720,14 @@ def _attach_texgen(material, node, slot, info, offset=None, unit_scale=1.0):
 
 def _bpk_rgb(tree, kind, value, location, suffix="", label=None):
     return _anim_rgb(tree, f"bmd_bpk_{kind}{suffix}", ANIM_BPK, value, location,
-                     label or f"BPK {kind}Color", table=kind, index=0)
+                     label or ("Material Color" if kind == "mat"
+                                else f"{kind.title()} Color"), table=kind, index=0)
 
 
 def _bpk_alpha(tree, kind, value, location, suffix="", label=None):
     return _anim_alpha(tree, f"bmd_bpk_{kind}_a{suffix}", ANIM_BPK, value,
-                       location, label or f"BPK {kind} alpha",
+                       location, label or ("Material Color alpha" if kind == "mat"
+                                else f"{kind.title()} Color alpha"),
                        table=kind, index=0)
 
 
@@ -5385,10 +5759,10 @@ def _build_raster(material, data, with_alpha=True, with_color=True,
     y = anchor.location.y + 260.0
     label_suffix = "" if index == 0 else f" {block}"
     rgb = (_bpk_rgb(tree, "mat", value, (x, y), suffix,
-                    f"BPK matColor{label_suffix}")
+                    f"Material Color{label_suffix}")
            if with_color else None)
     alpha = (_bpk_alpha(tree, "mat", value, (x, y + 120.0), suffix,
-                        f"BPK mat alpha{label_suffix}")
+                        f"Material Color alpha{label_suffix}")
              if with_alpha else None)
     vertex_source = bool(channel and len(channel) > 1 and channel[1] == 1)
 
@@ -5526,12 +5900,12 @@ class _TevBuilder:
                 node = _anim_alpha(
                     self.tree, f"bmd_brk_c{index}_a{suffix}", ANIM_BRK,
                     value, (location[0], location[1] - 100.0),
-                    f"BRK C{index} alpha", table="c", index=index,
+                    f"C{index} alpha", table="c", index=index,
                     wrap=not raw)
             else:
                 node = _anim_rgb(
                     self.tree, f"bmd_brk_c{index}{suffix}", ANIM_BRK, value,
-                    location, f"BRK C{index}", table="c", index=index,
+                    location, f"C{index}", table="c", index=index,
                     wrap=not raw)
             cache[key] = node.outputs[0]
         return cache[key]
@@ -5545,7 +5919,7 @@ class _TevBuilder:
                         self.anchor.location.y + 260.0 + 140.0 * index)
             self.k_rgb[index] = _anim_rgb(
                 self.tree, f"bmd_brk_k{index}", ANIM_BRK, value, location,
-                f"BRK K{index}", table="k", index=index)
+                f"K{index}", table="k", index=index)
         return self.k_rgb[index]
 
     def _k_alpha_node(self, index):
@@ -5557,7 +5931,7 @@ class _TevBuilder:
                         self.anchor.location.y + 160.0 + 140.0 * index)
             self.k_alpha[index] = _anim_alpha(
                 self.tree, f"bmd_brk_k{index}_a", ANIM_BRK, value, location,
-                f"BRK K{index} alpha", table="k", index=index)
+                f"K{index} alpha", table="k", index=index)
         return self.k_alpha[index]
 
     def _k_channel(self, index, channel):

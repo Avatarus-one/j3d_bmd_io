@@ -63,6 +63,12 @@ class MATERIAL_PT_bmd(Panel):
         op.material_name = mat.name
         op.owner_name = owner.name if owner is not None else ""
 
+        rebuild_row = layout.row(align=True)
+        op = rebuild_row.operator(BMD_OT_material_rebuild.bl_idname,
+                                  text="Rebuild Material",
+                                  icon="FILE_REFRESH")
+        op.material_name = mat.name
+
         layout.prop(mat.bmd, "render_mode")
         if mat.bmd.render_mode in {"CUTOUT", "TRANSLUCENT"}:
             layout.prop(mat.bmd, "alpha_ref")
@@ -76,27 +82,23 @@ class MATERIAL_PT_bmd(Panel):
             for slot in sorted(slots):
                 owner_index = slots[slot]
                 owner_slot = owner.bmd_texture_list[owner_index]
-                key = bc.texture_slot_key(owner_slot)
-                name = owner_slot.name or key
-                row = box.row(align=True)
+                row = box.row()
                 # An empty slot (a texture the imported shader expects) needs an
                 # image from the user, so it is highlighted.
                 row.alert = owner_slot.image is None
-                index_cell = _texture_index_cell(row)
+                index_cell = row.column()
+                index_cell.ui_units_x = 0.8
                 index_cell.label(text=f"[{slot}]")
-                content = row.row(align=True)
-                content.alert = row.alert
-                content.label(text=f"{owner_index:02d} · {name}")
-                op = content.operator(BMD_OT_material_texture_menu.bl_idname,
-                                      text="", icon="IMAGE_DATA")
-                op.slot = slot
-                op.add = False
-                op.owner_name = owner.name if owner is not None else ""
-                op = content.operator(BMD_OT_texture_focus.bl_idname, text="",
+                selector = row.row()
+                selector.alert = row.alert
+                _material_texture_menu(
+                    selector, owner, slot, owner_index, owner_slot.image)
+                actions = row.row(align=True)
+                op = actions.operator(BMD_OT_texture_focus.bl_idname, text="",
                                       icon="PREFERENCES")
                 op.owner_name = owner.name if owner is not None else ""
                 op.texture_index = owner_index
-                op = content.operator(BMD_OT_material_remove_texture.bl_idname,
+                op = actions.operator(BMD_OT_material_remove_texture.bl_idname,
                                       text="", icon="X")
                 op.slot = slot
         else:
@@ -123,8 +125,26 @@ def _shader_param_label(layout, text, used=True):
     return name
 
 
+def _shader_value_ops(layout, mat, kind, index, clipboard=""):
+    """Copy/paste buttons for one shader colour or texture matrix."""
+    from . import blender_mat as bm
+
+    for idname, icon in (("bmd.shader_value_copy", "COPYDOWN"),
+                         ("bmd.shader_value_paste", "PASTEDOWN")):
+        cell = layout.row(align=True)
+        if idname == "bmd.shader_value_paste":
+            cell.enabled = bm.shader_clipboard_matches(kind, clipboard)
+        op = cell.operator(idname, text="", icon=icon)
+        op.material_name = mat.name
+        op.kind = kind
+        op.index = int(index)
+
+
 def _draw_shader_color_row(layout, mat, params, kind, index, label, prop,
-                           used=True):
+                           used=True, clipboard="", data=None,
+                           defaults=None):
+    from . import blender_mat as bm
+
     row = layout.row(align=True)
     split = row.split(factor=0.42)
     # Values of an unused register are still valid MAT3 data (the game may read
@@ -133,8 +153,12 @@ def _draw_shader_color_row(layout, mat, params, kind, index, label, prop,
     _shader_param_label(split, label, used)
     values = split.row(align=True)
     values.prop(params, prop, text="")
-    op = values.operator("bmd.shader_param_reset", text="",
-                         icon="LOOP_BACK")
+    _shader_value_ops(values, mat, kind, index, clipboard)
+    reset_cell = values.row(align=True)
+    reset_cell.enabled = not bm.shader_parameter_is_default(
+        mat, kind, index, data=data, defaults=defaults)
+    op = reset_cell.operator("bmd.shader_param_reset", text="",
+                             icon="LOOP_BACK")
     op.material_name = mat.name
     op.kind = kind
     op.index = index
@@ -161,6 +185,12 @@ def _draw_shader_params_box(layout, mat, owner):
     bm.schedule_shader_parameter_sync(mat)
 
     params = mat.bmd.shader_params
+    data = bm.material_data(mat) or {}
+    defaults = bm._stored_shader_defaults(mat)
+    try:
+        clipboard = bpy.context.window_manager.clipboard or ""
+    except Exception:
+        clipboard = ""
 
     if colors:
         box = layout.box()
@@ -169,7 +199,9 @@ def _draw_shader_params_box(layout, mat, owner):
         mat_color = next((row for row in colors if row[0] == "matColor"),
                          None)
         if mat_color is not None:
-            _draw_shader_color_row(box, mat, params, *mat_color)
+            _draw_shader_color_row(box, mat, params, *mat_color,
+                                   clipboard=clipboard, data=data,
+                                   defaults=defaults)
 
         split = box.split(factor=0.5)
         c_column = split.column(align=True)
@@ -177,9 +209,13 @@ def _draw_shader_params_box(layout, mat, owner):
         for row in colors:
             kind, index, label, prop, used = row
             if kind == "tevColor":
-                _draw_shader_color_row(c_column, mat, params, *row)
+                _draw_shader_color_row(c_column, mat, params, *row,
+                                       clipboard=clipboard, data=data,
+                                       defaults=defaults)
             elif kind == "kColor":
-                _draw_shader_color_row(k_column, mat, params, *row)
+                _draw_shader_color_row(k_column, mat, params, *row,
+                                       clipboard=clipboard, data=data,
+                                       defaults=defaults)
 
     if matrices:
         box = layout.box()
@@ -189,8 +225,12 @@ def _draw_shader_params_box(layout, mat, owner):
             item = box.box()
             header = item.row(align=True)
             header.label(text=label)
-            op = header.operator("bmd.shader_param_reset", text="",
-                                 icon="LOOP_BACK")
+            _shader_value_ops(header, mat, "texMtx", index, clipboard)
+            reset_cell = header.row(align=True)
+            reset_cell.enabled = not bm.shader_parameter_is_default(
+                mat, "texMtx", index, data=data, defaults=defaults)
+            op = reset_cell.operator("bmd.shader_param_reset", text="",
+                                     icon="LOOP_BACK")
             op.material_name = mat.name
             op.kind = "texMtx"
             op.index = index
@@ -941,8 +981,8 @@ def _activate_j3d_sidebar(area):
 
 class BMD_OT_texture_focus(Operator):
     bl_idname = "bmd.texture_focus"
-    bl_label = "Show BMD Texture"
-    bl_description = "Show this texture's preview and settings"
+    bl_label = "Texture Settings"
+    bl_description = "Show this texture's settings"
     bl_options = set()
 
     owner_name: StringProperty(name="Owner", default="")
@@ -1013,7 +1053,7 @@ class BMD_OT_material_texture_menu(Operator):
 
         def draw(menu, context):
             for index, texture_slot, image in items:
-                label = f"{index}: {texture_slot.name or image.name}"
+                label = _btp_texture_label(owner, index)
                 op_id = (BMD_OT_material_add_texture.bl_idname if add
                          else BMD_OT_material_set_texture.bl_idname)
                 icon_value = _preview_icon(image)
@@ -1029,6 +1069,49 @@ class BMD_OT_material_texture_menu(Operator):
 
         context.window_manager.popup_menu(draw, title="Texture", icon="IMAGE_DATA")
         return {"FINISHED"}
+
+
+def _material_texture_menu(layout, owner, slot, index, image):
+    """Full-width dropdown for one material texture slot."""
+    menu_id = f"BMD_MT_material_texture_{int(slot)}"
+    label = _btp_texture_label(owner, index)
+    icon_value = _preview_icon(image) if image is not None else 0
+    if icon_value:
+        layout.menu(menu_id, text=label, icon_value=icon_value)
+    else:
+        layout.menu(menu_id, text=label, icon="TEXTURE")
+
+
+def _make_material_texture_menu(slot):
+    slot = max(0, min(7, int(slot)))
+    class_name = f"BMD_MT_material_texture_{slot}"
+
+    class _TextureMenu(Menu):
+        bl_label = "Texture"
+
+        def draw(self, context):
+            material = _active_material(context)
+            owner = _texture_owner(context)
+            if material is None or owner is None:
+                self.layout.label(text="No BMD texture list")
+                return
+            items = _texture_items(owner)
+            if not items:
+                self.layout.label(text="No textures assigned in Textures")
+                return
+            for index, _texture_slot, image in items:
+                _btp_texture_operator(
+                    self.layout, BMD_OT_material_set_texture.bl_idname,
+                    _btp_texture_label(owner, index), image,
+                    slot=slot, owner_name=owner.name, texture=str(index))
+
+    _TextureMenu.__name__ = class_name
+    _TextureMenu.__qualname__ = class_name
+    return _TextureMenu
+
+
+MATERIAL_TEXTURE_MENUS = tuple(_make_material_texture_menu(i)
+                                for i in range(8))
 
 
 class BMD_UL_textures(UIList):
@@ -1339,6 +1422,26 @@ CREATE_OPERATORS = tuple(_make_create_operator(*item)
                          for item in CREATE_MODE_ITEMS)
 
 
+class BMD_OT_material_rebuild(Operator):
+    bl_idname = "bmd.material_rebuild"
+    bl_label = "Rebuild Material"
+    bl_description = ("Rebuild the generated BMD preview nodes from the "
+                      "active shader data")
+    bl_options = {"REGISTER", "UNDO"}
+
+    material_name: StringProperty(options={"HIDDEN"})
+
+    def execute(self, context):
+        from . import blender_mat as bm
+
+        material = (bpy.data.materials.get(self.material_name)
+                    if self.material_name else context.material)
+        if material is None or not bm.refresh_material_preview(material):
+            self.report({"WARNING"}, "Could not rebuild this material")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
 class BMD_OT_material_create(Operator):
     bl_idname = "bmd.material_create"
     bl_label = "Create BMD Material"
@@ -1624,6 +1727,59 @@ class BMD_OT_shader_param_reset(Operator):
         if material is None:
             return {"CANCELLED"}
         if not bm.reset_shader_parameter(material, self.kind, int(self.index)):
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class BMD_OT_shader_value_copy(Operator):
+    bl_idname = "bmd.shader_value_copy"
+    bl_label = "Copy Shader Value"
+    bl_description = "Copy this shader colour or texture matrix to the clipboard"
+    bl_options = {"REGISTER"}
+
+    material_name: StringProperty(options={"HIDDEN"})
+    kind: StringProperty()
+    index: IntProperty(default=0)
+
+    def execute(self, context):
+        from . import blender_mat as bm
+
+        material = (bpy.data.materials.get(self.material_name)
+                    if self.material_name else context.material)
+        text = bm.shader_value_text(material, self.kind, int(self.index))
+        if not text:
+            return {"CANCELLED"}
+        try:
+            context.window_manager.clipboard = text
+        except Exception as exc:
+            self.report({"WARNING"}, f"Clipboard is unavailable: {exc}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class BMD_OT_shader_value_paste(Operator):
+    bl_idname = "bmd.shader_value_paste"
+    bl_label = "Paste Shader Value"
+    bl_description = "Paste a shader colour or texture matrix from the clipboard"
+    bl_options = {"REGISTER", "UNDO"}
+
+    material_name: StringProperty(options={"HIDDEN"})
+    kind: StringProperty()
+    index: IntProperty(default=0)
+
+    def execute(self, context):
+        from . import blender_mat as bm
+
+        material = (bpy.data.materials.get(self.material_name)
+                    if self.material_name else context.material)
+        try:
+            text = context.window_manager.clipboard
+        except Exception:
+            text = ""
+        if not bm.apply_shader_value_text(material, self.kind,
+                                          int(self.index), text):
+            self.report({"WARNING"},
+                        "Clipboard does not contain a compatible shader value")
             return {"CANCELLED"}
         return {"FINISHED"}
 
@@ -2115,6 +2271,7 @@ CLASSES = (
     BMD_OT_material_add_texture,
     BMD_OT_material_remove_texture,
     BMD_OT_material_texture_menu,
+    *MATERIAL_TEXTURE_MENUS,
     BMD_OT_texture_focus,
     BMD_OT_initialize_bmd,
     BMD_OT_initialize_kcl,
@@ -2124,7 +2281,10 @@ CLASSES = (
     BMD_OT_material_shader_import,
     BMD_OT_material_shader_apply,
     BMD_OT_material_shader_export,
+    BMD_OT_material_rebuild,
     BMD_OT_shader_param_reset,
+    BMD_OT_shader_value_copy,
+    BMD_OT_shader_value_paste,
     *CREATE_OPERATORS,
     BMD_MT_btp_add_track,
     BMD_MT_btp_add_slots,
