@@ -52,7 +52,12 @@ def _migrate_texture_lists(*_args):
     ``bmd_texture_keys``, so migrate them after loading (and once at add-on
     registration) instead of from the Textures panel.
     """
-    for obj in bpy.data.objects:
+    try:
+        objects = list(bpy.data.objects)
+    except AttributeError:
+        # The timer can fire while Blender is still loading the file.
+        return
+    for obj in objects:
         if obj.type == "MESH":
             owner = bc.target_armature(obj) or obj
         elif obj.type == "ARMATURE":
@@ -98,7 +103,7 @@ class IMPORT_OT_bmd(Operator, ImportHelper):
         description="Import compatible BLS shape keys found next to the model")
     import_animations: BoolProperty(
         name="Import Animations", default=True,
-        description="Import BCK, BLK and BTP animations found next to the model "
+        description="Import BCK, BLK, BTP and BPK animations found next to the model "
                     "(BLK needs successfully imported BLS shape keys)")
 
     def invoke(self, context, event):
@@ -648,6 +653,16 @@ def _make_file_handlers():
             def poll_drop(cls, context):
                 return poll_file_object_drop(context)
 
+        class BPK_FH_import(bpy.types.FileHandler):
+            bl_idname = "BPK_FH_import"
+            bl_label = "J3D BPK Material Colour Animation"
+            bl_import_operator = "import_anim.j3d"
+            bl_file_extensions = ".bpk"
+
+            @classmethod
+            def poll_drop(cls, context):
+                return poll_file_object_drop(context)
+
         class KCL_FH_import(bpy.types.FileHandler):
             bl_idname = "KCL_FH_import"
             bl_label = "TP Collision KCL"
@@ -690,7 +705,7 @@ def _make_file_handlers():
                 return poll_file_object_drop(context)
 
         return [BMD_FH_import, BCK_FH_import, BLK_FH_import, BTP_FH_import,
-                KCL_FH_import, BLS_FH_import, BTI_FH_import]
+                BPK_FH_import, KCL_FH_import, BLS_FH_import, BTI_FH_import]
     except Exception:
         return []
 
@@ -719,8 +734,9 @@ def register():
     from . import ui
     ui.register()
 
-    from . import btp_preview
+    from . import btp_preview, bpk_preview
     btp_preview.install()
+    bpk_preview.install()
 
     from . import blender_mat
     blender_mat.install_texture_recovery()
@@ -737,8 +753,9 @@ def register():
 def unregister():
     global _file_handlers
     try:
-        from . import btp_preview
+        from . import btp_preview, bpk_preview
         btp_preview.uninstall()
+        bpk_preview.uninstall()
     except Exception:
         pass
     try:

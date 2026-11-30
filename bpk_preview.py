@@ -1,0 +1,380 @@
+"""BPK preview: animate the material colour inside the shader preview.
+
+The BPK keys live on the material action as ``bmd_bpk_color`` keyframes.  The
+MAT3 data keeps the base colour (the game gets the animation from the BPK file),
+while this handler mirrors the evaluated colour to the generated
+``bmd_bpk_mat*`` preview nodes.  Nothing is written to the material JSON.
+"""
+
+from __future__ import annotations
+
+import bpy
+
+from . import blender_common as bc
+
+ACTIVE_PROP = "bmd_bpk_active"
+COLOR_PATH = bc.BPK_COLOR_PATH
+CHANNELS = ("R", "G", "B", "A")
+_HANDLER = None
+_DEPSGRAPH_HANDLER = None
+_SUPPRESS = 0
+_UPDATING = False
+
+
+def begin_update():
+    global _SUPPRESS
+    _SUPPRESS += 1
+
+
+def end_update():
+    global _SUPPRESS
+    if _SUPPRESS:
+        _SUPPRESS -= 1
+
+
+def updates_suppressed():
+    return _SUPPRESS > 0
+
+
+def _clamp(value):
+    try:
+        return max(0.0, min(1.0, float(value)))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def base_color(material):
+    """The material's stored MAT3 material colour (0..1 RGBA)."""
+    try:
+        from . import blender_mat as bm
+        data = bm.material_data(material)
+        if data is not None:
+            raw = bm._shader_color_values(data, "matColor", 0)
+            return bm._bmd_rgba(raw)
+    except Exception:
+        pass
+    return (1.0, 1.0, 1.0, 1.0)
+
+
+def set_field(material, rgba):
+    """Set ``bmd_bpk_color`` without inserting keys or recursing."""
+    if material is None:
+        return
+    values = tuple(_clamp(value) for value in rgba)
+    try:
+        if tuple(float(value) for value in material.bmd_bpk_color) == values:
+            return
+    except Exception:
+        pass
+    begin_update()
+    try:
+        material.bmd_bpk_color = values
+    except Exception:
+        pass
+    finally:
+        end_update()
+
+
+def show_color(material, rgba):
+    """Mirror an RGBA colour to the generated BPK preview nodes."""
+    if material is None or material.node_tree is None:
+        return
+    color = tuple(_clamp(value) for value in rgba)
+    for node in material.node_tree.nodes:
+        if node.get("bmd_anim_role") != "bpk":
+            continue
+        if node.get("bmd_anim_table") != "mat":
+            continue
+        component = node.get("bmd_anim_component")
+        try:
+            if component == "rgb":
+                current = tuple(float(value)
+                                for value in node.outputs[0].default_value)
+                if current != color:
+                    node.outputs[0].default_value = color
+            elif component == "alpha":
+                if float(node.outputs[0].default_value) != color[3]:
+                    node.outputs[0].default_value = color[3]
+        except Exception:
+            pass
+
+
+def _find_curves(action):
+    curves = {}
+    if action is None:
+        return curves
+    try:
+        fcurves = list(action.fcurves)
+    except Exception:
+        return curves
+    for fcurve in fcurves:
+        if fcurve.data_path == COLOR_PATH and 0 <= fcurve.array_index < 4:
+            curves[fcurve.array_index] = fcurve
+    return curves
+
+
+def _action_for(material):
+    animation_data = material.animation_data
+    return animation_data.action if animation_data is not None else None
+
+
+def _evaluated_color(material, frame):
+    curves = _find_curves(_action_for(material))
+    if not curves:
+        return tuple(material.bmd_bpk_color)
+    base = None
+    values = []
+    for index in range(4):
+        curve = curves.get(index)
+        if curve is not None:
+            values.append(_clamp(curve.evaluate(frame)))
+        else:
+            if base is None:
+                base = base_color(material)
+            values.append(base[index])
+    return tuple(values)
+
+
+def prepare_material(material):
+    """Enable the BPK preview and show the colour at the current frame."""
+    if material is None:
+        return
+    material[ACTIVE_PROP] = 1
+    if not _find_curves(_action_for(material)):
+        # No keys yet: start from the material's stored colour.
+        set_field(material, base_color(material))
+    update_material(material, bpy.context.scene.frame_current)
+
+
+def update_material(material, frame):
+    global _UPDATING
+    if material is None or _UPDATING or material.node_tree is None:
+        return
+    if not material.get(ACTIVE_PROP):
+        return
+    _UPDATING = True
+    try:
+        color = _evaluated_color(material, frame)
+        set_field(material, color)
+        show_color(material, color)
+    finally:
+        _UPDATING = False
+
+
+def auto_key(material, rgba, context=None):
+    """Store the edited colour as a BPK key at the current frame."""
+    if material is None or updates_suppressed():
+        return
+    context = context or bpy.context
+    scene = getattr(context, "scene", None)
+    if scene is None:
+        return
+    frame = int(scene.frame_current)
+    bc.ensure_material_track(material, "BPK")
+    material[ACTIVE_PROP] = 1
+    try:
+        for index in range(4):
+            material.keyframe_insert(data_path=COLOR_PATH, index=index,
+                                     frame=frame)
+    except Exception:
+        return
+    action = _action_for(material)
+    if action is not None:
+        action.use_fake_user = True
+        for fcurve in _find_curves(action).values():
+            for point in fcurve.keyframe_points:
+                try:
+                    point.interpolation = "BEZIER"
+                except Exception:
+                    pass
+    show_color(material, rgba)
+
+    owner = owner_for_material(material, context)
+    if owner is None:
+        return
+    try:
+        from . import animation_registry
+        registry = animation_registry.registry_for(owner)
+        if registry is None:
+            return
+        entry = animation_registry._active_entry(registry)
+        if entry is None:
+            entry = animation_registry.ensure_default_animation(
+                context, owner, select=False)
+        if entry is not None:
+            animation_registry._attach_active_actions(entry, owner, registry)
+        animation_registry.sort_animations(registry)
+    except Exception:
+        pass
+
+
+def owner_for_material(material, context=None):
+    try:
+        from . import animation_registry
+    except Exception:
+        return None
+    context = context or bpy.context
+    obj = getattr(context, "active_object", None)
+    if obj is not None:
+        owner = animation_registry.owner_for(obj)
+        if owner is not None:
+            return owner
+    for obj in bpy.data.objects:
+        if obj.type not in {"MESH", "ARMATURE"}:
+            continue
+        if any(slot.material is material for slot in obj.material_slots):
+            owner = animation_registry.owner_for(obj)
+            if owner is not None:
+                return owner
+    return None
+
+
+def _material_actions(material):
+    actions = []
+    seen = set()
+
+    def add(action):
+        if action is None:
+            return
+        try:
+            pointer = action.as_pointer()
+        except Exception:
+            return
+        if pointer in seen:
+            return
+        seen.add(pointer)
+        actions.append(action)
+
+    animation_data = material.animation_data
+    if animation_data is not None:
+        add(animation_data.action)
+    for action in bpy.data.actions:
+        try:
+            if action.get("j3d_material") == material.name:
+                add(action)
+        except Exception:
+            pass
+    return actions
+
+
+def remove_keys(material):
+    """Delete the BPK curves from every animation of *material*."""
+    if material is None:
+        return 0
+    removed = 0
+    for action in _material_actions(material):
+        try:
+            fcurves = list(action.fcurves)
+        except Exception:
+            continue
+        for fcurve in fcurves:
+            if fcurve.data_path == COLOR_PATH:
+                action.fcurves.remove(fcurve)
+                removed += 1
+    reset_material(material)
+    return removed
+
+
+def reset_material(material):
+    """Stop the BPK preview and restore the stored material colour."""
+    if material is None:
+        return
+    show_color(material, base_color(material))
+    set_field(material, base_color(material))
+    try:
+        material.pop(ACTIVE_PROP, None)
+    except Exception:
+        pass
+
+
+def has_animation(material):
+    if material is None:
+        return False
+    try:
+        for track in material.bmd.tracks:
+            if track.type == "BPK":
+                return True
+    except Exception:
+        pass
+    for action in _material_actions(material):
+        if _find_curves(action):
+            return True
+    return False
+
+
+def strip_animation(material):
+    """Remove BPK fields from a copied material without touching its source."""
+    if material is None:
+        return False
+    had = has_animation(material)
+    try:
+        tracks = material.bmd.tracks
+        for index in reversed(range(len(tracks))):
+            if tracks[index].type == "BPK":
+                tracks.remove(index)
+    except Exception:
+        pass
+    reset_material(material)
+    return had
+
+
+def sync_material_track_fields(material):
+    """Add a Material Color field when an action animates this material."""
+    if material is None:
+        return []
+    if not any(_find_curves(action) for action in _material_actions(material)):
+        return []
+    if bc.ensure_material_track(material, "BPK"):
+        prepare_material(material)
+        return ["BPK"]
+    prepare_material(material)
+    return []
+
+
+@bpy.app.handlers.persistent
+def _frame_change(scene, _depsgraph=None):
+    if scene is None:
+        scene = bpy.context.scene
+    frame = int(scene.frame_current)
+    for material in bpy.data.materials:
+        if material.get(ACTIVE_PROP):
+            update_material(material, frame)
+
+
+@bpy.app.handlers.persistent
+def _depsgraph_update(scene, _depsgraph=None):
+    if updates_suppressed():
+        return
+    screen = getattr(bpy.context, "screen", None)
+    if screen is not None and getattr(screen, "is_animation_playing", False):
+        # The frame handler updates the preview once per played frame.
+        return
+    if scene is None:
+        scene = bpy.context.scene
+    frame = int(scene.frame_current)
+    for material in bpy.data.materials:
+        if material.get(ACTIVE_PROP):
+            update_material(material, frame)
+
+
+def install():
+    global _HANDLER, _DEPSGRAPH_HANDLER
+    if _HANDLER is None:
+        _HANDLER = _frame_change
+    if _DEPSGRAPH_HANDLER is None:
+        _DEPSGRAPH_HANDLER = _depsgraph_update
+    handlers = bpy.app.handlers.frame_change_post
+    if _HANDLER not in handlers:
+        handlers.append(_HANDLER)
+    depsgraph_handlers = bpy.app.handlers.depsgraph_update_post
+    if _DEPSGRAPH_HANDLER not in depsgraph_handlers:
+        depsgraph_handlers.append(_DEPSGRAPH_HANDLER)
+
+
+def uninstall():
+    handlers = bpy.app.handlers.frame_change_post
+    if _HANDLER in handlers:
+        handlers.remove(_HANDLER)
+    depsgraph_handlers = bpy.app.handlers.depsgraph_update_post
+    if _DEPSGRAPH_HANDLER in depsgraph_handlers:
+        depsgraph_handlers.remove(_DEPSGRAPH_HANDLER)

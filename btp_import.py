@@ -124,7 +124,8 @@ def import_btp(context, owner, animation, filepath, report=None, name=None):
 
     for key in order:
         material, items = groups[key]
-        action = registry_data.material_action_for(owner, material, stem)
+        action = registry_data.material_action_for(
+            owner, material, stem, 0, frame_end, loop_name)
         if action is None:
             action = bpy.data.actions.new(f"{material.name}.{stem}.mat")
         else:
@@ -143,9 +144,6 @@ def import_btp(context, owner, animation, filepath, report=None, name=None):
         action.use_fake_user = True
         action["bmd_duration"] = frame_end
         action["bmd_loop_mode"] = int(animation.loop_mode)
-        bc.set_format_action_prop(action, "BTP", "bmd_duration", frame_end)
-        bc.set_format_action_prop(action, "BTP", "bmd_loop_mode",
-                                  int(animation.loop_mode))
         action["bmd_source"] = os.path.abspath(filepath)
         bc.set_format_action_prop(action, "BTP", "bmd_source",
                                   os.path.abspath(filepath))
@@ -154,6 +152,8 @@ def import_btp(context, owner, animation, filepath, report=None, name=None):
             owner, material, action, stem, 0, frame_end, loop_name,
             select=False, sort=False)
         if entry is not None:
+            registry_data.name_material_entry_actions(
+                entry, registry_data.registry_for(owner))
             last_entry = entry
             last_entry_name = entry.name
             imported += len(items)

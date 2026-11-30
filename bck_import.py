@@ -287,14 +287,20 @@ def import_bck(context, filepath, scale=0.01, set_scene_range=True, report=None,
             "No bone matches the animation's joint indices; import the model "
             "first")
 
-    frames = np.arange(0, bck.duration + 1)
+    # BCK stores the loop length for looping clips and the final frame for
+    # one-shot clips.  Normalise both to the last played frame so a BCK and a
+    # same-named BTP form one clip instead of differing by one frame.
+    frame_end = int(bck.duration)
+    if int(bck.loop_mode) in (anim.LOOP_LOOP, anim.LOOP_MIRROR_LOOP):
+        frame_end = max(0, frame_end - 1)
+    frames = np.arange(0, frame_end + 1)
     samples = anim.sample(bck, frames)  # (joints, 9, frames)
 
     name = os.path.splitext(os.path.basename(filepath))[0]
     action = bpy.data.actions.new(name)
     action.use_fake_user = True
     action["bmd_loop_mode"] = int(bck.loop_mode)
-    action["bmd_duration"] = int(bck.duration)
+    action["bmd_duration"] = int(frame_end)
     action["bmd_source"] = os.path.abspath(filepath)
     ad = arm_obj.animation_data or arm_obj.animation_data_create()
     ad.action = action
@@ -334,7 +340,7 @@ def import_bck(context, filepath, scale=0.01, set_scene_range=True, report=None,
 
     if set_scene_range:
         context.scene.frame_start = 0
-        context.scene.frame_end = int(bck.duration)
+        context.scene.frame_end = int(frame_end)
 
         try:
             context.scene.frame_set(0)
@@ -345,7 +351,7 @@ def import_bck(context, filepath, scale=0.01, set_scene_range=True, report=None,
         loop = (anim.LOOP_NAMES[bck.loop_mode]
                 if bck.loop_mode < 5 else bck.loop_mode)
         report({"INFO"},
-               f"Imported animation '{name}': {bck.duration + 1} frames, "
+               f"Imported animation '{name}': {frame_end + 1} frames, "
                f"loop mode {loop}")
 
     return action

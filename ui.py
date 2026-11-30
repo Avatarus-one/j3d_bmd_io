@@ -333,12 +333,17 @@ def _btp_menu(layout, menu_id, text, image, alert=False):
 
 
 def _draw_btp_box(layout, mat, owner):
+    from . import animation_registry as anim
+
     box = layout.box()
     box.label(text="Material Animation", icon="ANIM")
     tracks = mat.bmd.tracks
     owner_name = owner.name if owner is not None else ""
     for index, track in enumerate(tracks):
         row = box.row(align=True)
+        icon_name = anim.FORMAT_ICONS.get(track.type)
+        if icon_name:
+            row.label(text="", icon=icon_name)
         if track.type == "BTP":
             tex_no = int(track.tex_no)
             value = int(getattr(mat.bmd, bc.btp_index_prop(tex_no)))
@@ -361,13 +366,15 @@ def _draw_btp_box(layout, mat, owner):
                 image = owner.bmd_texture_list[value].image
             _btp_menu(row, BTP_TEXTURE_MENUS[tex_no].__name__,
                       _btp_texture_label(owner, value), image)
+        elif track.type == "BPK":
+            type_label = next(
+                (label for identifier, label, _description
+                 in bc.MATERIAL_TRACK_ITEMS if identifier == track.type),
+                track.type)
+            row.label(text=type_label)
+            row.prop(mat, "bmd_bpk_color", text="")
         else:
             row.label(text=track.type)
-        refresh = row.operator("bmd.material_track_refresh", text="",
-                               icon="FILE_REFRESH")
-        refresh.index = index
-        refresh.material_name = mat.name
-        refresh.owner_name = owner_name
         op = row.operator("bmd.material_track_remove", text="", icon="X")
         op.index = index
         op.material_name = mat.name
@@ -640,6 +647,7 @@ class BMD_PT_animations(Panel):
             "BMD_UL_animations", "",
             registry, "animations",
             registry, "active_index",
+            item_dyntip_propname="tooltip",
             rows=6,
         )
         column = row.column(align=True)
@@ -661,7 +669,7 @@ class BMD_PT_animations(Panel):
             return
 
         box = layout.box()
-        anim._draw_prop_row(box, entry, "name", "Name", 0.2)
+        anim._draw_prop_row(box, entry, "display_name", "Name", 0.2)
         row = box.split(factor=0.2)
         row.alignment = "RIGHT"
         row.label(text="Range")
@@ -1148,6 +1156,7 @@ class BMD_OT_texture_add(Operator):
         slot.name = ""
         arm.bmd_texture_index = len(coll) - 1
         bc.sync_texture_legacy(arm)
+        bc.refresh_btp_mapping(arm)
         return {"FINISHED"}
 
 
@@ -1177,6 +1186,7 @@ class BMD_OT_texture_remove(Operator):
         bc.remove_material_texture_slot(arm, index)
         arm.bmd_texture_index = min(index, max(0, len(coll) - 1))
         bc.sync_texture_legacy(arm)
+        bc.refresh_btp_mapping(arm)
         if users:
             self.report({"WARNING"},
                         f"Removed a texture that was used by {users} material slot(s)")
@@ -1230,6 +1240,7 @@ class BMD_OT_texture_move(Operator):
         bc.remap_material_texture_slots(arm, mapping)
         arm.bmd_texture_index = target
         bc.sync_texture_legacy(arm)
+        bc.refresh_btp_mapping(arm)
         return {"FINISHED"}
 
 
@@ -1362,7 +1373,7 @@ class BMD_PT_textures(Panel):
 def menu_import(self, context):
     self.layout.operator("import_scene.bmd", text="J3D Model (.bmd/.bdl)")
     self.layout.operator("import_image.bti", text="J3D Textures (.bti)")
-    self.layout.operator("import_anim.j3d", text="J3D Animations (.bck/.blk/.btp)")
+    self.layout.operator("import_anim.j3d", text="J3D Animations (.bck/.blk/.btp/.bpk)")
     self.layout.operator("import_scene.kcl", text="TP Collision (.kcl)")
     self.layout.operator("bmd_shape_keys.import_files", text="J3D Shape Keys (.bls)")
     self.layout.operator("bmd_shape_keys.import_folder", text="J3D Shape Keys from Folder (.bls)")
@@ -1375,7 +1386,7 @@ def menu_image_import_bti(self, context):
 def menu_export(self, context):
     self.layout.operator("export_scene.bmd", text="J3D Model (.bmd)")
     self.layout.operator("export_scene.bti", text="J3D Textures (.bti)")
-    self.layout.operator("export_anim.j3d", text="J3D Animations (.bck/.blk/.btp)")
+    self.layout.operator("export_anim.j3d", text="J3D Animations (.bck/.blk/.btp/.bpk)")
     self.layout.operator("export_scene.kcl", text="TP Collision (.kcl)")
     self.layout.operator("bmd_shape_keys.export_files", text="J3D Shape Keys (.bls)")
 
@@ -1734,7 +1745,7 @@ class BMD_OT_shader_param_reset(Operator):
 class BMD_OT_shader_value_copy(Operator):
     bl_idname = "bmd.shader_value_copy"
     bl_label = "Copy Shader Value"
-    bl_description = "Copy this shader colour or texture matrix to the clipboard"
+    bl_description = "Copy this shader color or texture matrix to the clipboard"
     bl_options = {"REGISTER"}
 
     material_name: StringProperty(options={"HIDDEN"})
@@ -1760,7 +1771,7 @@ class BMD_OT_shader_value_copy(Operator):
 class BMD_OT_shader_value_paste(Operator):
     bl_idname = "bmd.shader_value_paste"
     bl_label = "Paste Shader Value"
-    bl_description = "Paste a shader colour or texture matrix from the clipboard"
+    bl_description = "Paste a shader color or texture matrix from the clipboard"
     bl_options = {"REGISTER", "UNDO"}
 
     material_name: StringProperty(options={"HIDDEN"})
@@ -1785,7 +1796,7 @@ class BMD_OT_shader_value_paste(Operator):
 
 
 def _run_material_track_add(operator, context, track_type):
-    from . import btp_preview
+    from . import bpk_preview, btp_preview
     material = (bpy.data.materials.get(operator.material_name)
                 if operator.material_name else context.material)
     if material is None:
@@ -1797,6 +1808,8 @@ def _run_material_track_add(operator, context, track_type):
     if track_type == "BTP" and owner is not None:
         # Build the BTP texture mapping as soon as the field is added.
         btp_preview.prepare_preview(material, owner, None, tex_no)
+    elif track_type == "BPK":
+        bpk_preview.prepare_material(material)
     return {"FINISHED"}
 
 
@@ -1842,8 +1855,32 @@ class BMD_OT_material_track_add(Operator):
         return _run_material_track_add(self, context, self.track_type)
 
 
+def _make_btp_slot_add_operator(slot):
+    class _AddSlot(Operator):
+        bl_idname = f"bmd.material_track_add_btp_{slot}"
+        bl_label = "BTP animation"
+        bl_description = f"BTP animation: Texture Slot {slot}"
+        bl_options = {"REGISTER", "UNDO"}
+
+        material_name: StringProperty(options={"HIDDEN"})
+        owner_name: StringProperty(options={"HIDDEN"})
+        tex_no: IntProperty(default=0, min=0, max=7)
+
+        def execute(self, context):
+            return _run_material_track_add(self, context, "BTP")
+
+    _AddSlot.__name__ = f"BMD_OT_material_track_add_btp_{slot}"
+    _AddSlot.__qualname__ = _AddSlot.__name__
+    return _AddSlot
+
+
+BTP_SLOT_ADD_OPERATORS = tuple(_make_btp_slot_add_operator(slot)
+                               for slot in range(bc.BTP_SLOT_COUNT))
+
+
 class BMD_MT_btp_add_slots(Menu):
     bl_label = "Texture Index"
+    bl_description = "BTP animation: Texture Slot"
 
     def draw(self, context):
         material = _active_material(context)
@@ -1862,16 +1899,18 @@ class BMD_MT_btp_add_slots(Menu):
         for slot in items:
             _slot_index, image = _btp_slot_texture(material, owner, slot)
             _btp_texture_operator(
-                self.layout, "bmd.material_track_add",
+                self.layout, BTP_SLOT_ADD_OPERATORS[slot].bl_idname,
                 _btp_slot_label(material, owner, slot), image,
-                track_type="BTP", tex_no=slot,
-                material_name=material.name, owner_name=owner_name)
+                tex_no=slot, material_name=material.name,
+                owner_name=owner_name)
 
 
 class BMD_MT_btp_add_track(Menu):
     bl_label = "Add Track"
 
     def draw(self, context):
+        from . import animation_registry as anim
+
         material = _active_material(context)
         owner = _texture_owner(context)
         if material is None:
@@ -1882,6 +1921,7 @@ class BMD_MT_btp_add_track(Menu):
         owner_name = owner.name if owner is not None else ""
         added = False
         for track_type, label, _description in bc.MATERIAL_TRACK_ITEMS:
+            icon_name = anim.FORMAT_ICONS.get(track_type)
             if track_type == "BTP":
                 available = _btp_available_slots(material, owner)
                 can_add = (len(used) < bc.BTP_SLOT_COUNT
@@ -1890,11 +1930,34 @@ class BMD_MT_btp_add_track(Menu):
                 # but grey it out so it cannot be selected.
                 column = self.layout.column()
                 column.enabled = can_add
-                column.menu("BMD_MT_btp_add_slots", text=label)
+                if icon_name:
+                    column.menu("BMD_MT_btp_add_slots", text=label,
+                                icon=icon_name)
+                else:
+                    column.menu("BMD_MT_btp_add_slots", text=label)
+                added = True
+                continue
+            if track_type == "BPK":
+                can_add = not any(track.type == "BPK"
+                                  for track in material.bmd.tracks)
+                column = self.layout.column()
+                column.enabled = can_add
+                if icon_name:
+                    op = column.operator("bmd.material_track_add_bpk",
+                                         text=label, icon=icon_name)
+                else:
+                    op = column.operator("bmd.material_track_add_bpk",
+                                         text=label)
+                op.material_name = material.name
+                op.owner_name = owner_name
                 added = True
                 continue
             operator_id = f"bmd.material_track_add_{track_type.lower()}"
-            op = self.layout.operator(operator_id, text=label)
+            if icon_name:
+                op = self.layout.operator(operator_id, text=label,
+                                          icon=icon_name)
+            else:
+                op = self.layout.operator(operator_id, text=label)
             op.material_name = material.name
             op.owner_name = owner_name
             op.tex_no = 0
@@ -1934,8 +1997,9 @@ def _make_btp_slot_menu(from_tex_no):
                 _slot_index, image = _btp_slot_texture(
                     material, owner, candidate)
                 _btp_texture_operator(
-                    self.layout, "bmd.btp_track_set_slot", label, image,
-                    material_name=material.name,
+                    self.layout,
+                    BTP_SLOT_MOVE_OPERATORS[candidate].bl_idname,
+                    label, image, material_name=material.name,
                     from_tex_no=from_tex_no, tex_no=candidate)
 
     _SlotMenu.__name__ = class_name
@@ -2012,6 +2076,20 @@ class BMD_OT_btp_track_set_slot(Operator):
         return {"CANCELLED"}
 
 
+def _make_btp_slot_move_operator(slot):
+    class _MoveSlot(BMD_OT_btp_track_set_slot):
+        bl_idname = f"bmd.btp_track_set_slot_{slot}"
+        bl_description = f"BTP animation: Texture Slot {slot}"
+
+    _MoveSlot.__name__ = f"BMD_OT_btp_track_set_slot_{slot}"
+    _MoveSlot.__qualname__ = _MoveSlot.__name__
+    return _MoveSlot
+
+
+BTP_SLOT_MOVE_OPERATORS = tuple(_make_btp_slot_move_operator(slot)
+                                for slot in range(bc.BTP_SLOT_COUNT))
+
+
 class BMD_OT_btp_set_index(Operator):
     bl_idname = "bmd.btp_set_index"
     bl_label = "Set BTP Texture"
@@ -2038,36 +2116,6 @@ class BMD_OT_btp_set_index(Operator):
             setattr(material.bmd, bc.btp_index_prop(tex_no), int(self.value))
         except Exception:
             return {"CANCELLED"}
-        return {"FINISHED"}
-
-
-class BMD_OT_material_track_refresh(Operator):
-    bl_idname = "bmd.material_track_refresh"
-    bl_label = "Rebuild Material Mapping"
-    bl_description = ("Rebuild this field's BMD mapping from the model's "
-                      "texture list and material nodes")
-    bl_options = {"REGISTER", "UNDO"}
-
-    index: IntProperty(default=-1)
-    material_name: StringProperty(options={"HIDDEN"})
-    owner_name: StringProperty(options={"HIDDEN"})
-
-    def execute(self, context):
-        from . import btp_preview
-        material = (bpy.data.materials.get(self.material_name)
-                    if self.material_name else context.material)
-        owner = (bpy.data.objects.get(self.owner_name)
-                 if self.owner_name else _texture_owner(context))
-        if material is None:
-            return {"CANCELLED"}
-        tracks = material.bmd.tracks
-        track_type = "BTP"
-        tex_no = 0
-        if 0 <= self.index < len(tracks):
-            track_type = tracks[self.index].type
-            tex_no = int(tracks[self.index].tex_no)
-        if track_type == "BTP" and owner is not None:
-            btp_preview.prepare_preview(material, owner, None, tex_no)
         return {"FINISHED"}
 
 
@@ -2109,6 +2157,15 @@ class BMD_OT_material_track_remove(Operator):
                 # this material's texture nodes.
                 material.pop(btp_preview.SLOT_PROP, None)
                 material.pop(btp_preview.OWNER_PROP, None)
+        elif track_type == "BPK":
+            from . import animation_registry, bpk_preview
+            owner = bpk_preview.owner_for_material(material, context)
+            bpk_preview.remove_keys(material)
+            registry = (animation_registry.registry_for(owner)
+                        if owner is not None else None)
+            if registry is not None:
+                for entry in registry.animations:
+                    animation_registry._prune_tracks(entry, registry, owner)
         return {"FINISHED"}
 
 
@@ -2292,9 +2349,10 @@ CLASSES = (
     *BTP_TEXTURE_MENUS,
     BMD_OT_material_track_add,
     *TRACK_ADD_OPERATORS,
+    *BTP_SLOT_ADD_OPERATORS,
     BMD_OT_btp_track_set_slot,
+    *BTP_SLOT_MOVE_OPERATORS,
     BMD_OT_btp_set_index,
-    BMD_OT_material_track_refresh,
     BMD_OT_material_track_remove,
     BMD_OT_btp_insert_key,
     BMD_PT_utility,

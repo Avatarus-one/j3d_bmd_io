@@ -33,20 +33,23 @@ LOOP_ENUM_ITEMS = [item for item in LOOP_ITEMS if item[0] != "AUTO"]
 FORMAT_BCK = "BCK"
 FORMAT_BLK = "BLK"
 FORMAT_BTP = "BTP"
+FORMAT_BPK = "BPK"
 FORMAT_ICONS = {
     FORMAT_BCK: "ARMATURE_DATA",
     FORMAT_BLK: "SHAPEKEY_DATA",
-    FORMAT_BTP: "TEXTURE",
+    FORMAT_BTP: "RENDERLAYERS",
+    FORMAT_BPK: "BRUSH_DATA",
 }
 FORMAT_META_KEYS = {
     FORMAT_BCK: "j3d_owner",
     FORMAT_BLK: "j3d_mesh",
     FORMAT_BTP: "j3d_material",
+    FORMAT_BPK: "j3d_material",
 }
 
 # Formats that animate material properties and therefore share one action per
 # material and clip.  New material formats are added here.
-MATERIAL_FORMATS = {FORMAT_BTP}
+MATERIAL_FORMATS = {FORMAT_BTP, FORMAT_BPK}
 
 # Blender ID names are limited to 63 bytes. Uniqueness is inserted before the
 # type suffix so it always stays last.
@@ -144,6 +147,59 @@ def find_animation(registry, name):
             return entry
 
     return None
+
+
+def _strip_numeric_suffix(name):
+    """Remove Blender-style ``.001`` suffixes, including repeated ones."""
+    text = str(name or "").strip()
+    while True:
+        stripped = bc.strip_blender_suffix(text)
+        if stripped == text:
+            return text
+        text = stripped
+
+
+def _entry_group_name(entry):
+    """The imported clip name before Blender's ``.001`` uniqueness suffix."""
+    if entry is None:
+        return ""
+    stored = entry.get("bmd_import_name")
+    return str(stored) if stored else entry.name
+
+
+def entry_display_name(entry):
+    """Clip name shown in the UI and used as the exported file stem."""
+    return _strip_numeric_suffix(_entry_group_name(entry)) or "animation"
+
+
+def _entry_matches(entry, name, frame_start, frame_end, loop_mode):
+    """True when *entry* has the same clip name, duration and loop mode."""
+    if entry is None:
+        return False
+    return (_strip_numeric_suffix(_entry_group_name(entry)).casefold()
+            == _strip_numeric_suffix(name).casefold()
+            and int(entry.frame_start) == int(frame_start)
+            and int(entry.frame_end) == int(frame_end)
+            and str(entry.loop_mode) == str(loop_mode))
+
+
+def _find_matching_entry(registry, name, frame_start, frame_end, loop_mode):
+    """Find an entry that can receive another format of the same clip."""
+    if registry is None:
+        return None
+    for entry in registry.animations:
+        if _entry_matches(entry, name, frame_start, frame_end, loop_mode):
+            return entry
+    return None
+
+
+def _has_group_entry(registry, name):
+    """True when any entry already uses this imported clip name."""
+    if registry is None:
+        return False
+    key = _strip_numeric_suffix(name).casefold()
+    return any(_strip_numeric_suffix(_entry_group_name(entry)).casefold()
+               == key for entry in registry.animations)
 
 
 def unique_name(registry, base, exclude=None):
@@ -401,6 +457,7 @@ def _new_entry(registry, name, frame_start=0, frame_end=0,
     try:
         entry = registry.animations.add()
         entry.name = entry_name
+        entry["bmd_import_name"] = str(name or "").strip() or "animation"
         entry.frame_start = int(frame_start)
         entry.frame_end = int(frame_end)
         entry.loop_mode = loop_mode
@@ -437,12 +494,45 @@ def _has_btp_action(action):
         return False
 
 
+def _has_bpk_action(action):
+    if action is None:
+        return False
+    try:
+        return any(curve.data_path == bc.BPK_COLOR_PATH
+                   for curve in action.fcurves)
+    except Exception:
+        return False
+
+
 def entry_has_format(entry, fmt):
     if entry is None:
         return False
 
     return any(track.format == fmt and _track_has_keys(track)
                for track in entry.tracks)
+
+
+def entry_formats(entry):
+    """Formats that actually contain keys in *entry*."""
+    return {fmt for fmt in FORMAT_ICONS if entry_has_format(entry, fmt)}
+
+
+def animation_name_conflict(registry, entry):
+    """True when another same-named entry shares an animated format."""
+    if registry is None or entry is None:
+        return False
+    name = entry_display_name(entry).casefold()
+    formats = entry_formats(entry)
+    if not formats:
+        return False
+    for other in registry.animations:
+        if other.as_pointer() == entry.as_pointer():
+            continue
+        if entry_display_name(other).casefold() != name:
+            continue
+        if formats & entry_formats(other):
+            return True
+    return False
 
 
 def entry_has_bck(entry):
@@ -466,7 +556,7 @@ def _format_owner(fmt, target):
     if fmt == FORMAT_BLK:
         return _shape_keys(bpy.data.objects.get(target))
 
-    if fmt == FORMAT_BTP:
+    if fmt in MATERIAL_FORMATS:
         return bpy.data.materials.get(target)
 
     return None
@@ -497,12 +587,19 @@ def _format_owners(owner):
                 continue
             animation_data = material.animation_data
             action = animation_data.action if animation_data is not None else None
-            if action is not None and not _has_btp_action(action):
+            # ``bmd_btp_images`` marks every imported material for the BTP
+            # preview mapping; it is not evidence of a BTP animation.  Only the
+            # action's curves decide which material formats are active, or a
+            # BPK-only action would be mistaken for BTP and its track pruned.
+            btp = _has_btp_action(action)
+            bpk = _has_bpk_action(action)
+            if not (btp or bpk):
                 continue
-            if ("bmd_btp_images" in material
-                    or _has_btp_action(action)):
-                seen_materials.add(material.name)
+            seen_materials.add(material.name)
+            if btp:
                 yield FORMAT_BTP, material.name, material
+            if bpk:
+                yield FORMAT_BPK, material.name, material
 
 
 def _format_targets(owner):
@@ -536,12 +633,18 @@ def _clear_track(owner, track):
     if action_owner is not None:
         _clear_action(action_owner, action.name)
 
-    if track.format == FORMAT_BTP and action_owner is not None:
+    if action_owner is not None and track.format == FORMAT_BTP:
         # The material keeps its last texture index when the action goes away;
         # fall back to the material's default (the keys are gone).
         try:
             from . import btp_preview
             btp_preview.reset_material(action_owner)
+        except Exception:
+            pass
+    elif action_owner is not None and track.format == FORMAT_BPK:
+        try:
+            from . import bpk_preview
+            bpk_preview.reset_material(action_owner)
         except Exception:
             pass
 
@@ -597,10 +700,26 @@ def _action_is_assigned(action):
     return False
 
 
-def _unique_action_name(base, fmt, action):
-    """Return ``<base>.<type>`` (or ``<base>.001.<type>``)."""
-    # Material formats share one action, so they all use .mat.
-    suffix = ".mat" if fmt in MATERIAL_FORMATS else f".{fmt.lower()}"
+def _unique_action_name(base, fmt, action, target=None):
+    """Return an action name for one track.
+
+    Material formats share one action and normally use ``<base>.mat``.  BPK
+    actions are named ``<animation>.<material>`` instead: one BPK file usually
+    contains several material tracks, and material names are easier to tell
+    apart than Blender's ``.001`` suffix.
+    """
+    if fmt in MATERIAL_FORMATS and target:
+        material = bpy.data.materials.get(target)
+        material_name = (bc.material_export_name(material)
+                         if material is not None
+                         else bc.strip_blender_suffix(target))
+        suffix = f".{material_name or 'material'}"
+        if len(suffix) >= ACTION_NAME_MAX:
+            suffix = suffix[:ACTION_NAME_MAX - 1]
+    elif fmt in MATERIAL_FORMATS:
+        suffix = ".mat"
+    else:
+        suffix = f".{fmt.lower()}"
     index = 0
 
     while True:
@@ -637,9 +756,17 @@ def _action_shared_by_other_owner(registry, action, fmt, target):
 
 
 def _set_action_name(action, entry, registry, fmt, target):
-    """Name a track action ``<animation>.<type>`` unless shared."""
+    """Name a track action ``<animation>.<type>`` unless shared.
+
+    Material actions are named by the importer/rename path as
+    ``<animation>.<material>``.  Generic scans and registrations must keep an
+    existing name: old scenes are not migrated automatically.
+    """
     if action is None:
         return None
+
+    if fmt in MATERIAL_FORMATS:
+        return action.name
 
     # Every material format of a clip shares one action.  Renaming it when a
     # second format is added would invalidate the action_name stored by the
@@ -657,6 +784,36 @@ def _set_action_name(action, entry, registry, fmt, target):
         action.name = desired
 
     return action.name
+
+
+def name_material_entry_actions(entry, registry):
+    """Give freshly imported material actions ``<animation>.<material>`` names.
+
+    This covers BTP, BPK and future material formats.  Existing scenes are
+    intentionally not migrated: this is called by the importers and by an
+    explicit clip rename only.
+    """
+    if entry is None or registry is None:
+        return
+
+    for track in entry.tracks:
+        if track.format not in MATERIAL_FORMATS:
+            continue
+        action = _track_action(track)
+        if action is None:
+            continue
+        if _action_used_elsewhere(registry, action.name, exclude=entry):
+            continue
+        desired = _unique_action_name(entry.name, track.format, action,
+                                      track.target)
+        if action.name == desired:
+            continue
+        old_name = action.name
+        action.name = desired
+        for item in registry.animations:
+            for other in item.tracks:
+                if other.action_name == old_name:
+                    other.action_name = desired
 
 
 def _prune_tracks(entry, registry, owner=None, remove_actions=True):
@@ -733,29 +890,6 @@ def _apply_loop_mode(entry):
                 pass
 
 
-def _apply_format_loop_modes(entry):
-    """Copy the clip's loop mode to the per-format export metadata.
-
-    Only an explicit loop-mode edit does this.  Activating a clip keeps the
-    loop mode each format was imported with, so files whose headers differ
-    still round-trip exactly.
-    """
-    try:
-        mode = anim.LOOP_NAMES.index(entry.loop_mode)
-    except ValueError:
-        mode = anim.LOOP_ONCE
-
-    for track in entry.tracks:
-        action = _track_action(track)
-
-        if action is not None:
-            try:
-                bc.set_format_action_prop(
-                    action, track.format, "bmd_loop_mode", int(mode))
-            except Exception:
-                pass
-
-
 def _apply_range(context, entry):
     scene = getattr(context, "scene", None)
 
@@ -820,14 +954,18 @@ def reset_to_rest(context, owner):
             block.value = 0.0
 
     for fmt, _target, action_owner in _format_owners(owner):
-        if fmt != FORMAT_BTP:
+        if fmt not in MATERIAL_FORMATS:
             continue
         animation_data = action_owner.animation_data
         if animation_data is not None:
             animation_data.action = None
         try:
-            from . import btp_preview
-            btp_preview.reset_material(action_owner)
+            if fmt == FORMAT_BTP:
+                from . import btp_preview
+                btp_preview.reset_material(action_owner)
+            else:
+                from . import bpk_preview
+                bpk_preview.reset_material(action_owner)
         except Exception:
             pass
 
@@ -861,15 +999,24 @@ def activate_animation(context, owner, entry):
                             material, owner, None, tex_no)
             except Exception:
                 pass
+        elif track.format == FORMAT_BPK:
+            try:
+                from . import bpk_preview
+                material = bpy.data.materials.get(track.target)
+                if material is not None:
+                    bpk_preview.prepare_material(material)
+            except Exception:
+                pass
         _assign_track(owner, track)
 
-    # The material track list mirrors every slot animated by its actions.
+    # The material track list mirrors every format animated by its actions.
     try:
-        from . import btp_preview
+        from . import btp_preview, bpk_preview
         for mesh in _owner_meshes(owner):
             for slot in mesh.material_slots:
                 if slot.material is not None:
                     btp_preview.sync_material_track_fields(slot.material)
+                    bpk_preview.sync_material_track_fields(slot.material)
     except Exception:
         pass
 
@@ -898,7 +1045,8 @@ def register_armature_action(owner, action, name, frame_start=0,
     if registry is None or action is None:
         return None
 
-    entry = find_animation(registry, name)
+    entry = _find_matching_entry(registry, name, frame_start, frame_end,
+                                 loop_mode)
     created = entry is None
 
     if created:
@@ -936,7 +1084,8 @@ def register_shape_action(mesh, action, name, frame_start=0,
     if registry is None or action is None or mesh is None:
         return None
 
-    entry = find_animation(registry, name)
+    entry = _find_matching_entry(registry, name, frame_start, frame_end,
+                                 loop_mode)
     created = entry is None
 
     if created:
@@ -963,44 +1112,54 @@ def register_shape_action(mesh, action, name, frame_start=0,
     return entry
 
 
-def material_action_for(owner, material, name):
+def material_action_for(owner, material, name, frame_start=0, frame_end=0,
+                        loop_mode="ONCE"):
     """Action that holds every material animation format of a clip.
 
-    A material can only have one active action, so BTP, BTK, BRK and BPK of the
-    same clip must share it.  Re-importing one format keeps the action and its
-    other curves.
+    A material can only have one active action, so all material formats of one
+    clip share it.  Clips with the same name but a different duration or loop
+    mode are separate animations and must not share an action either.
     """
     if material is None:
         return None
 
     registry = registry_for(owner)
-    entry = find_animation(registry, name) if registry is not None else None
+    matching = (_find_matching_entry(registry, name, frame_start, frame_end,
+                                     loop_mode)
+                if registry is not None else None)
+    tag_name = None
 
-    if entry is not None:
-        for track in entry.tracks:
+    if matching is not None:
+        for track in matching.tracks:
             if track.target != material.name:
                 continue
             action = _track_action(track)
             if action is not None:
                 return action
+        tag_name = matching.name
+    elif registry is None or not _has_group_entry(registry, name):
+        # The track was pruned: reuse the action tagged with the same clip
+        # only when no entry with this name exists (otherwise it belongs to a
+        # different duration/loop variant).
+        tag_name = name
 
-    # A re-import after the track was pruned should still reuse the old
-    # material action instead of leaving another orphan behind.
-    for action in bpy.data.actions:
-        try:
-            if (action.get("j3d_material") == material.name
-                    and str(action.get("j3d_animation_name") or "") == name):
+    if tag_name:
+        for action in bpy.data.actions:
+            try:
+                if (action.get("j3d_material") == material.name
+                        and str(action.get("j3d_animation_name") or "")
+                        == tag_name):
+                    return action
+            except Exception:
+                pass
+
+        animation_data = material.animation_data
+        action = (animation_data.action
+                  if animation_data is not None else None)
+        if action is not None:
+            stored = str(action.get("j3d_animation_name") or "")
+            if stored == tag_name:
                 return action
-        except Exception:
-            pass
-
-    animation_data = material.animation_data
-    action = animation_data.action if animation_data is not None else None
-
-    if action is not None:
-        stored = str(action.get("j3d_animation_name") or "")
-        if stored == name:
-            return action
 
     return None
 
@@ -1016,7 +1175,8 @@ def register_material_action(owner, material, action, name, fmt=FORMAT_BTP,
             or owner is None):
         return None
 
-    entry = find_animation(registry, name)
+    entry = _find_matching_entry(registry, name, frame_start, frame_end,
+                                 loop_mode)
     created = entry is None
 
     if created:
@@ -1032,6 +1192,12 @@ def register_material_action(owner, material, action, name, fmt=FORMAT_BTP,
         try:
             from . import btp_preview
             btp_preview.set_step_interpolation(action)
+        except Exception:
+            pass
+    elif fmt == FORMAT_BPK:
+        try:
+            from . import bpk_preview
+            bpk_preview.prepare_material(material)
         except Exception:
             pass
 
@@ -1056,6 +1222,16 @@ def register_btp_action(owner, material, action, name, frame_start=0,
     """Add or update a BTP track for *material* in *owner*'s list."""
     return register_material_action(
         owner, material, action, name, FORMAT_BTP,
+        frame_start=frame_start, frame_end=frame_end, loop_mode=loop_mode,
+        select=select, sort=sort)
+
+
+def register_bpk_action(owner, material, action, name, frame_start=0,
+                        frame_end=0, loop_mode="ONCE", select=True,
+                        sort=True):
+    """Add or update a BPK track for *material* in *owner*'s list."""
+    return register_material_action(
+        owner, material, action, name, FORMAT_BPK,
         frame_start=frame_start, frame_end=frame_end, loop_mode=loop_mode,
         select=select, sort=sort)
 
@@ -1103,7 +1279,8 @@ def copy_animation(context, owner, entry):
 
         new = old.copy()
         new.use_fake_user = True
-        new.name = _unique_action_name(new_entry.name, track.format, new)
+        new.name = _unique_action_name(new_entry.name, track.format, new,
+                                       track.target)
         _tag_action(new, track.format, track.target, new_entry.name)
         _set_track(new_entry, track.format, track.target, new.name)
 
@@ -1198,9 +1375,6 @@ def _loop_changed(self, context):
         return
 
     _apply_loop_mode(self)
-    # The user edited the clip value; make every format's exported header
-    # follow it instead of keeping its imported value.
-    _apply_format_loop_modes(self)
 
 
 def _rename_entry_actions(entry, registry, name):
@@ -1229,7 +1403,14 @@ def _rename_entry_actions(entry, registry, name):
         if _action_used_elsewhere(registry, action.name, exclude=entry):
             new_name = action.name
         else:
-            desired = _unique_action_name(name, tracks[0].format, action)
+            material_track = next(
+                (track for track in tracks
+                 if track.format in MATERIAL_FORMATS), None)
+            fmt = (material_track.format if material_track is not None
+                   else tracks[0].format)
+            target = (material_track.target
+                      if material_track is not None else None)
+            desired = _unique_action_name(name, fmt, action, target)
 
             if action.name != desired:
                 action.name = desired
@@ -1261,6 +1442,7 @@ def _name_changed(self, context):
 
             if self.name != unique:
                 self.name = unique
+            self["bmd_import_name"] = self.name
 
             name = unique
 
@@ -1288,10 +1470,38 @@ class J3DAnimationTrack(PropertyGroup):
     action_name: StringProperty()
 
 
+def _animation_tooltip_get(self):
+    """Useful list-row tooltip: formats, range and loop mode."""
+    try:
+        formats = ", ".join(
+            fmt for fmt in FORMAT_ICONS if entry_has_format(self, fmt))
+        if not formats:
+            formats = "No animation data"
+        return (f"{entry_display_name(self)}\n"
+                f"Formats: {formats}\n"
+                f"Range: {int(self.frame_start)}..{int(self.frame_end)} "
+                f"({self.loop_mode})")
+    except Exception:
+        return entry_display_name(self)
+
+
+def _animation_display_name_get(self):
+    return entry_display_name(self)
+
+
+def _animation_display_name_set(self, value):
+    # Editing the visible name updates the real (unique) entry name.
+    self.name = str(value)
+
+
 class J3DAnimationItem(PropertyGroup):
     # options=set() keeps the panel fields out of the keyframe context menu.
     name: StringProperty(name="Name", default="Animation",
                          update=_name_changed, options=set())
+    display_name: StringProperty(
+        name="Name", get=_animation_display_name_get,
+        set=_animation_display_name_set, options=set())
+    tooltip: StringProperty(get=_animation_tooltip_get, options=set())
     frame_start: IntProperty(name="Start", default=0, update=_range_changed,
                              options=set())
     frame_end: IntProperty(name="End", default=0, update=_range_changed,
@@ -1330,7 +1540,9 @@ class BMD_UL_animations(UIList):
                   active_propname, index, flt_flag=0):
         entry = item
         row = layout.row(align=True)
-        row.prop(entry, "name", text="", emboss=False)
+        name_col = row.row(align=True)
+        name_col.alert = animation_name_conflict(data, entry)
+        name_col.label(text=entry_display_name(entry))
 
         for fmt, icon_name in FORMAT_ICONS.items():
             if entry_has_format(entry, fmt):
@@ -1565,9 +1777,15 @@ def scan_actions(context, owner, select=True):
             count += 1
 
     for fmt, target, _action_owner, action in _format_targets(owner):
-        if (fmt != FORMAT_BTP or action is None
-                or not _has_btp_action(action)
+        if (fmt not in MATERIAL_FORMATS or action is None
                 or not _has_keys(action)):
+            continue
+        try:
+            curves = list(action.fcurves)
+        except Exception:
+            continue
+        if not any(bc.material_curve_format(curve.data_path) == fmt
+                   for curve in curves):
             continue
 
         name = _scan_entry_name(registry, action)
@@ -1578,15 +1796,21 @@ def scan_actions(context, owner, select=True):
             entry = _new_entry(registry, name, start, end,
                                loop_mode_name(action))
 
-        _set_track(entry, FORMAT_BTP, target, action.name)
+        _set_track(entry, fmt, target, action.name)
         action.use_fake_user = True
-        _tag_action(action, FORMAT_BTP, target, entry.name)
+        _tag_action(action, fmt, target, entry.name)
         try:
-            from . import btp_preview
-            btp_preview.set_step_interpolation(action)
             material = bpy.data.materials.get(target)
-            if material is not None:
-                btp_preview.sync_material_track_fields(material)
+            if fmt == FORMAT_BTP:
+                from . import btp_preview
+                btp_preview.set_step_interpolation(action)
+                if material is not None:
+                    btp_preview.sync_material_track_fields(material)
+            else:
+                from . import bpk_preview
+                if material is not None:
+                    bpk_preview.prepare_material(material)
+                    bpk_preview.sync_material_track_fields(material)
         except Exception:
             pass
         count += 1
@@ -1699,7 +1923,8 @@ def _copy_registry_actions(registry, owner):
             if new is None:
                 new = old.copy()
                 new.use_fake_user = True
-                new.name = _unique_action_name(entry.name, track.format, new)
+                new.name = _unique_action_name(entry.name, track.format, new,
+                                               track.target)
                 for meta in ("j3d_owner", "j3d_mesh", "j3d_material",
                              "j3d_animation_name"):
                     if meta in new:
@@ -1766,7 +1991,7 @@ def repair_registry_targets(owner):
                 if target is not None:
                     track.target = target.name
                     changed = True
-            elif track.format == FORMAT_BTP:
+            elif track.format in MATERIAL_FORMATS:
                 if track.target in seen:
                     continue
                 # Only follow a real duplicate of this material.  A material
@@ -1817,6 +2042,14 @@ def _attach_active_actions(entry, owner, registry):
                     btp_preview.set_step_interpolation(action)
                     if action_owner is not None:
                         btp_preview.sync_material_track_fields(action_owner)
+                except Exception:
+                    pass
+            elif fmt == FORMAT_BPK:
+                try:
+                    from . import bpk_preview
+                    if action_owner is not None:
+                        bpk_preview.prepare_material(action_owner)
+                        bpk_preview.sync_material_track_fields(action_owner)
                 except Exception:
                     pass
 

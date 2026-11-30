@@ -230,7 +230,9 @@ def export_bck(context, filepath, scale=100.0, loop_mode="ONCE",
     }
     bck = anim.Bck()
     bck.loop_mode = mode
-    bck.duration = len(frames) - 1
+    bck.duration = (len(frames)
+                    if mode in (anim.LOOP_LOOP, anim.LOOP_MIRROR_LOOP)
+                    else len(frames) - 1)
     cyclic = mode == anim.LOOP_LOOP
 
     for j in range(nj):

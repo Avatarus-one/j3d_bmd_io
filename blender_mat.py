@@ -2350,6 +2350,15 @@ def refresh_material_preview(material):
         return False
     data = material_data(material)
     owner = _material_preview_owner(material)
+
+    def finish(result):
+        if result and owner is not None:
+            try:
+                from . import btp_preview
+                btp_preview.refresh_owner_mapping(owner)
+            except Exception:
+                pass
+        return result
     if material.get("bmd_simple"):
         # Simple materials (Create BMD Material / Import Shaders off) have no
         # TEV graph; rebuild them through the simple preview path.
@@ -2362,10 +2371,10 @@ def refresh_material_preview(material):
                                              samplers=samplers)
             except Exception:
                 return False
-            return True
+            return finish(True)
         try:
-            return bool(create_material(material, owner,
-                                        material.bmd.render_mode))
+            return finish(bool(create_material(material, owner,
+                                               material.bmd.render_mode)))
         except Exception:
             return False
     if data is None or owner is None:
@@ -2382,7 +2391,7 @@ def refresh_material_preview(material):
         btp_preview.update_material(material, bpy.context.scene.frame_current)
     except Exception:
         pass
-    return True
+    return finish(True)
 
 
 def _update_shader_parameter_nodes(material, kind, index, data):
@@ -3579,8 +3588,14 @@ def _tag_btk(node, slot, info):
 def normalize_btk_node_tags():
     """Rewrite BTK tags from older builds that stored raw GX matrix IDs."""
     changed = 0
+    try:
+        materials = list(bpy.data.materials)
+    except AttributeError:
+        # Enabling the add-on while Blender is still loading exposes
+        # ``bpy.data`` as ``_RestrictData``.
+        return changed
 
-    for material in bpy.data.materials:
+    for material in materials:
         tree = getattr(material, "node_tree", None)
         if tree is None:
             continue
@@ -4405,8 +4420,10 @@ def ensure_material_isolation():
         if old_name is None:
             continue
         if _is_material_copy(material, old_name):
-            from . import btp_preview
-            if btp_preview.has_animation(material):
+            from . import bpk_preview, btp_preview
+            if (bpk_preview.has_animation(material)
+                    or btp_preview.has_animation(material)):
+                bpk_preview.strip_animation(material)
                 btp_preview.strip_animation(material)
                 changed = True
         if _owned_groups_shared(material):
@@ -4764,7 +4781,7 @@ def _animation_home_owner(material, material_entries, active_owner):
                 continue
             for entry in registry.animations:
                 for track in entry.tracks:
-                    if (track.format == animation_registry.FORMAT_BTP
+                    if (track.format in animation_registry.MATERIAL_FORMATS
                             and track.target == material.name
                             and animation_registry._track_has_keys(track)):
                         homes.append(owner)
@@ -4789,13 +4806,14 @@ def _animation_home_owner(material, material_entries, active_owner):
 
 def _make_assignment_copy(material, owner):
     """Create the per-model copy used for an assignment."""
-    from . import btp_preview
+    from . import bpk_preview, btp_preview
 
     target = material.copy()
     target.use_fake_user = True
     target["bmd_name"] = str(target.name)
     target[bc.MATERIAL_LAST_NAME_PROP] = str(target.name)
     target[bc.MATERIAL_COPY_OF_PROP] = str(material.name)
+    bpk_preview.strip_animation(target)
     btp_preview.strip_animation(target)
     isolate_material_groups(target)
     bc.retarget_material_texture_slots(owner, target)
@@ -5325,8 +5343,17 @@ def install_texture_recovery():
         bpy.app.handlers.load_post.append(_purge_unused_material_copies)
     if _normalize_btk_tags not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_normalize_btk_tags)
-    normalize_btk_node_tags()
-    _reset_transfer_cache()
+    # Enabling the add-on while Blender is still loading a file exposes
+    # ``bpy.data`` as ``_RestrictData``.  The registered load_post handlers
+    # perform these scans once the data is available.
+    try:
+        bpy.data.materials
+        bpy.data.objects
+    except AttributeError:
+        pass
+    else:
+        normalize_btk_node_tags()
+        _reset_transfer_cache()
     _RECOVERY_SIGNATURE.clear()
 
 

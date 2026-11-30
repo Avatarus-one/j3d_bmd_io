@@ -475,9 +475,58 @@ def _material_btp_slots(material):
     return [slot] if slot >= 0 else []
 
 
+def _owner_materials(owner):
+    """Unique materials assigned to the meshes of *owner*."""
+    result = []
+    seen = set()
+    for mesh in _owner_meshes(owner):
+        for slot in mesh.material_slots:
+            material = slot.material
+            if material is None or material.name in seen:
+                continue
+            seen.add(material.name)
+            result.append(material)
+    return result
+
+
+def refresh_owner_mapping(owner, frame=None):
+    """Refresh BTP texture-index mappings after a Textures list edit.
+
+    Only the index -> image-name map and the per-slot base indices change; the
+    current BTP frame/keyframes are kept.  The assigned image is re-evaluated
+    from the current texture index so the viewport follows the edited list.
+    """
+    if owner is None:
+        return 0
+    mapping = _image_mapping(owner)
+    if frame is None:
+        frame = int(bpy.context.scene.frame_current)
+    changed = 0
+    for material in _owner_materials(owner):
+        bmd = getattr(material, "bmd", None)
+        tracks = getattr(bmd, "tracks", None)
+        slots = sorted({int(track.tex_no) for track in tracks
+                        if track.type == "BTP"}) if tracks is not None else []
+        if not slots:
+            continue
+        material[IMAGES_PROP] = json.dumps(mapping, separators=(",", ":"))
+        material[OWNER_PROP] = owner.name
+        for tex_no in slots:
+            base = slot_base(material, tex_no)
+            material[f"{BASE_PROP}_{tex_no}"] = int(base)
+            if tex_no == 0:
+                material[BASE_PROP] = int(base)
+        update_material(material, frame)
+        changed += 1
+    return changed
+
+
 def update_material(material, frame):
     global _UPDATING
     if material is None or material.node_tree is None or _UPDATING:
+        return
+    slots = _material_btp_slots(material)
+    if not slots:
         return
     raw = material.get(IMAGES_PROP)
     if not raw:
@@ -489,13 +538,11 @@ def update_material(material, frame):
 
     animation_data = material.animation_data
     action = animation_data.action if animation_data is not None else None
-    if action is not None:
-        set_step_interpolation(action)
     bmd = getattr(material, "bmd", None)
 
     _UPDATING = True
     try:
-        for tex_no in _material_btp_slots(material):
+        for tex_no in slots:
             node = texture_node(material, tex_no, fallback=(tex_no == 0))
             if node is None:
                 continue
@@ -539,6 +586,10 @@ def _frame_change(scene, _depsgraph=None):
 @bpy.app.handlers.persistent
 def _depsgraph_update(scene, _depsgraph=None):
     if updates_suppressed():
+        return
+    screen = getattr(bpy.context, "screen", None)
+    if screen is not None and getattr(screen, "is_animation_playing", False):
+        # The frame handler updates the preview once per played frame.
         return
     if scene is None:
         scene = bpy.context.scene

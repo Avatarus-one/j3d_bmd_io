@@ -1,7 +1,8 @@
-"""Unified export dialog for J3D animations (``.bck``, ``.blk`` and ``.btp``).
+"""Unified export dialog for J3D animations (``.bck``, ``.blk``, ``.btp``
+and ``.bpk``).
 
 The dialog lists every mesh of the scene with the animations stored in its
-:mod:`animation_registry` registry.  BCK, BLK and BTP can be exported in one
+:mod:`animation_registry` registry.  BCK, BLK, BTP and BPK can be exported in one
 batch, optionally into ``bck`` / ``blk`` / ``btp`` sub-folders of an ``.arc``
 hierarchy.
 """
@@ -25,12 +26,14 @@ from . import bck_export
 from . import blk_export
 from . import blender_common as bc
 from . import bls_export_ui
+from . import bpk_export
 from . import btp_export
 
 
 FORMAT_BCK = registry_data.FORMAT_BCK
 FORMAT_BLK = registry_data.FORMAT_BLK
 FORMAT_BTP = registry_data.FORMAT_BTP
+FORMAT_BPK = registry_data.FORMAT_BPK
 MAX_TREE_ROWS = 12
 MAX_KEY_ROWS = 8
 _SYNCING = False
@@ -75,10 +78,10 @@ def _mesh_has_format(mesh_obj, entry, fmt):
                    and registry_data._track_has_keys(track)
                    for track in entry.tracks)
 
-    if fmt == FORMAT_BTP:
+    if fmt in {FORMAT_BTP, FORMAT_BPK}:
         materials = {slot.material.name for slot in mesh_obj.material_slots
                      if slot.material is not None}
-        return any(track.format == FORMAT_BTP and track.target in materials
+        return any(track.format == fmt and track.target in materials
                    and registry_data._track_has_keys(track)
                    for track in entry.tracks)
 
@@ -98,6 +101,9 @@ def _visible_formats(settings, mesh_obj, entry):
 
     if settings.export_btp and _mesh_has_format(mesh_obj, entry, FORMAT_BTP):
         formats.append(FORMAT_BTP)
+
+    if settings.export_bpk and _mesh_has_format(mesh_obj, entry, FORMAT_BPK):
+        formats.append(FORMAT_BPK)
 
     return formats
 
@@ -294,6 +300,7 @@ class BMD_ANIM_ExportMeshItem(PropertyGroup):
 class BMD_ANIM_ExportAnimItem(PropertyGroup):
     mesh_name: StringProperty()
     name: StringProperty()
+    display_name: StringProperty()
     types: StringProperty()
     enabled: BoolProperty(default=True, options=set())
     include: BoolProperty(
@@ -339,7 +346,7 @@ def _convert_units_changed(self, context):
 class BMD_ANIM_ExportSettings(PropertyGroup):
     folder: StringProperty(
         name="Export Folder",
-        description="Folder that receives the exported .bck, .blk and .btp files",
+        description="Folder that receives the exported .bck, .blk, .btp and .bpk files",
         subtype="DIR_PATH",
         default="",
         options=set(),
@@ -360,14 +367,21 @@ class BMD_ANIM_ExportSettings(PropertyGroup):
     )
     export_btp: BoolProperty(
         name="BTP",
-        description="Export texture-pattern animations",
+        description="Export texture swap animations",
+        default=True,
+        update=_formats_changed,
+        options=set(),
+    )
+    export_bpk: BoolProperty(
+        name="BPK",
+        description="Export material color animations",
         default=True,
         update=_formats_changed,
         options=set(),
     )
     arc_hierarchy: BoolProperty(
         name="Create .arc hierarchy",
-        description="Write animations into bck/, blk/ and btp/ sub-folders",
+        description="Write animations into bck/, blk/, btp/ and bpk/ sub-folders",
         default=False,
         options=set(),
     )
@@ -381,6 +395,7 @@ class BMD_ANIM_ExportSettings(PropertyGroup):
     bck_available: BoolProperty(default=True, options=set())
     blk_available: BoolProperty(default=True, options=set())
     btp_available: BoolProperty(default=True, options=set())
+    bpk_available: BoolProperty(default=True, options=set())
     meshes: CollectionProperty(type=BMD_ANIM_ExportMeshItem)
     animations: CollectionProperty(type=BMD_ANIM_ExportAnimItem)
     tree_rows: CollectionProperty(type=BMD_ANIM_ExportTreeRow)
@@ -465,7 +480,7 @@ def scene_has_animations(context):
 
 
 def _populate(settings, context):
-    """Collect every mesh of the scene and its BCK/BLK/BTP animations."""
+    """Collect every mesh of the scene and its BCK/BLK/BTP/BPK animations."""
     global _SYNCING
 
     if settings is None:
@@ -485,6 +500,7 @@ def _populate(settings, context):
         has_bck = False
         has_blk = False
         has_btp = False
+        has_bpk = False
         meshes = sorted(
             (obj for obj in context.scene.objects if obj.type == "MESH"),
             key=lambda obj: obj.name.casefold())
@@ -504,11 +520,12 @@ def _populate(settings, context):
                 bck = _mesh_has_format(obj, entry, FORMAT_BCK)
                 blk = _mesh_has_format(obj, entry, FORMAT_BLK)
                 btp = _mesh_has_format(obj, entry, FORMAT_BTP)
+                bpk = _mesh_has_format(obj, entry, FORMAT_BPK)
 
-                if not (bck or blk or btp):
+                if not (bck or blk or btp or bpk):
                     continue
 
-                rows.append((entry, bck, blk, btp))
+                rows.append((entry, bck, blk, btp, bpk))
 
             if not rows:
                 continue
@@ -518,13 +535,15 @@ def _populate(settings, context):
             mesh_item.include = True
             mesh_item.expanded = True
 
-            for entry, bck, blk, btp in rows:
+            for entry, bck, blk, btp, bpk in rows:
                 has_bck = has_bck or bck
                 has_blk = has_blk or blk
                 has_btp = has_btp or btp
+                has_bpk = has_bpk or bpk
                 item = settings.animations.add()
                 item.mesh_name = obj.name
                 item.name = entry.name
+                item.display_name = registry_data.entry_display_name(entry)
                 item.include = True
                 item.enabled = True
 
@@ -628,10 +647,11 @@ class BMD_ANIM_UL_export_tree(UIList):
         check.prop(animation, "include", text="")
         name_col = row.row(align=True)
         name_col.enabled = animation.enabled
-        name_col.label(text=animation.name, icon="ACTION")
+        name_col.label(text=animation.display_name or animation.name,
+                       icon="ACTION")
         type_col = row.column(align=True)
-        type_col.ui_units_x = 3.0
-        type_col.alignment = "CENTER"
+        type_col.ui_units_x = 9.0
+        type_col.alignment = "RIGHT"
         type_col.label(text=animation.types)
 
 
@@ -677,6 +697,48 @@ def _safe_stem(name):
     return stem
 
 
+def _selected_mesh_names(settings):
+    return {item.name for item in settings.meshes if item.include}
+
+
+def _conflicting_export_paths(settings):
+    """File paths that would be written more than once with current checks."""
+    if settings is None:
+        return []
+    selected = _selected_mesh_names(settings)
+    seen = set()
+    conflicts = []
+    for item in settings.animations:
+        if not (item.include and item.enabled
+                and item.mesh_name in selected):
+            continue
+        mesh_obj = _mesh(item.mesh_name)
+        if mesh_obj is None:
+            continue
+        entry = _entry(mesh_obj, item.name)
+        if entry is None:
+            continue
+        name = registry_data.entry_display_name(entry)
+        for fmt in _visible_formats(settings, mesh_obj, entry):
+            path = _output_path(settings, name, fmt.lower())
+            key = os.path.normcase(os.path.abspath(path))
+            if key in seen:
+                if path not in conflicts:
+                    conflicts.append(path)
+            else:
+                seen.add(key)
+    return conflicts
+
+
+def _claim_export_path(path, claimed):
+    """Keep the first file for a name and skip later duplicates."""
+    key = os.path.normcase(os.path.abspath(path))
+    if key in claimed:
+        return False
+    claimed.add(key)
+    return True
+
+
 def _output_path(settings, name, extension):
     folder = bpy.path.abspath(settings.folder).strip()
 
@@ -684,19 +746,6 @@ def _output_path(settings, name, extension):
         folder = os.path.join(folder, extension)
 
     return os.path.join(folder, f"{_safe_stem(name)}.{extension}")
-
-
-def _unique_path(path, used):
-    candidate = path
-    stem, extension = os.path.splitext(path)
-    index = 1
-
-    while candidate.casefold() in used:
-        candidate = f"{stem}.{index:03d}{extension}"
-        index += 1
-
-    used.add(candidate.casefold())
-    return candidate
 
 
 def _export_bck_action(context, arm_obj, action, entry, path, scale,
@@ -753,8 +802,11 @@ def _export_all(context, settings, operator):
         operator.report({"ERROR"}, "Select an export folder first")
         return {"CANCELLED"}
 
-    if not (settings.export_bck or settings.export_blk or settings.export_btp):
-        operator.report({"ERROR"}, "Select BCK, BLK, BTP or any combination")
+    if not (settings.export_bck or settings.export_blk
+            or settings.export_btp or settings.export_bpk):
+        operator.report(
+            {"ERROR"},
+            "Select BCK, BLK, BTP, BPK or any combination")
         return {"CANCELLED"}
 
     selected_meshes = {mesh_item.name for mesh_item in settings.meshes
@@ -783,7 +835,8 @@ def _export_all(context, settings, operator):
         if settings.arc_hierarchy:
             for fmt, enabled in ((FORMAT_BCK, settings.export_bck),
                                  (FORMAT_BLK, settings.export_blk),
-                                 (FORMAT_BTP, settings.export_btp)):
+                                 (FORMAT_BTP, settings.export_btp),
+                                 (FORMAT_BPK, settings.export_bpk)):
                 if enabled:
                     os.makedirs(
                         os.path.join(folder, fmt.lower()), exist_ok=True)
@@ -792,9 +845,11 @@ def _export_all(context, settings, operator):
         return {"CANCELLED"}
 
     scale = 100.0 if settings.convert_units else 1.0
-    used_paths = set()
+    claimed_paths = set()
+    skipped_paths = []
     done_bck = set()
     done_btp = set()
+    done_bpk = set()
     written = 0
     errors = []
 
@@ -826,8 +881,12 @@ def _export_all(context, settings, operator):
                         break
 
                     done_bck.add(dedupe)
-                    path = _unique_path(
-                        _output_path(settings, entry.name, "bck"), used_paths)
+                    path = _output_path(
+                        settings,
+                        registry_data.entry_display_name(entry), "bck")
+                    if not _claim_export_path(path, claimed_paths):
+                        skipped_paths.append(path)
+                        break
 
                     try:
                         _export_bck_action(
@@ -858,8 +917,12 @@ def _export_all(context, settings, operator):
                         f"{mesh_obj.name}: select at least one shape key")
                     break
 
-                path = _unique_path(
-                    _output_path(settings, entry.name, "blk"), used_paths)
+                path = _output_path(
+                    settings,
+                    registry_data.entry_display_name(entry), "blk")
+                if not _claim_export_path(path, claimed_paths):
+                    skipped_paths.append(path)
+                    break
 
                 try:
                     blk_export.export_blk(
@@ -887,15 +950,11 @@ def _export_all(context, settings, operator):
                     done_btp.add(dedupe)
                     pairs = []
                     loop_mode = entry.loop_mode
+                    frame_end = max(0, int(entry.frame_end))
                     for track in btp_tracks:
                         action = registry_data._track_action(track)
                         if action is None:
                             continue
-                        if not pairs:
-                            # The BTP header keeps its own loop mode when the
-                            # imported file differed from the clip value.
-                            loop_mode = btp_export.action_loop_mode(
-                                action, loop_mode)
                         material = bpy.data.materials.get(track.target)
                         name = (bc.material_export_name(material)
                                 if material is not None
@@ -903,18 +962,19 @@ def _export_all(context, settings, operator):
                         # One BTP entry per animated texture slot.
                         for tex_no in sorted(bc.btp_curve_slots(action)):
                             frames = btp_export.frames_from_action(
-                                action, tex_no)
+                                action, tex_no, frame_end)
                             if frames:
                                 pairs.append((name, tex_no, frames))
 
                     if pairs:
-                        path = _unique_path(
-                            _output_path(settings, entry.name, "btp"),
-                            used_paths)
-                        # Header fields are derived from the clip's keys and
-                        # loop mode (the BTP file's own range).
-                        frame_end = max(len(frames)
-                                        for _target, _tex_no, frames in pairs) - 1
+                        path = _output_path(
+                            settings,
+                            registry_data.entry_display_name(entry), "btp")
+                        if not _claim_export_path(path, claimed_paths):
+                            skipped_paths.append(path)
+                            continue
+                        # One duration/loop per clip entry, shared by every
+                        # material format.
                         length = btp_export.header_length(
                             frame_end, loop_mode)
                         unknown = sum(len(frames)
@@ -928,6 +988,63 @@ def _export_all(context, settings, operator):
                         except Exception as exc:
                             errors.append(
                                 f"{os.path.basename(path)}: {exc}")
+
+        if settings.export_bpk:
+            bpk_tracks = [
+                track for track in entry.tracks
+                if track.format == FORMAT_BPK
+                and registry_data._track_has_keys(track)
+            ]
+
+            if bpk_tracks:
+                dedupe = (entry.name,
+                          tuple(sorted(track.target for track in bpk_tracks)))
+
+                if dedupe not in done_bpk:
+                    done_bpk.add(dedupe)
+                    pairs = []
+                    loop_mode = entry.loop_mode
+                    duration = max(0, int(entry.frame_end))
+                    for track in bpk_tracks:
+                        action = registry_data._track_action(track)
+                        if action is None:
+                            continue
+                        material = bpy.data.materials.get(track.target)
+                        from . import bpk_preview
+                        base = (bpk_preview.base_color(material)
+                                if material is not None
+                                else (1.0, 1.0, 1.0, 1.0))
+                        components = bpk_export.channels_from_action(
+                            action, base)
+                        if components is None:
+                            continue
+                        name = (bc.material_export_name(material)
+                                if material is not None
+                                else bc.strip_blender_suffix(track.target))
+                        pairs.append((name, components))
+
+                    if pairs:
+                        path = _output_path(
+                            settings,
+                            registry_data.entry_display_name(entry), "bpk")
+                        if not _claim_export_path(path, claimed_paths):
+                            skipped_paths.append(path)
+                            continue
+                        try:
+                            bpk_export.export_bpk(
+                                path, pairs, loop_mode, duration,
+                                operator.report)
+                            written += 1
+                        except Exception as exc:
+                            errors.append(
+                                f"{os.path.basename(path)}: {exc}")
+
+    if skipped_paths:
+        names = ", ".join(os.path.basename(path)
+                          for path in skipped_paths[:4])
+        operator.report(
+            {"WARNING"},
+            f"Skipped duplicate file name(s): {names}")
 
     if errors:
         operator.report({"ERROR"},
@@ -950,9 +1067,7 @@ def _export_all(context, settings, operator):
 class BMD_ANIM_OT_export(Operator):
     bl_idname = "export_anim.j3d"
     bl_label = "Export J3D Animations"
-    bl_description = "Export the scene's BCK, BLK and BTP animations in one batch"
-    # REGISTER would leave an "Adjust Last Operation" popup with this dialog's
-    # layout in the bottom-left corner after a successful export.
+    bl_description = ("Export the scene's BCK, BLK, BTP and BPK animations")
     bl_options = {"UNDO"}
 
     @classmethod
@@ -1007,15 +1122,21 @@ class BMD_ANIM_OT_export(Operator):
 
         row = layout.row(align=True)
         row.alignment = "LEFT"
-        bck_box = row.row(align=True)
-        bck_box.enabled = settings.bck_available
-        bck_box.prop(settings, "export_bck", text="BCK")
-        blk_box = row.row(align=True)
-        blk_box.enabled = settings.blk_available
-        blk_box.prop(settings, "export_blk", text="BLK")
-        btp_box = row.row(align=True)
-        btp_box.enabled = settings.btp_available
-        btp_box.prop(settings, "export_btp", text="BTP")
+        # Six compact format cells: the four current formats plus room for two
+        # more without stretching across the whole dialog.
+        formats = row.grid_flow(row_major=True, columns=6,
+                                even_columns=True, even_rows=False,
+                                align=True)
+        for prop, label, available in (
+                ("export_bck", "BCK", settings.bck_available),
+                ("export_blk", "BLK", settings.blk_available),
+                ("export_btp", "BTP", settings.btp_available),
+                ("export_bpk", "BPK", settings.bpk_available)):
+            cell = formats.row(align=True)
+            cell.enabled = available
+            cell.prop(settings, prop, text=label)
+        for _ in range(2):
+            formats.row(align=True).label(text="")
 
         layout.prop(settings, "arc_hierarchy")
 
@@ -1041,6 +1162,12 @@ class BMD_ANIM_OT_export(Operator):
         if not any(item.include and item.enabled
                    for item in settings.animations):
             layout.label(text="Select at least one animation", icon="ERROR")
+
+        conflicts = _conflicting_export_paths(settings)
+        if conflicts:
+            names = ", ".join(os.path.basename(path) for path in conflicts)
+            layout.label(text=f"Conflicting file names: {names}",
+                         icon="ERROR")
 
         if _selected_mesh_has_blk(settings):
             mesh_obj = _selected_mesh(settings)

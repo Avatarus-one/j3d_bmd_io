@@ -21,8 +21,9 @@ from . import blender_common as bc
 from . import blk_import
 from . import bls_import
 from . import bls_session
+from . import bpk_import
 from . import btp_import
-from .j3d import anim, blk, btp as btp_data
+from .j3d import anim, blk, bpk as bpk_data, btp as btp_data
 
 
 MAX_ANIMATION_ROWS = 12
@@ -247,11 +248,12 @@ def _already_imported_for_target(item, arm, mesh):
 
         if animation_data is not None and animation_data.action is not None:
             actions.append(animation_data.action)
-    elif item.kind == "BTP":
+    elif item.kind in {"BTP", "BPK"}:
         owner = animation_registry.owner_for(arm or mesh)
         if owner is None:
             return False
-        return btp_import.already_imported(owner, item.filepath)
+        module = btp_import if item.kind == "BTP" else bpk_import
+        return module.already_imported(owner, item.filepath)
     else:
         if mesh is None:
             return False
@@ -419,7 +421,7 @@ def _refresh_impl(settings):
 
                 if not _was_imported:
                     item.include = False
-        elif item.kind == "BTP":
+        elif item.kind in {"BTP", "BPK"}:
             if target is None:
                 item.status = "No target"
                 incompatible += 1
@@ -435,7 +437,8 @@ def _refresh_impl(settings):
                 incompatible += 1
                 continue
 
-            missing = btp_import.missing_materials(owner, animation)
+            module = btp_import if item.kind == "BTP" else bpk_import
+            missing = module.missing_materials(owner, animation)
             item.track_count = len(animation.entries)
 
             if item.track_count == 0:
@@ -565,7 +568,7 @@ def _populate(settings, parsed):
 
             if kind == "BCK":
                 item.track_count = len(animation.tracks)
-            elif kind == "BTP":
+            elif kind in {"BTP", "BPK"}:
                 item.track_count = len(animation.entries)
             else:
                 item.track_count = max(0, len(animation.tracks) - 1)
@@ -580,7 +583,8 @@ def _populate(settings, parsed):
         _SYNCING = previous
 
 
-def _is_relevant_target(context, obj, has_bck, has_blk, has_btp=False):
+def _is_relevant_target(context, obj, has_bck, has_blk, has_btp=False,
+                        has_bpk=False):
     if obj is None or obj.type not in {"MESH", "ARMATURE"}:
         return False
 
@@ -597,7 +601,7 @@ def _is_relevant_target(context, obj, has_bck, has_blk, has_btp=False):
                 and mesh.data.shape_keys is not None):
             return True
 
-    if has_btp:
+    if has_btp or has_bpk:
         owner = animation_registry.owner_for(obj)
         if owner is not None and bc.is_bmd_object(owner):
             return True
@@ -609,8 +613,10 @@ def _choose_target(context, parsed, selected):
     has_bck = any(item[1] == "BCK" for item in parsed)
     has_blk = any(item[1] == "BLK" for item in parsed)
     has_btp = any(item[1] == "BTP" for item in parsed)
+    has_bpk = any(item[1] == "BPK" for item in parsed)
 
-    if _is_relevant_target(context, selected, has_bck, has_blk, has_btp):
+    if _is_relevant_target(context, selected, has_bck, has_blk, has_btp,
+                           has_bpk):
         return selected
 
     bck_items = [item for item in parsed if item[1] == "BCK"]
@@ -632,14 +638,21 @@ def _choose_target(context, parsed, selected):
 
     btp_items = [item for item in parsed if item[1] == "BTP"]
     if btp_items:
-        return btp_import.find_compatible_owner(
+        owner = btp_import.find_compatible_owner(
             context, [item[2] for item in btp_items])
+        if owner is not None:
+            return owner
+
+    bpk_items = [item for item in parsed if item[1] == "BPK"]
+    if bpk_items:
+        return bpk_import.find_compatible_owner(
+            context, [item[2] for item in bpk_items])
 
     return None
 
 
 def begin_import(context, paths, operator):
-    """Parse BCK/BLK/BTP files and open the unified import dialog."""
+    """Parse BCK/BLK/BTP/BPK files and open the unified import dialog."""
     global _ANIM_SESSION
 
     parsed = []
@@ -663,6 +676,11 @@ def begin_import(context, paths, operator):
                     animation = btp_data.parse_btp(file.read())
 
                 parsed.append((filepath, "BTP", animation))
+            elif extension == ".bpk":
+                with open(filepath, "rb") as file:
+                    animation = bpk_data.parse_bpk(file.read())
+
+                parsed.append((filepath, "BPK", animation))
             else:
                 operator.report(
                     {"WARNING"},
@@ -673,7 +691,9 @@ def begin_import(context, paths, operator):
                 f"Could not read {os.path.basename(filepath)}: {exc}")
 
     if not parsed:
-        operator.report({"ERROR"}, "No BCK, BLK or BTP animations could be read")
+        operator.report(
+            {"ERROR"},
+            "No BCK, BLK, BTP or BPK animations could be read")
         return {"CANCELLED"}
 
     parsed.sort(key=lambda item: os.path.basename(item[0]).casefold())
@@ -786,11 +806,11 @@ def _bck_skeleton_usable(arm):
 
 def import_animations_for_bmd(context, arm, bmd_path, scale=0.01, report=None,
                               bls_ok=False):
-    """Import BCK/BTP (and BLK when BLS shape keys exist) next to a BMD.
+    """Import BCK/BTP/BPK (and BLK when BLS keys exist) next to a BMD.
 
-    The BMD folder and the sibling ``bck`` / ``blk`` / ``btp`` folders are
-    scanned separately for each format.  No dialog is opened; files that
-    cannot be read are skipped with a warning.
+    The BMD folder and the sibling ``bck`` / ``blk`` / ``btp`` / ``bpk``
+    folders are scanned separately for each format.  No dialog is opened;
+    files that cannot be read are skipped with a warning.
     """
     if arm is None or arm.type != "ARMATURE":
         return 0
@@ -900,8 +920,37 @@ def import_animations_for_bmd(context, arm, bmd_path, scale=0.01, report=None,
                 registries[registry.as_pointer()] = registry
             imported += 1
 
+    for path in _animation_files(_bmd_animation_folders(bmd_path, "bpk"),
+                                 ".bpk"):
+        try:
+            with open(path, "rb") as file:
+                animation = bpk_data.parse_bpk(file.read())
+            if bpk_import.missing_materials(owner, animation):
+                continue
+            entry = bpk_import.import_bpk(context, owner, animation, path,
+                                          report=report)
+        except Exception as exc:
+            failed(path, exc)
+            continue
+        if entry is not None:
+            registry = animation_registry.registry_for(owner)
+            if registry is not None:
+                registries[registry.as_pointer()] = registry
+            imported += 1
+
     for registry in registries.values():
         animation_registry.sort_animations(registry)
+
+    # Importing several actions leaves the last one assigned to the armature
+    # and materials.  Make the list selection and the assigned actions agree.
+    if registries:
+        active_owner = animation_registry.owner_for(arm) or arm
+        registry = animation_registry.registry_for(active_owner)
+        entry = (animation_registry._active_entry(registry)
+                 if registry is not None else None)
+        if entry is not None:
+            animation_registry.activate_animation(
+                context, active_owner, entry)
 
     return imported
 
@@ -916,13 +965,15 @@ def _open_settings_dialog():
 
 
 class BMD_ANIM_OT_import(Operator, ImportHelper):
-    """Import J3D joint, shape-key and texture-pattern animations (.bck/.blk/.btp)"""
+    """Import J3D joint, shape-key, texture and color animations
+    (.bck/.blk/.btp/.bpk)"""
     bl_idname = "import_anim.j3d"
-    bl_label = "Import J3D Animations"
+    bl_label = "Import Animations"
     bl_options = {"UNDO"}
 
     filename_ext = ".bck"
-    filter_glob: StringProperty(default="*.bck;*.blk;*.btp", options={"HIDDEN"})
+    filter_glob: StringProperty(default="*.bck;*.blk;*.btp;*.bpk",
+                               options={"HIDDEN"})
     files: CollectionProperty(
         type=bpy.types.OperatorFileListElement,
         options={"HIDDEN", "SKIP_SAVE"})
@@ -985,7 +1036,7 @@ class BMD_ANIM_OT_select_bls(Operator):
 class BMD_ANIM_OT_settings(Operator):
     bl_idname = "import_anim.j3d_settings"
     bl_label = "Import J3D Animations"
-    bl_description = "Import the selected BCK, BLK and BTP animations"
+    bl_description = "Import the selected BCK, BLK, BTP and BPK animations"
     bl_options = {"UNDO"}
 
     def invoke(self, context, _event):
@@ -1237,7 +1288,7 @@ class BMD_ANIM_OT_settings(Operator):
                  or settings.target)
 
         for item in selected:
-            if item.kind != "BTP":
+            if item.kind not in {"BTP", "BPK"}:
                 continue
 
             if owner is None or not bc.is_bmd_object(owner):
@@ -1247,11 +1298,14 @@ class BMD_ANIM_OT_settings(Operator):
 
             session_item = _session_for(item.filepath)
 
-            if session_item is None or session_item[0] != "BTP":
+            if session_item is None or session_item[0] != item.kind:
                 continue
 
+            module = btp_import if item.kind == "BTP" else bpk_import
+            importer = (module.import_btp if item.kind == "BTP"
+                        else module.import_bpk)
             try:
-                entry = btp_import.import_btp(
+                entry = importer(
                     context, owner, session_item[1], item.filepath,
                     report=self.report)
             except Exception as exc:
@@ -1273,12 +1327,13 @@ class BMD_ANIM_OT_settings(Operator):
 
         if last_entry is not None and last_registry is not None:
             animation_registry._select_entry(last_registry, last_entry)
-            if any(track.format == animation_registry.FORMAT_BTP
-                   for track in last_entry.tracks):
-                owner = (animation_registry.owner_for(settings.target)
-                         or settings.target)
-                animation_registry.activate_animation(
-                    context, owner, last_entry)
+            owner = (animation_registry.owner_for(settings.target)
+                     or settings.target)
+            # Always apply the selected clip.  An earlier BCK/BTP/BLK file may
+            # otherwise leave its action attached while another clip is
+            # selected in the list.
+            animation_registry.activate_animation(
+                context, owner, last_entry)
         elif last_action is not None:
             context.scene.frame_start = 0
             context.scene.frame_end = int(last_action.get("bmd_duration", 0))

@@ -829,11 +829,13 @@ RENDER_ITEMS = [
     (mat3.RENDER_TRANSLUCENT, "Translucent (alpha blend)", "Alpha blended, no depth write"),
 ]
 
-BTP_TRACK_DESCRIPTION = "BTP animation: TEX1 texture index"
 BTP_SLOT_COUNT = 8
+BPK_TRACK_DESCRIPTION = "BPK animation: MAT3 material color"
+BPK_COLOR_PATH = "bmd_bpk_color"
 
 MATERIAL_TRACK_ITEMS = [
-    ("BTP", "Texture Index", BTP_TRACK_DESCRIPTION),
+    ("BTP", "Texture Index", ""),
+    ("BPK", "Material Color", BPK_TRACK_DESCRIPTION),
 ]
 
 
@@ -886,6 +888,8 @@ def material_curve_format(path):
     """
     if btp_curve_slot_from_path(path) is not None:
         return "BTP"
+    if path == BPK_COLOR_PATH:
+        return "BPK"
     return None
 
 
@@ -974,6 +978,24 @@ def _material_track_tex_no_changed(self, context):
                 self.tex_no = old
                 return
         self["bmd_prev_tex_no"] = int(self.tex_no)
+    except Exception:
+        pass
+
+
+def _material_bpk_color_changed(self, context):
+    material = self.id_data
+    if material is None:
+        return
+    try:
+        from . import bpk_preview
+        screen = getattr(context, "screen", None) if context is not None else None
+        if getattr(screen, "is_animation_playing", False):
+            # The action writes this property during playback; the frame
+            # handler mirrors it to the preview nodes once instead.
+            return
+        if bpk_preview.updates_suppressed():
+            return
+        bpk_preview.auto_key(material, tuple(self.bmd_bpk_color), context)
     except Exception:
         pass
 
@@ -1105,29 +1127,28 @@ class BMDMaterialProps(PropertyGroup):
                            options=set())
     btp_texture_index: IntProperty(
         name="Texture Index", default=0, min=0, max=65535,
-        description=BTP_TRACK_DESCRIPTION,
         update=_material_btp_index_changed)
     btp_texture_index_1: IntProperty(
         name="Texture Index", default=0, min=0, max=65535,
-        description=BTP_TRACK_DESCRIPTION, update=_make_btp_index_update(1))
+        update=_make_btp_index_update(1))
     btp_texture_index_2: IntProperty(
         name="Texture Index", default=0, min=0, max=65535,
-        description=BTP_TRACK_DESCRIPTION, update=_make_btp_index_update(2))
+        update=_make_btp_index_update(2))
     btp_texture_index_3: IntProperty(
         name="Texture Index", default=0, min=0, max=65535,
-        description=BTP_TRACK_DESCRIPTION, update=_make_btp_index_update(3))
+        update=_make_btp_index_update(3))
     btp_texture_index_4: IntProperty(
         name="Texture Index", default=0, min=0, max=65535,
-        description=BTP_TRACK_DESCRIPTION, update=_make_btp_index_update(4))
+        update=_make_btp_index_update(4))
     btp_texture_index_5: IntProperty(
         name="Texture Index", default=0, min=0, max=65535,
-        description=BTP_TRACK_DESCRIPTION, update=_make_btp_index_update(5))
+        update=_make_btp_index_update(5))
     btp_texture_index_6: IntProperty(
         name="Texture Index", default=0, min=0, max=65535,
-        description=BTP_TRACK_DESCRIPTION, update=_make_btp_index_update(6))
+        update=_make_btp_index_update(6))
     btp_texture_index_7: IntProperty(
         name="Texture Index", default=0, min=0, max=65535,
-        description=BTP_TRACK_DESCRIPTION, update=_make_btp_index_update(7))
+        update=_make_btp_index_update(7))
     tracks: CollectionProperty(type=BMDMaterialTrack)
     shader_params: PointerProperty(type=BMDShaderParams)
 
@@ -1549,6 +1570,15 @@ def sync_texture_legacy(arm_obj):
         keys.append(key)
     arm_obj["bmd_textures"] = names
     arm_obj["bmd_texture_keys"] = keys
+
+
+def refresh_btp_mapping(owner):
+    """Refresh BTP preview mappings after an actual texture-list edit."""
+    try:
+        from . import btp_preview
+        btp_preview.refresh_owner_mapping(owner)
+    except Exception:
+        pass
 
 
 def texture_list(arm_obj):
@@ -2130,6 +2160,7 @@ def _texture_slot_image_changed(self, context):
             self.name = ""
         # Keep self.key so a new image can restore the material link.
         sync_texture_legacy(arm_obj)
+        refresh_btp_mapping(arm_obj)
         return
     retarget_material_textures(old_key, new_key, image, slot_index, arm_obj)
     self.key = new_key
@@ -2140,6 +2171,7 @@ def _texture_slot_image_changed(self, context):
         stored = image.get("bmd_name")
         self.name = str(stored) if stored else clean_texture_name(image)
     sync_texture_legacy(arm_obj)
+    refresh_btp_mapping(arm_obj)
 
 
 def _texture_slot_name_changed(self, context):
@@ -2955,6 +2987,12 @@ def register_classes():
     _register_type_property(
         bpy.types.Material, "bmd", PointerProperty(type=BMDMaterialProps))
     _register_type_property(
+        bpy.types.Material, "bmd_bpk_color",
+        FloatVectorProperty(
+            name="Material Color", size=4, subtype="COLOR", min=0.0, max=1.0,
+            default=(1.0, 1.0, 1.0, 1.0), description=BPK_TRACK_DESCRIPTION,
+            update=_material_bpk_color_changed))
+    _register_type_property(
         bpy.types.Image, "bmd", PointerProperty(type=BMDImageProps))
     _register_type_property(
         bpy.types.Object, "bmd_texture_list",
@@ -2990,6 +3028,7 @@ def unregister_classes():
                  "bmd_sub_version"):
         _remove_type_property(bpy.types.Object, name)
     _remove_type_property(bpy.types.Image, "bmd")
+    _remove_type_property(bpy.types.Material, "bmd_bpk_color")
     _remove_type_property(bpy.types.Material, "bmd")
     _remove_type_property(bpy.types.Scene, "bmd_dithered_translucency")
 
