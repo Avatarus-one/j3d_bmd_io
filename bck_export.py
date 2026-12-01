@@ -80,8 +80,7 @@ def _store_bck_layout(arm_obj, ordered, rests, s, fix):
 
 
 def export_bck(context, filepath, scale=100.0, loop_mode="ONCE",
-               frame_source="ACTION", report=None, custom_range=None,
-               target=None):
+               report=None, frame_start=0, frame_end=None, target=None):
     if target is not None:
         arm_obj = (target if target.type == "ARMATURE"
                    else bc.target_armature(target))
@@ -117,22 +116,10 @@ def export_bck(context, filepath, scale=100.0, loop_mode="ONCE",
 
         corrections.append(exact @ np.linalg.inv(blender_rest))
 
-    if frame_source == "CUSTOM":
-        if custom_range is None:
-            raise AnimError("Custom frame range is not set")
+    if frame_end is None:
+        raise AnimError("Frame range is not set")
 
-        start, end = int(custom_range[0]), int(custom_range[1])
-    elif frame_source == "SCENE":
-        start, end = context.scene.frame_start, context.scene.frame_end
-    else:
-        f0, f1 = action.frame_range
-        start, end = int(math.floor(f0)), int(math.ceil(f1))
-
-        if start == end and "bmd_duration" in action:
-            # A completely static clip has one key at frame 0; keep the
-            # duration that was imported instead of collapsing to one frame.
-            start = min(start, 0)
-            end = max(end, int(action["bmd_duration"]))
+    start, end = int(frame_start), int(frame_end)
 
     if end < start:
         raise AnimError("End frame must not be before start frame")
@@ -240,6 +227,17 @@ def export_bck(context, filepath, scale=100.0, loop_mode="ONCE",
             anim.fit_track(smp[j, k], tolerance[k % 3], cyclic=cyclic)
             for k in range(9)
         ])
+
+    if mode in (anim.LOOP_LOOP, anim.LOOP_MIRROR_LOOP):
+        # Original loop files repeat the first key on the closing frame at
+        # ``duration``: it is not a played frame, but it closes the last
+        # segment so playback wraps into the loop without a hitched hold.
+        closing = float(bck.duration)
+        for joint_tracks in bck.tracks:
+            for track in joint_tracks:
+                if len(track.keys) > 1:
+                    first = track.keys[0]
+                    track.keys.append((closing, first[1], first[2], first[3]))
 
     data = anim.write_bck(bck)
 

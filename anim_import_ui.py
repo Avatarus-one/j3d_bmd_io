@@ -34,6 +34,14 @@ _ANIM_SESSION = {}
 _SYNCING = False
 
 
+def _animation_frame_end(animation):
+    """Last played frame: loop length for loops, last index for ONCE."""
+    end = int(animation.duration)
+    if int(animation.loop_mode) in (anim.LOOP_LOOP, anim.LOOP_MIRROR_LOOP):
+        end = max(0, end - 1)
+    return end
+
+
 def _get_settings(context=None):
     context = context or bpy.context
     scene = getattr(context, "scene", None)
@@ -135,7 +143,8 @@ class BMD_ANIM_ImportItem(PropertyGroup):
     status_icon: StringProperty(default="INFO")
     track_count: IntProperty()
     key_count: IntProperty()
-    duration: IntProperty()
+    frame_start: IntProperty(default=0)
+    frame_end: IntProperty()
 
 
 class BMD_ANIM_ImportSettings(PropertyGroup):
@@ -184,6 +193,11 @@ class BMD_ANIM_UL_import_animations(UIList):
         check.enabled = item.compatible
         check.prop(item, "include", text="")
         row.label(text=item.name)
+
+        duration = row.row(align=True)
+        duration.alignment = "LEFT"
+        duration.ui_units_x = 3.2
+        duration.label(text=str(item.frame_end - item.frame_start + 1))
 
         type_col = row.column()
         type_col.ui_units_x = 2.2
@@ -573,10 +587,12 @@ def _populate(settings, parsed):
             else:
                 item.track_count = max(0, len(animation.tracks) - 1)
 
-            if kind == "BTP":
-                item.duration = btp_data.frame_end(animation) + 1
+            if kind in {"BCK", "BLK"}:
+                item.frame_end = _animation_frame_end(animation)
+            elif kind == "BTP":
+                item.frame_end = int(btp_data.frame_end(animation))
             else:
-                item.duration = int(animation.duration)
+                item.frame_end = int(bpk_data.frame_end(animation))
 
         settings.active_animation = 0
     finally:
@@ -825,115 +841,171 @@ def import_animations_for_bmd(context, arm, bmd_path, scale=0.01, report=None,
         if report:
             report({"WARNING"}, f"{os.path.basename(path)}: {exc}")
 
-    bck_paths = (_animation_files(_bmd_animation_folders(bmd_path, "bck"),
-                                  ".bck")
-                 if _bck_skeleton_usable(arm) else ())
-    for path in bck_paths:
+    def loop_name(mode):
+        try:
+            return anim.LOOP_NAMES[int(mode)]
+        except (IndexError, TypeError, ValueError):
+            return "ONCE"
+
+    def base_name(path):
+        return os.path.splitext(os.path.basename(path))[0]
+
+    # Parse every candidate once and determine compatibility once.  The files
+    # are grouped by clip name before anything is imported, so a rejected
+    # BCK/BLK also suppresses the material animation of that same clip.
+    candidates = []
+    available_materials = btp_import.material_map(owner)
+    bck_usable = _bck_skeleton_usable(arm)
+
+    for path in _animation_files(_bmd_animation_folders(bmd_path, "bck"),
+                                 ".bck"):
         try:
             with open(path, "rb") as file:
                 animation = anim.parse_bck(file.read())
-            if joints <= 0 or len(animation.tracks) != joints:
-                continue
-            action = bck_import.import_bck(
-                context, path, scale=scale, set_scene_range=False,
-                report=report, target=arm, bck=animation)
         except Exception as exc:
             failed(path, exc)
             continue
-        if action is None:
-            continue
-        base = os.path.splitext(os.path.basename(path))[0]
-        entry = animation_registry.register_armature_action(
-            arm, action, base, 0, int(action.get("bmd_duration", 0)),
-            animation_registry.loop_mode_name(action),
-            select=False, sort=False)
-        if entry is not None:
-            registry = animation_registry.registry_for(arm)
-            if registry is not None:
-                registries[registry.as_pointer()] = registry
-        imported += 1
+        candidates.append({
+            "path": path,
+            "format": "BCK",
+            "animation": animation,
+            "base": base_name(path),
+            "frame_end": _animation_frame_end(animation),
+            "loop": loop_name(animation.loop_mode),
+            "compatible": (bck_usable and joints > 0
+                           and len(animation.tracks) == joints),
+        })
 
-    if bls_ok and mesh is not None and mesh.data is not None:
-        shape_keys = mesh.data.shape_keys
-        key_names = ([block.name for block in shape_keys.key_blocks[1:]]
-                     if shape_keys else [])
-        for path in _animation_files(_bmd_animation_folders(bmd_path, "blk"),
-                                     ".blk"):
-            try:
-                with open(path, "rb") as file:
-                    animation = blk.parse_blk(file.read())
-            except Exception as exc:
-                failed(path, exc)
+    shape_keys = (mesh.data.shape_keys
+                  if mesh is not None and mesh.data is not None else None)
+    key_names = ([block.name for block in shape_keys.key_blocks[1:]]
+                 if shape_keys else [])
+
+    for path in _animation_files(_bmd_animation_folders(bmd_path, "blk"),
+                                 ".blk"):
+        try:
+            with open(path, "rb") as file:
+                animation = blk.parse_blk(file.read())
+        except Exception as exc:
+            failed(path, exc)
+            continue
+        mapping, used = [], set()
+        for index in range(1, len(animation.tracks)):
+            if index - 1 >= len(key_names):
+                break
+            name = key_names[index - 1]
+            if not name or name in used:
                 continue
-            # A different track count means the file belongs to another mesh
-            # (or BLS set); skip it without a warning like the manual importer.
-            if len(animation.tracks) - 1 != len(key_names):
-                continue
-            mapping, used = [], set()
-            for index in range(1, len(animation.tracks)):
-                name = key_names[index - 1]
-                if not name or name in used:
-                    continue
-                used.add(name)
-                mapping.append((index, name))
-            if not mapping:
-                if report:
-                    report({"WARNING"},
-                           f"{os.path.basename(path)}: no tracks could be "
-                           "assigned to shape keys")
-                continue
-            try:
-                action = blk_import.apply_blk_animation(
-                    context, mesh, animation, mapping, filepath=path,
-                    set_scene_range=False, report=report)
-            except Exception as exc:
-                failed(path, exc)
-                continue
-            if action is None:
-                continue
-            base = os.path.splitext(os.path.basename(path))[0]
-            entry = animation_registry.register_shape_action(
-                mesh, action, base, 0, int(animation.duration),
-                animation_registry.loop_mode_name(action),
-                select=False, sort=False)
-            if entry is not None:
-                registry = animation_registry.registry_for(mesh)
-                if registry is not None:
-                    registries[registry.as_pointer()] = registry
-            imported += 1
+            used.add(name)
+            mapping.append((index, name))
+        candidates.append({
+            "path": path,
+            "format": "BLK",
+            "animation": animation,
+            "base": base_name(path),
+            "frame_end": _animation_frame_end(animation),
+            "loop": loop_name(animation.loop_mode),
+            "mapping": mapping,
+            "compatible": (bool(bls_ok) and mesh is not None
+                           and len(animation.tracks) - 1 == len(key_names)
+                           and bool(mapping)),
+        })
 
     for path in _animation_files(_bmd_animation_folders(bmd_path, "btp"),
                                  ".btp"):
         try:
             with open(path, "rb") as file:
                 animation = btp_data.parse_btp(file.read())
-            if btp_import.missing_materials(owner, animation):
-                continue
-            entry = btp_import.import_btp(context, owner, animation, path,
-                                          report=report)
         except Exception as exc:
             failed(path, exc)
             continue
-        if entry is not None:
-            registry = animation_registry.registry_for(owner)
-            if registry is not None:
-                registries[registry.as_pointer()] = registry
-            imported += 1
+        missing = any(entry.name not in available_materials
+                      for entry in animation.entries)
+        candidates.append({
+            "path": path,
+            "format": "BTP",
+            "animation": animation,
+            "base": base_name(path),
+            "frame_end": int(btp_data.frame_end(animation)),
+            "loop": loop_name(animation.loop_mode),
+            "compatible": not missing,
+        })
 
     for path in _animation_files(_bmd_animation_folders(bmd_path, "bpk"),
                                  ".bpk"):
         try:
             with open(path, "rb") as file:
                 animation = bpk_data.parse_bpk(file.read())
-            if bpk_import.missing_materials(owner, animation):
-                continue
-            entry = bpk_import.import_bpk(context, owner, animation, path,
-                                          report=report)
         except Exception as exc:
             failed(path, exc)
             continue
-        if entry is not None:
-            registry = animation_registry.registry_for(owner)
+        missing = any(entry.name not in available_materials
+                      for entry in animation.entries)
+        candidates.append({
+            "path": path,
+            "format": "BPK",
+            "animation": animation,
+            "base": base_name(path),
+            "frame_end": int(animation.duration),
+            "loop": loop_name(animation.loop_mode),
+            "compatible": not missing,
+        })
+
+    # Same name = same clip.  BCK decides whether a clip fits this model:
+    # when it does not, the material files of that clip are not imported alone.
+    # BLK is checked on its own because it belongs to a shape-key mesh, not to the
+    # armature, and may match another mesh with the same clip name.  A material
+    # file that does not fit only drops itself, so a usable BCK still imports.
+    # Duration and loop mode decide which formats merge into one entry.
+    groups = {}
+    for item in candidates:
+        groups.setdefault(item["base"].casefold(), []).append(item)
+
+    for items in groups.values():
+        broken = [item for item in items
+                  if item["format"] == "BCK" and not item["compatible"]]
+        for item in items:
+            if not item["compatible"]:
+                continue
+            if broken and item["format"] in ("BTP", "BPK"):
+                continue
+            path = item["path"]
+            try:
+                if item["format"] == "BCK":
+                    action = bck_import.import_bck(
+                        context, path, scale=scale, set_scene_range=False,
+                        report=report, target=arm, bck=item["animation"])
+                    if action is None:
+                        continue
+                    entry = animation_registry.register_armature_action(
+                        arm, action, item["base"], 0, item["frame_end"],
+                        item["loop"], select=False, sort=False)
+                    registry = animation_registry.registry_for(arm)
+                elif item["format"] == "BLK":
+                    action = blk_import.apply_blk_animation(
+                        context, mesh, item["animation"], item["mapping"],
+                        filepath=path, set_scene_range=False, report=report)
+                    if action is None:
+                        continue
+                    entry = animation_registry.register_shape_action(
+                        mesh, action, item["base"], 0, item["frame_end"],
+                        item["loop"], select=False, sort=False)
+                    registry = animation_registry.registry_for(mesh)
+                elif item["format"] == "BTP":
+                    entry = btp_import.import_btp(
+                        context, owner, item["animation"], path,
+                        report=report, name=item["base"])
+                    registry = animation_registry.registry_for(owner)
+                else:
+                    entry = bpk_import.import_bpk(
+                        context, owner, item["animation"], path,
+                        report=report, name=item["base"])
+                    registry = animation_registry.registry_for(owner)
+            except Exception as exc:
+                failed(path, exc)
+                continue
+            if entry is None:
+                continue
             if registry is not None:
                 registries[registry.as_pointer()] = registry
             imported += 1
@@ -1268,7 +1340,8 @@ class BMD_ANIM_OT_settings(Operator):
             if action is not None:
                 last_action = action
                 base = os.path.splitext(os.path.basename(item.filepath))[0]
-                frame_end = int(animation.duration)
+                frame_end = int(action.get("bmd_duration",
+                                           animation.duration))
                 entry = animation_registry.register_shape_action(
                     mesh, action, base, 0, frame_end,
                     animation_registry.loop_mode_name(action),

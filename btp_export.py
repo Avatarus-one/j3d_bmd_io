@@ -9,7 +9,13 @@ from .j3d import anim
 from .j3d import btp as btp_data
 
 
-def frames_from_action(action, tex_no=0, duration=None):
+def frames_from_action(action, tex_no=0, start=0, frame_end=None):
+    """Texture indices for the absolute frame range ``start..frame_end``.
+
+    The returned list is re-indexed from 0, so the exported file covers
+    exactly the requested range.  ``frame_end=None`` samples up to the last
+    keyframe.
+    """
     if action is None:
         return []
     for path in bc.btp_index_paths(tex_no):
@@ -20,20 +26,20 @@ def frames_from_action(action, tex_no=0, duration=None):
                 return []
             points = sorted(fcurve.keyframe_points,
                             key=lambda point: point.co[0])
-            last = max(point.co[0] for point in points)
+            start = int(start)
+            if frame_end is None:
+                frame_end = int(points[-1].co[0])
+            frame_end = int(frame_end)
+            if frame_end < start:
+                return []
             frames = []
             index = 0
             value = points[0].co[1]
-            for frame in range(int(last) + 1):
+            for frame in range(start, frame_end + 1):
                 while index < len(points) and points[index].co[0] <= frame:
                     value = points[index].co[1]
                     index += 1
                 frames.append(int(round(value)))
-            if duration is None:
-                duration = int(action.get("bmd_duration", 0) or 0)
-            desired = max(len(frames), int(duration or 0) + 1)
-            if desired > len(frames):
-                frames.extend([frames[-1]] * (desired - len(frames)))
             return frames
     # No BTP curve means no keys (for example after deleting all of them).
     return []

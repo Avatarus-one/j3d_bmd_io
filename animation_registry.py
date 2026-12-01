@@ -47,6 +47,9 @@ FORMAT_META_KEYS = {
     FORMAT_BPK: "j3d_material",
 }
 
+# Cached (entry signature -> column widths) for the animation list.
+_COLUMN_WIDTHS = {}
+
 # Formats that animate material properties and therefore share one action per
 # material and clip.  New material formats are added here.
 MATERIAL_FORMATS = {FORMAT_BTP, FORMAT_BPK}
@@ -890,7 +893,7 @@ def _apply_loop_mode(entry):
                 pass
 
 
-def _apply_range(context, entry):
+def _apply_range(context, entry, set_frame=True):
     scene = getattr(context, "scene", None)
 
     if scene is None:
@@ -901,10 +904,11 @@ def _apply_range(context, entry):
     scene.frame_start = start
     scene.frame_end = end
 
-    try:
-        scene.frame_set(start)
-    except Exception:
-        pass
+    if set_frame:
+        try:
+            scene.frame_set(start)
+        except Exception:
+            pass
 
 
 def _active_entry(registry):
@@ -1367,7 +1371,7 @@ def _range_changed(self, context):
     entry = _active_entry(registry)
 
     if entry is not None and entry.as_pointer() == self.as_pointer():
-        _apply_range(context, self)
+        _apply_range(context, self, set_frame=False)
 
 
 def _loop_changed(self, context):
@@ -1533,6 +1537,34 @@ def _draw_prop_row(layout, data, prop, label, factor=0.3):
     row.prop(data, prop, text="")
 
 
+def _animation_format_units(data):
+    """Content-based width for the format icon column.
+    """
+    entries = getattr(data, "animations", None)
+
+    if not entries:
+        return 1.2
+
+    signature = tuple((int(entry.frame_start), int(entry.frame_end),
+                       len(entry.tracks)) for entry in entries)
+    cache_key = data.as_pointer() if data is not None else 0
+    cached = _COLUMN_WIDTHS.get(cache_key)
+
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+
+    most_formats = max(
+        sum(1 for fmt in FORMAT_ICONS if entry_has_format(entry, fmt))
+        for entry in entries)
+    format_units = max(1.2, 1.15 * most_formats)
+
+    if len(_COLUMN_WIDTHS) > 8:
+        _COLUMN_WIDTHS.clear()
+
+    _COLUMN_WIDTHS[cache_key] = (signature, format_units)
+    return format_units
+
+
 class BMD_UL_animations(UIList):
     bl_idname = "BMD_UL_animations"
 
@@ -1544,13 +1576,18 @@ class BMD_UL_animations(UIList):
         name_col.alert = animation_name_conflict(data, entry)
         name_col.label(text=entry_display_name(entry))
 
+        duration = row.row(align=True)
+        duration.alignment = "RIGHT"
+        duration.ui_units_x = 2.5
+        duration.label(text=f"{entry.frame_start}..{entry.frame_end}")
+
+        formats = row.row(align=True)
+        formats.alignment = "RIGHT"
+        formats.ui_units_x = _animation_format_units(data)
+
         for fmt, icon_name in FORMAT_ICONS.items():
             if entry_has_format(entry, fmt):
-                row.label(text="", icon=icon_name)
-
-        frames = row.row(align=True)
-        frames.alignment = "RIGHT"
-        frames.label(text=f"{entry.frame_start}..{entry.frame_end}")
+                formats.label(text="", icon=icon_name)
 
 
 class BMD_OT_animation_new(Operator):
@@ -2098,7 +2135,7 @@ def _sync_active_entry():
 
     if signature == _LAST_SYNC:
         if target_changed:
-            _apply_range(context, entry)
+            _apply_range(context, entry, set_frame=False)
         return None
 
     _LAST_SYNC = signature
@@ -2107,10 +2144,9 @@ def _sync_active_entry():
     if _prune_tracks(entry, registry, owner, remove_actions=False):
         _tag_redraw()
 
-    # Switching to another mesh/armature applies that target's active clip
-    # range, just like choosing the clip from the Animations list.
+    # Switching to another mesh/armature applies that target's active clip range.
     if target_changed:
-        _apply_range(context, entry)
+        _apply_range(context, entry, set_frame=False)
 
     return None
 

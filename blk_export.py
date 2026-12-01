@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import math
-
 import bpy
 
 from .j3d import anim, blk
@@ -102,21 +100,6 @@ def _shape_key_actions(keys):
     return found
 
 
-def _action_frame_range(action):
-    """Return the inclusive frame range shown in the animation list."""
-    if action is None:
-        return 0, 0
-
-    start, end = action.frame_range
-    start, end = int(math.floor(start)), int(math.ceil(end))
-
-    if start == end and "bmd_duration" in action:
-        start = min(start, 0)
-        end = max(end, int(action["bmd_duration"]))
-
-    return start, end
-
-
 def find_mesh(context):
     """Return the active mesh, or the first selected mesh."""
     obj = context.active_object
@@ -143,12 +126,12 @@ def _targets(keys):
 
 
 def export_blk(context, filepath, key_names=None, loop_mode="ONCE",
-               frame_source="ACTION", report=None, target=None,
-               custom_range=None, action=None):
+               report=None, target=None, action=None,
+               frame_start=0, frame_end=None):
     """Export the shape-key animation of *target* to *filepath*.
 
     *key_names* selects which shape keys are animated; other keys are skipped.
-    *custom_range* is ``(start, end)`` for ``frame_source="CUSTOM"``.
+    The exported range is ``frame_start..frame_end`` (inclusive).
     *action* selects the animation to sample; the active action is used when
     it is omitted.
     """
@@ -175,21 +158,10 @@ def export_blk(context, filepath, key_names=None, loop_mode="ONCE",
     except ValueError:
         raise BlkExportError(f"Unknown loop mode: {loop_mode}")
 
-    if frame_source == "CUSTOM":
-        if custom_range is None:
-            raise BlkExportError("Custom frame range is not set")
+    if frame_end is None:
+        raise BlkExportError("Frame range is not set")
 
-        start, end = int(custom_range[0]), int(custom_range[1])
-    elif frame_source == "SCENE":
-        start, end = context.scene.frame_start, context.scene.frame_end
-    elif frame_source == "ACTION":
-        if action is None:
-            raise BlkExportError("The shape keys have no active action")
-
-        f0, f1 = action.frame_range
-        start, end = int(math.floor(f0)), int(math.ceil(f1))
-    else:
-        raise BlkExportError(f"Unknown frame range: {frame_source}")
+    start, end = int(frame_start), int(frame_end)
 
     if end < start:
         raise BlkExportError("End frame must not be before start frame")
@@ -251,13 +223,25 @@ def export_blk(context, filepath, key_names=None, loop_mode="ONCE",
         total = sum(values[index] for _name, _block, values in sampled)
         orig_values.append(1.0 - total)
 
-    tracks = [anim.fit_track(orig_values, 1e-4)]
-    tracks.extend(anim.fit_track(values, 1e-4)
+    loop = mode in (anim.LOOP_LOOP, anim.LOOP_MIRROR_LOOP)
+    cyclic = mode == anim.LOOP_LOOP
+    tracks = [anim.fit_track(orig_values, 1e-4, cyclic=cyclic)]
+    tracks.extend(anim.fit_track(values, 1e-4, cyclic=cyclic)
                   for _name, _block, values in sampled)
 
     animation = blk.Blk()
     animation.loop_mode = mode
-    animation.duration = len(frames) - 1
+    animation.duration = len(frames) if loop else len(frames) - 1
+
+    if loop:
+        # Same closing key as the original loop files (and as BCK): it is not
+        # a played frame, it closes the last segment at ``duration``.
+        closing = float(animation.duration)
+        for track in tracks:
+            if len(track.keys) > 1:
+                first = track.keys[0]
+                track.keys.append((closing, first[1], first[2], first[3]))
+
     animation.tracks = tracks
     data = blk.write_blk(animation)
 

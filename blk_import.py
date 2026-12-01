@@ -333,7 +333,13 @@ def apply_blk_animation(context, obj, animation, mapping, filepath="",
     """
     keys = _shape_keys(obj)
     blocks = {block.name: block for block in keys.key_blocks[1:]}
-    frames = np.arange(0, animation.duration + 1)
+    # BLK stores the loop length for looping clips and the final frame for
+    # one-shot clips, exactly like BCK/BTP.  Normalise both to the last played
+    # frame so the same-named formats form one clip.
+    frame_end = int(animation.duration)
+    if int(animation.loop_mode) in (anim.LOOP_LOOP, anim.LOOP_MIRROR_LOOP):
+        frame_end = max(0, frame_end - 1)
+    frames = np.arange(0, frame_end + 1)
     name = os.path.splitext(os.path.basename(filepath))[0] or "blk"
 
     # Drop slider ranges left over from a previous animation; only the new
@@ -346,6 +352,7 @@ def apply_blk_animation(context, obj, animation, mapping, filepath="",
     action = bpy.data.actions.new(name)
     action.use_fake_user = True
     action["bmd_loop_mode"] = int(animation.loop_mode)
+    action["bmd_duration"] = int(frame_end)
     if filepath:
         action["bmd_source"] = os.path.abspath(filepath)
     animation_data.action = action
@@ -368,14 +375,23 @@ def apply_blk_animation(context, obj, animation, mapping, filepath="",
                    f"exceed Blender's -10..10 limit; they will be clamped")
 
         _expand_slider_range(block, values)
-        key_list = _track_key_list(track, animation.duration)
+        key_list = _track_key_list(track, frame_end)
         _apply_track_keys(block, action, key_list)
         keyframe_count += len(key_list)
         applied += 1
 
+    # A looping file may keep its closing key one frame past the loop end;
+    # the manual range makes the action (and the export) end on frame_end.
+    try:
+        action.use_frame_range = True
+        action.frame_start = 0.0
+        action.frame_end = float(frame_end)
+    except Exception:
+        pass
+
     if set_scene_range:
         context.scene.frame_start = 0
-        context.scene.frame_end = int(animation.duration)
+        context.scene.frame_end = int(frame_end)
 
     try:
         context.scene.frame_set(0)
@@ -389,6 +405,6 @@ def apply_blk_animation(context, obj, animation, mapping, filepath="",
         report({"INFO"},
                f"Imported BLK '{name}': {applied} tracks, "
                f"{keyframe_count} keyframes, "
-               f"{animation.duration + 1} frames, loop mode {mode}")
+               f"{frame_end + 1} frames, loop mode {mode}")
 
     return action

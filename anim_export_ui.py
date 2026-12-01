@@ -147,8 +147,13 @@ def _refresh_formats(settings):
     try:
         for item in settings.animations:
             mesh_obj = _mesh(item.mesh_name)
-            formats = _visible_formats(
-                settings, mesh_obj, _entry(mesh_obj, item.name))
+            entry = _entry(mesh_obj, item.name)
+
+            if entry is not None:
+                item.frame_start = int(entry.frame_start)
+                item.frame_end = int(entry.frame_end)
+
+            formats = _visible_formats(settings, mesh_obj, entry)
             item.types = ", ".join(formats)
             was_enabled = item.enabled
             item.enabled = bool(formats)
@@ -302,6 +307,8 @@ class BMD_ANIM_ExportAnimItem(PropertyGroup):
     name: StringProperty()
     display_name: StringProperty()
     types: StringProperty()
+    frame_start: IntProperty(default=0)
+    frame_end: IntProperty(default=0)
     enabled: BoolProperty(default=True, options=set())
     include: BoolProperty(
         name="Export animation", default=True,
@@ -544,6 +551,8 @@ def _populate(settings, context):
                 item.mesh_name = obj.name
                 item.name = entry.name
                 item.display_name = registry_data.entry_display_name(entry)
+                item.frame_start = int(entry.frame_start)
+                item.frame_end = int(entry.frame_end)
                 item.include = True
                 item.enabled = True
 
@@ -649,6 +658,12 @@ class BMD_ANIM_UL_export_tree(UIList):
         name_col.enabled = animation.enabled
         name_col.label(text=animation.display_name or animation.name,
                        icon="ACTION")
+        duration_col = row.column(align=True)
+        duration_col.enabled = animation.enabled
+        duration_col.ui_units_x = 3.2
+        duration_col.alignment = "LEFT"
+        duration_col.label(
+            text=f"{animation.frame_start}..{animation.frame_end}")
         type_col = row.column(align=True)
         type_col.ui_units_x = 9.0
         type_col.alignment = "RIGHT"
@@ -759,8 +774,9 @@ def _export_bck_action(context, arm_obj, action, entry, path, scale,
     try:
         registry_data._assign_action(arm_obj, action.name)
         bck_export.export_bck(
-            context, path, scale, entry.loop_mode, "ACTION",
-            operator.report, target=arm_obj)
+            context, path, scale, entry.loop_mode, operator.report,
+            frame_start=entry.frame_start, frame_end=entry.frame_end,
+            target=arm_obj)
     finally:
         animation_data = arm_obj.animation_data
 
@@ -927,8 +943,9 @@ def _export_all(context, settings, operator):
                 try:
                     blk_export.export_blk(
                         context, path, key_names, entry.loop_mode,
-                        "ACTION", operator.report, target=mesh_obj,
-                        action=action)
+                        operator.report, target=mesh_obj, action=action,
+                        frame_start=entry.frame_start,
+                        frame_end=entry.frame_end)
                     written += 1
                 except Exception as exc:
                     errors.append(f"{os.path.basename(path)}: {exc}")
@@ -950,7 +967,9 @@ def _export_all(context, settings, operator):
                     done_btp.add(dedupe)
                     pairs = []
                     loop_mode = entry.loop_mode
-                    frame_end = max(0, int(entry.frame_end))
+                    start = int(entry.frame_start)
+                    end = max(start, int(entry.frame_end))
+                    local_end = end - start
                     for track in btp_tracks:
                         action = registry_data._track_action(track)
                         if action is None:
@@ -962,7 +981,7 @@ def _export_all(context, settings, operator):
                         # One BTP entry per animated texture slot.
                         for tex_no in sorted(bc.btp_curve_slots(action)):
                             frames = btp_export.frames_from_action(
-                                action, tex_no, frame_end)
+                                action, tex_no, start, end)
                             if frames:
                                 pairs.append((name, tex_no, frames))
 
@@ -976,7 +995,7 @@ def _export_all(context, settings, operator):
                         # One duration/loop per clip entry, shared by every
                         # material format.
                         length = btp_export.header_length(
-                            frame_end, loop_mode)
+                            local_end, loop_mode)
                         unknown = sum(len(frames)
                                       for _target, _tex_no, frames in pairs)
                         try:
@@ -1004,7 +1023,9 @@ def _export_all(context, settings, operator):
                     done_bpk.add(dedupe)
                     pairs = []
                     loop_mode = entry.loop_mode
-                    duration = max(0, int(entry.frame_end))
+                    start = int(entry.frame_start)
+                    end = max(start, int(entry.frame_end))
+                    duration = end - start
                     for track in bpk_tracks:
                         action = registry_data._track_action(track)
                         if action is None:
@@ -1015,7 +1036,7 @@ def _export_all(context, settings, operator):
                                 if material is not None
                                 else (1.0, 1.0, 1.0, 1.0))
                         components = bpk_export.channels_from_action(
-                            action, base)
+                            action, base, start, end)
                         if components is None:
                             continue
                         name = (bc.material_export_name(material)
