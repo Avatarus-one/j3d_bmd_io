@@ -1,0 +1,1091 @@
+"""BRK preview: TEV register and konst color animation.
+
+The keys live on the material as ``bmd_brk_c<N>`` / ``bmd_brk_k<N>`` raw s16
+color properties.  The MAT3 data keeps the base colors (the game gets the
+animation from the BRK file), while this handler mirrors the evaluated values
+to the generated TEV color nodes (``bmd_brk_*``) and to the material
+properties shown by the panel.
+"""
+
+from __future__ import annotations
+
+import bpy
+
+from . import blender_common as bc
+
+ACTIVE_PROP = "bmd_brk_active"
+COLOR_ITEMS = tuple((table, index)
+                    for table in ("c", "k") for index in range(4))
+COLOR_SET = frozenset(COLOR_ITEMS)
+_HANDLER = None
+_DEPSGRAPH_HANDLER = None
+_SUPPRESS = 0
+_UPDATING = False
+# Cached node lookup per material so the frame handler never rescans the node
+# tree.  Key: material pointer, value: (node tree pointer, targets).
+_TARGET_CACHE = {}
+# Materials with an active BRK preview.  Key: material pointer, value: name.
+_ACTIVE_INDEX = {}
+_INDEX_READY = False
+# Visible materials (pointer sets) rebuilt when the depsgraph changes.
+_VISIBLE = set()
+_VISIBLE_USED = set()
+_VISIBLE_READY = False
+# Parsed BRK fcurves per action: pointer -> (fcurve count, {(table, index): curves}).
+_CURVE_CACHE = {}
+# Last mirrored color per material/color so unchanged frames skip node writes.
+_LAST_COLOR = {}
+# Materials whose preview was manually edited on a frame: keep the displayed
+# value until the frame changes or another clip is activated.
+_HOLD = {}
+
+
+def begin_update():
+    global _SUPPRESS
+    _SUPPRESS += 1
+
+
+def end_update():
+    global _SUPPRESS
+    if _SUPPRESS:
+        _SUPPRESS -= 1
+
+
+def updates_suppressed():
+    return _SUPPRESS > 0
+
+
+def _index_material(material):
+    try:
+        _ACTIVE_INDEX[material.as_pointer()] = material.name
+    except Exception:
+        pass
+
+
+def _unindex_material(material):
+    try:
+        _ACTIVE_INDEX.pop(material.as_pointer(), None)
+    except Exception:
+        pass
+
+
+def _active_materials():
+    """Materials whose BRK preview is active, without scanning the whole file.
+
+    New/loaded files and renamed materials are picked up with a single full
+    scan, then the frame handler only touches the indexed materials.
+    """
+    global _INDEX_READY
+    if not _INDEX_READY:
+        _ACTIVE_INDEX.clear()
+        for material in bpy.data.materials:
+            if material.get(ACTIVE_PROP):
+                _index_material(material)
+        _INDEX_READY = True
+    result = []
+    stale = False
+    for pointer, name in tuple(_ACTIVE_INDEX.items()):
+        material = bpy.data.materials.get(name)
+        if material is None or material.as_pointer() != pointer:
+            _ACTIVE_INDEX.pop(pointer, None)
+            stale = True
+            continue
+        if not material.get(ACTIVE_PROP):
+            _ACTIVE_INDEX.pop(pointer, None)
+            continue
+        result.append(material)
+    if stale:
+        # A rename (or a replaced datablock) invalidated a name; rescan next
+        # time instead of silently dropping the preview.
+        _INDEX_READY = False
+    return result
+
+
+@bpy.app.handlers.persistent
+def _reset_index(*_args):
+    global _INDEX_READY, _VISIBLE_READY
+    _INDEX_READY = False
+    _VISIBLE_READY = False
+    _CURVE_CACHE.clear()
+    _LAST_COLOR.clear()
+
+
+def _refresh_visible():
+    """Rebuild the visible/used material sets of the current view layer."""
+    global _VISIBLE_READY
+    _VISIBLE.clear()
+    _VISIBLE_USED.clear()
+    view_layer = getattr(bpy.context, "view_layer", None)
+    visible_objects = None
+    if view_layer is not None:
+        try:
+            visible_objects = {obj.as_pointer()
+                               for obj in view_layer.objects}
+        except Exception:
+            visible_objects = None
+    try:
+        objects = list(bpy.data.objects)
+    except Exception:
+        objects = []
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        try:
+            pointer = obj.as_pointer()
+        except Exception:
+            continue
+        visible = True
+        if visible_objects is not None:
+            visible = pointer in visible_objects
+        if visible:
+            try:
+                visible = bool(obj.visible_get())
+            except Exception:
+                visible = True
+        for slot in obj.material_slots:
+            material = slot.material
+            if material is None:
+                continue
+            try:
+                material_pointer = material.as_pointer()
+            except Exception:
+                continue
+            _VISIBLE_USED.add(material_pointer)
+            if visible:
+                _VISIBLE.add(material_pointer)
+    _VISIBLE_READY = True
+
+
+def _material_visible(material):
+    """True when the material is on a visible mesh (or not used by meshes)."""
+    try:
+        pointer = material.as_pointer()
+    except Exception:
+        return True
+    if not _VISIBLE_READY:
+        _refresh_visible()
+    return pointer in _VISIBLE or pointer not in _VISIBLE_USED
+
+
+def _material_view_visible():
+    """True when some 3D viewport displays materials or rendered shading."""
+    if getattr(bpy.app, "background", False):
+        # Headless: keep updating for scripts, tests and renders.
+        return True
+    try:
+        windows = list(bpy.context.window_manager.windows)
+    except Exception:
+        return True
+    if not windows:
+        return True
+    for window in windows:
+        screen = window.screen
+        if screen is None:
+            continue
+        for area in screen.areas:
+            if area.type != "VIEW_3D":
+                continue
+            space = area.spaces.active
+            shading = getattr(space, "shading", None)
+            if (shading is not None
+                    and shading.type in {"MATERIAL", "RENDERED"}):
+                return True
+    return False
+
+
+def invalidate_curves(material=None):
+    """Forget cached BRK fcurves after keys/curves were added or removed."""
+    if material is None:
+        _CURVE_CACHE.clear()
+        return
+    for action in _material_actions(material):
+        try:
+            _CURVE_CACHE.pop(action.as_pointer(), None)
+        except Exception:
+            pass
+
+
+def _clamp_raw(value):
+    try:
+        return max(-32768.0, min(32767.0, float(value)))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def base_colors(material):
+    """Raw MAT3 colors for every register and konst entry."""
+    defaults = {("c", index): (0.0, 0.0, 0.0, 255.0) for index in range(4)}
+    defaults.update({("k", index): (255.0, 255.0, 255.0, 255.0)
+                     for index in range(4)})
+    try:
+        from . import blender_mat as bm
+        data = bm.material_data(material)
+        if data is not None:
+            for table, kind in (("c", "tevColor"), ("k", "kColor")):
+                for index in range(4):
+                    defaults[(table, index)] = tuple(
+                        bm._shader_color_values(data, kind, index))
+    except Exception:
+        pass
+    return defaults
+
+
+def _field(material, table, index):
+    return getattr(material, bc.brk_color_path(table, index))
+
+
+def _prop_color(raw):
+    """Raw s16 TEV color -> native 0..1 material color."""
+    return tuple(_clamp_raw(value) / 255.0 for value in raw)
+
+
+def _raw_color(values):
+    """Native 0..1 material color -> raw s16 TEV color."""
+    return tuple(_clamp_raw(float(value) * 255.0) for value in values)
+
+
+def set_field(material, table, index, raw):
+    """Set one raw color property without inserting keys."""
+    if material is None:
+        return
+    values = _prop_color(raw)
+    try:
+        if tuple(float(value) for value in _field(material, table, index)) == values:
+            return
+    except Exception:
+        pass
+    begin_update()
+    try:
+        setattr(material, bc.brk_color_path(table, index), values)
+    except Exception:
+        pass
+    finally:
+        end_update()
+
+
+def _clear_last_colors(cache_key):
+    for key in [item for item in _LAST_COLOR if item[0] == cache_key]:
+        _LAST_COLOR.pop(key, None)
+
+
+def _node_targets(material):
+    """Cached ``(table, index, component) -> [(node name, wrap)]`` lookup."""
+    tree = material.node_tree
+    if tree is None:
+        return {}
+    cache_key = material.as_pointer()
+    tree_pointer = tree.as_pointer()
+    cached = _TARGET_CACHE.get(cache_key)
+    if cached is not None and cached[0] == tree_pointer:
+        return cached[1]
+    targets = {}
+    for node in tree.nodes:
+        if node.get("bmd_anim_role") != "brk":
+            continue
+        table = node.get("bmd_anim_table")
+        component = node.get("bmd_anim_component")
+        try:
+            index = int(node.get("bmd_anim_index", -1))
+        except (TypeError, ValueError):
+            continue
+        if (table not in {"c", "k"} or index < 0 or index > 3
+                or component not in {"rgb", "alpha"}):
+            continue
+        targets.setdefault((table, index, component), []).append(
+            (node.name, not str(node.name).endswith("_d")))
+    _TARGET_CACHE[cache_key] = (tree_pointer, targets)
+    _clear_last_colors(cache_key)
+    return targets
+
+
+def _raw_component(value, wrap):
+    """One raw BRK color component in 0..1, matching ``blender_mat``."""
+    try:
+        value = int(round(float(value)))
+    except (TypeError, ValueError):
+        return 0.0
+    if wrap:
+        if value < 0:
+            value &= 0xFF
+        value = max(0, min(255, value))
+    else:
+        value = max(-255, min(255, value))
+    return value / 255.0
+
+
+def _apply_color(material, targets, table, index, raw,
+                 components=("rgb", "alpha")):
+    """Write one raw color to its cached node outputs.
+
+    *components* limits the writes to the TEV sockets whose channel actually
+    animates.  Returns ``False`` when a cached node no longer exists, so the
+    caller can rebuild the lookup after a material rebuild.
+    """
+    tree = material.node_tree
+    if tree is None:
+        return True
+    valid = True
+    for component in components:
+        for name, wrap in targets.get((table, index, component), ()):
+            node = tree.nodes.get(name)
+            if node is None:
+                valid = False
+                continue
+            try:
+                output = node.outputs[0]
+                if component == "rgb":
+                    output.default_value = tuple(
+                        _raw_component(raw[channel], wrap)
+                        for channel in range(4))
+                else:
+                    output.default_value = _raw_component(raw[3], wrap)
+            except Exception:
+                valid = False
+    return valid
+
+
+def show_color(material, table, index, raw):
+    """Mirror one raw color to the generated TEV color nodes."""
+    if material is None or material.node_tree is None:
+        return
+    targets = _node_targets(material)
+    if _apply_color(material, targets, table, index, raw):
+        return
+    # The node tree was rebuilt with different names; refresh the cache once.
+    _TARGET_CACHE.pop(material.as_pointer(), None)
+    _apply_color(material, _node_targets(material), table, index, raw)
+
+
+def _build_curves(action):
+    curves = {}
+    paths = {bc.brk_color_path(table, index): (table, index)
+             for table, index in COLOR_ITEMS}
+    try:
+        fcurves = list(action.fcurves)
+    except Exception:
+        return curves
+    for fcurve in fcurves:
+        item = paths.get(fcurve.data_path)
+        if item is not None and 0 <= fcurve.array_index < 4:
+            curves.setdefault(item, {})[fcurve.array_index] = fcurve
+    return curves
+
+
+def _find_curves(action):
+    """BRK fcurves of *action*, cached until curves are added or removed."""
+    if action is None:
+        return {}
+    try:
+        count = len(action.fcurves)
+        key = action.as_pointer()
+    except Exception:
+        return {}
+    cached = _CURVE_CACHE.get(key)
+    if cached is not None and cached[0] == count:
+        return cached[1]
+    curves = _build_curves(action)
+    _CURVE_CACHE[key] = (count, curves)
+    return curves
+
+
+def animated_items(action):
+    """``(table, index)`` colors with actual movement (more than one key)."""
+    result = set()
+    for item, channels in _find_curves(action).items():
+        try:
+            if any(len(curve.keyframe_points) > 1
+                   for curve in channels.values()):
+                result.add(item)
+        except (ReferenceError, RuntimeError):
+            continue
+    return result
+
+
+def animated_colours(material):
+    """Animated TEV colors across every action of *material*."""
+    result = set()
+    for action in _material_actions(material):
+        result.update(animated_items(action))
+    return result
+
+
+def present_colours(material):
+    """Every TEV color with BRK curves in any action of *material*.
+
+    Constants count: a color present in the imported BRK keeps its UI track
+    even when it only has a single key.
+    """
+    result = set()
+    for action in _material_actions(material):
+        try:
+            result.update(_find_curves(action))
+        except (ReferenceError, RuntimeError):
+            invalidate_curves(material)
+    return result
+
+
+def _track_for_colour(material, number):
+    try:
+        for track in material.bmd.tracks:
+            if track.type == "BRK" and int(track.brk_no) == int(number):
+                return track
+    except Exception:
+        pass
+    return None
+
+
+def _action_for(material):
+    animation_data = material.animation_data
+    return animation_data.action if animation_data is not None else None
+
+
+def _evaluated_color(material, table, index, frame, base=None, curves=None):
+    if curves is None:
+        curves = _find_curves(_action_for(material)).get((table, index), {})
+    if base is None:
+        base = base_colors(material)
+    fallback = base.get((table, index), (0.0, 0.0, 0.0, 255.0))
+    values = []
+    for channel in range(4):
+        curve = curves.get(channel)
+        values.append(_clamp_raw(curve.evaluate(frame) * 255.0)
+                      if curve is not None else float(fallback[channel]))
+    return tuple(values)
+
+
+def prepare_material(material):
+    """Enable the BRK preview and show the colors at the current frame."""
+    if material is None:
+        return
+    material[ACTIVE_PROP] = 1
+    _index_material(material)
+    try:
+        _HOLD.pop(material.as_pointer(), None)
+    except Exception:
+        pass
+    update_material(material, bpy.context.scene.frame_current, full=True)
+
+
+def _restore_held_colors(material, colors):
+    """Write held colors back after Blender re-evaluates the action."""
+    for (table, index), raw in colors.items():
+        path = bc.brk_color_path(table, index)
+        try:
+            current = getattr(material, path)
+        except Exception:
+            continue
+        target = _prop_color(raw)
+        if tuple(float(value) for value in current) == target:
+            continue
+        begin_update()
+        try:
+            setattr(material, path, target)
+        except Exception:
+            pass
+        finally:
+            end_update()
+
+
+def update_material(material, frame, full=False):
+    """Mirror the evaluated BRK colors to the material's TEV nodes.
+
+    Playback only refreshes the colors the action actually animates.  A
+    ``full`` refresh (import, clip activation, reset) also writes the base
+    colors and stores them in the raw material properties.
+    """
+    global _UPDATING
+    if material is None or _UPDATING or material.node_tree is None:
+        return
+    if not material.get(ACTIVE_PROP):
+        return
+    if not full:
+        pointer = material.as_pointer()
+        held = _HOLD.get(pointer)
+        if held is not None:
+            if int(held[0]) == int(frame):
+                # Blender's animation evaluation overwrote the animated
+                # properties at this frame; put the edited values back so the
+                # fields and the preview stay unchanged until the frame moves.
+                _restore_held_colors(material, held[1])
+                return
+            _HOLD.pop(pointer, None)
+    if not full and not _material_visible(material):
+        # Hidden meshes do not need node updates; the next visible frame
+        # refreshes them.
+        return
+    action = _action_for(material)
+    curves = _find_curves(action)
+    if full:
+        items = COLOR_ITEMS
+    else:
+        # Per-frame path: refresh only colors with more than one key.  A
+        # constant color was written once by prepare/reset and never changes.
+        items = []
+        for item in curves:
+            if item not in COLOR_SET:
+                continue
+            try:
+                if any(len(curve.keyframe_points) > 1
+                       for curve in curves[item].values()):
+                    items.append(item)
+            except (ReferenceError, RuntimeError):
+                invalidate_curves(material)
+                return
+        # A native color property may be driven instead of keyed.
+        driver_paths = set()
+        animation_data = material.animation_data
+        if animation_data is not None:
+            try:
+                driver_paths = {driver.data_path
+                                for driver in animation_data.drivers}
+            except Exception:
+                driver_paths = set()
+        for item in COLOR_ITEMS:
+            path = bc.brk_color_path(*item)
+            if path in driver_paths and item not in items:
+                items.append(item)
+        if not items:
+            return
+    targets = _node_targets(material)
+    _UPDATING = True
+    try:
+        for table, index in items:
+            channel_curves = curves.get((table, index), {})
+            try:
+                fallback = _raw_color(_field(material, table, index))
+            except Exception:
+                fallback = base_colors(material).get(
+                    (table, index), (0.0, 0.0, 0.0, 255.0))
+            values = []
+            try:
+                for channel in range(4):
+                    curve = channel_curves.get(channel)
+                    if curve is not None:
+                        values.append(_clamp_raw(curve.evaluate(frame) * 255.0))
+                    else:
+                        values.append(float(fallback[channel]))
+            except (ReferenceError, RuntimeError):
+                # A curve was replaced without changing the fcurve count;
+                # rebuild the cache and let the next update retry.
+                invalidate_curves(material)
+                return
+            color = tuple(values)
+            components = ("rgb", "alpha")
+            if not full:
+                animated = set()
+                for channel in (0, 1, 2):
+                    curve = channel_curves.get(channel)
+                    if curve is not None and len(curve.keyframe_points) > 1:
+                        animated.add("rgb")
+                        break
+                curve = channel_curves.get(3)
+                if curve is not None and len(curve.keyframe_points) > 1:
+                    animated.add("alpha")
+                if not animated:
+                    continue
+                components = tuple(name for name in ("rgb", "alpha")
+                                   if name in animated)
+            cache_key = (material.as_pointer(), table, index)
+            quantized = tuple(int(round(value)) for value in color)
+            if not full and _LAST_COLOR.get(cache_key) == (quantized, components):
+                # The displayed color did not change between these frames.
+                continue
+            if full:
+                set_field(material, table, index, color)
+            if not _apply_color(material, targets, table, index, color,
+                                components):
+                # The node tree was rebuilt with different names; refresh the
+                # cache once and retry the write.
+                _TARGET_CACHE.pop(material.as_pointer(), None)
+                targets = _node_targets(material)
+                _apply_color(material, targets, table, index, color,
+                             components)
+            _LAST_COLOR[cache_key] = (quantized, components)
+    finally:
+        _UPDATING = False
+
+
+def set_track_value(material, table, index, raw):
+    """Apply a TEV color edit without inserting keys (Auto Keying off)."""
+    if material is None:
+        return
+    # The edited value stays visible until the frame or the clip changes,
+    # even though the color is animated at this frame.
+    values = tuple(_clamp_raw(value) for value in raw)
+    hold_frame(material, bpy.context.scene.frame_current, table, index, values)
+    path = bc.brk_color_path(table, index)
+    begin_update()
+    try:
+        setattr(material, path, _prop_color(values))
+    except Exception:
+        return
+    finally:
+        end_update()
+    show_color(material, table, index, values)
+    material[ACTIVE_PROP] = 1
+    _index_material(material)
+    try:
+        _LAST_COLOR[(material.as_pointer(), table, index)] = (
+            tuple(int(round(value)) for value in values), ("rgb", "alpha"))
+    except Exception:
+        pass
+
+
+def keyed_at(material, table, index, frame):
+    """True when this TEV color has a key on *frame*."""
+    if material is None:
+        return False
+    curves = _find_curves(_action_for(material)).get((table, index), {})
+    for curve in curves.values():
+        try:
+            if any(abs(float(point.co[0]) - float(frame)) < 0.5
+                   for point in curve.keyframe_points):
+                return True
+        except (ReferenceError, RuntimeError):
+            continue
+    return False
+
+
+def has_keys(material, table, index):
+    """True when this TEV color is animated in the current action."""
+    if material is None:
+        return False
+    curves = _find_curves(_action_for(material)).get((table, index), {})
+    return any(len(curve.keyframe_points) for curve in curves.values())
+
+
+def hold_frame(material, frame, table=None, index=None, raw=None):
+    """Keep manually edited colors until the frame or clip changes."""
+    if material is None:
+        return
+    try:
+        pointer = material.as_pointer()
+        frame = int(frame)
+        state = _HOLD.get(pointer)
+        if state is None or state[0] != frame:
+            state = (frame, {})
+            _HOLD[pointer] = state
+        if table is not None and raw is not None:
+            state[1][(table, int(index))] = tuple(float(value)
+                                                   for value in raw)
+    except Exception:
+        pass
+
+
+def held_color(material, table, index, frame=None):
+    """The manually edited color held on *frame*, or ``None``."""
+    if material is None:
+        return None
+    if frame is None:
+        frame = bpy.context.scene.frame_current
+    try:
+        state = _HOLD.get(material.as_pointer())
+        if state is None or int(state[0]) != int(frame):
+            return None
+        return state[1].get((table, int(index)))
+    except Exception:
+        return None
+
+
+def release_held_color(material, table, index):
+    """Forget a held color once a real key takes over."""
+    if material is None:
+        return
+    try:
+        pointer = material.as_pointer()
+        state = _HOLD.get(pointer)
+        if state is not None:
+            state[1].pop((table, int(index)), None)
+            if not state[1]:
+                _HOLD.pop(pointer, None)
+    except Exception:
+        pass
+
+
+def has_hold(material, frame=None):
+    """True when an edited color is being kept on *frame*."""
+    if material is None:
+        return False
+    if frame is None:
+        frame = bpy.context.scene.frame_current
+    try:
+        state = _HOLD.get(material.as_pointer())
+        return bool(state and int(state[0]) == int(frame) and state[1])
+    except Exception:
+        return False
+
+
+def remove_key_at(material, table, index, frame):
+    """Delete the TEV color key on *frame*; return the removed count."""
+    if material is None:
+        return 0
+    path = bc.brk_color_path(table, index)
+    action = _action_for(material)
+    if action is None:
+        return 0
+    removed = 0
+    for curve in list(action.fcurves):
+        if curve.data_path != path:
+            continue
+        for point in reversed(list(curve.keyframe_points)):
+            try:
+                if abs(float(point.co[0]) - float(frame)) < 0.5:
+                    curve.keyframe_points.remove(point)
+                    removed += 1
+            except (ReferenceError, RuntimeError):
+                continue
+        curve.update()
+        try:
+            if not len(curve.keyframe_points):
+                action.fcurves.remove(curve)
+        except Exception:
+            pass
+    if removed:
+        invalidate_curves(material)
+        _LAST_COLOR.pop((material.as_pointer(), table, index), None)
+    return removed
+
+
+def auto_key(material, kind, index, raw, context=None):
+    """Store an edited TEV color as a BRK key at the current frame."""
+    if material is None or updates_suppressed():
+        return
+    if kind not in {"tevColor", "kColor"}:
+        return
+    table = "k" if kind == "kColor" else "c"
+    number = bc.brk_track_number(table, index)
+    if _track_for_colour(material, number) is None:
+        # Only a color with its own TEV Colors track is animated; editing an
+        # untracked color changes the material's base color instead.
+        return
+    context = context or bpy.context
+    scene = getattr(context, "scene", None)
+    if scene is None:
+        return
+    frame = int(scene.frame_current)
+    material[ACTIVE_PROP] = 1
+    _index_material(material)
+    path = bc.brk_color_path(table, index)
+    values = tuple(_clamp_raw(value) for value in raw)
+    begin_update()
+    try:
+        setattr(material, path, _prop_color(values))
+        for channel in range(4):
+            material.keyframe_insert(data_path=path, index=channel,
+                                     frame=frame)
+    except Exception:
+        return
+    finally:
+        end_update()
+    release_held_color(material, table, index)
+    invalidate_curves(material)
+    action = _action_for(material)
+    if action is not None:
+        action.use_fake_user = True
+        for fcurve in _find_curves(action).get((table, index), {}).values():
+            for point in fcurve.keyframe_points:
+                try:
+                    point.interpolation = "BEZIER"
+                except Exception:
+                    pass
+    show_color(material, table, index, values)
+
+    owner = owner_for_material(material, context)
+    if owner is None:
+        return
+    try:
+        from . import animation_registry
+        registry = animation_registry.registry_for(owner)
+        if registry is None:
+            return
+        entry = animation_registry._active_entry(registry)
+        if entry is None:
+            entry = animation_registry.ensure_default_animation(
+                context, owner, select=False)
+        if entry is not None:
+            animation_registry._attach_active_actions(entry, owner, registry)
+        animation_registry.sort_animations(registry)
+    except Exception:
+        pass
+
+
+def owner_for_material(material, context=None):
+    try:
+        from . import animation_registry
+    except Exception:
+        return None
+    context = context or bpy.context
+    obj = getattr(context, "active_object", None)
+    if obj is not None:
+        owner = animation_registry.owner_for(obj)
+        if owner is not None:
+            return owner
+    for obj in bpy.data.objects:
+        if obj.type not in {"MESH", "ARMATURE"}:
+            continue
+        if any(slot.material is material for slot in obj.material_slots):
+            owner = animation_registry.owner_for(obj)
+            if owner is not None:
+                return owner
+    return None
+
+
+def _material_actions(material):
+    actions = []
+    seen = set()
+
+    def add(action):
+        if action is None:
+            return
+        try:
+            pointer = action.as_pointer()
+        except Exception:
+            return
+        if pointer in seen:
+            return
+        seen.add(pointer)
+        actions.append(action)
+
+    animation_data = material.animation_data
+    if animation_data is not None:
+        add(animation_data.action)
+    for action in bpy.data.actions:
+        try:
+            if action.get("j3d_material") == material.name:
+                add(action)
+        except Exception:
+            pass
+    return actions
+
+
+def remove_keys(material):
+    """Delete every BRK curve from all animations of *material*."""
+    if material is None:
+        return 0
+    removed = 0
+    for action in _material_actions(material):
+        try:
+            fcurves = list(action.fcurves)
+        except Exception:
+            continue
+        for fcurve in fcurves:
+            if bc.material_curve_format(fcurve.data_path) == "BRK":
+                action.fcurves.remove(fcurve)
+                removed += 1
+    invalidate_curves(material)
+    reset_material(material)
+    return removed
+
+
+def remove_color_keys(material, number):
+    """Delete only one TEV color's curves from all animations of *material*."""
+    if material is None:
+        return 0
+    table, index = bc.brk_track_item(number)
+    path = bc.brk_color_path(table, index)
+    removed = 0
+    for action in _material_actions(material):
+        try:
+            fcurves = list(action.fcurves)
+        except Exception:
+            continue
+        for fcurve in fcurves:
+            if fcurve.data_path == path:
+                action.fcurves.remove(fcurve)
+                removed += 1
+    invalidate_curves(material)
+    reset_color(material, table, index)
+    return removed
+
+
+def reset_color(material, table, index):
+    """Restore one TEV color to its stored MAT3 value."""
+    if material is None:
+        return
+    value = base_colors(material)[(table, index)]
+    _LAST_COLOR.pop((material.as_pointer(), table, index), None)
+    show_color(material, table, index, value)
+    set_field(material, table, index, value)
+
+
+def refresh_material(material):
+    """Forget cached nodes after the material graph was rebuilt."""
+    if material is None:
+        return
+    pointer = material.as_pointer()
+    _TARGET_CACHE.pop(pointer, None)
+    _clear_last_colors(pointer)
+    _HOLD.pop(pointer, None)
+    if material.get(ACTIVE_PROP):
+        update_material(material, bpy.context.scene.frame_current, full=True)
+
+
+def reset_material(material):
+    """Stop the BRK preview and restore the stored TEV colors."""
+    if material is None:
+        return
+    try:
+        _HOLD.pop(material.as_pointer(), None)
+    except Exception:
+        pass
+    _clear_last_colors(material.as_pointer())
+    base = base_colors(material)
+    for table, index in COLOR_ITEMS:
+        show_color(material, table, index, base[(table, index)])
+        set_field(material, table, index, base[(table, index)])
+    try:
+        material.pop(ACTIVE_PROP, None)
+    except Exception:
+        pass
+    _unindex_material(material)
+
+
+def has_animation(material):
+    if material is None:
+        return False
+    try:
+        for track in material.bmd.tracks:
+            if track.type == "BRK":
+                return True
+    except Exception:
+        pass
+    for action in _material_actions(material):
+        if _find_curves(action):
+            return True
+    return False
+
+
+def strip_animation(material):
+    """Remove BRK fields from a copied material without touching its source."""
+    if material is None:
+        return False
+    had = has_animation(material)
+    try:
+        tracks = material.bmd.tracks
+        for index in reversed(range(len(tracks))):
+            if tracks[index].type == "BRK":
+                tracks.remove(index)
+    except Exception:
+        pass
+    reset_material(material)
+    return had
+
+
+def animated_labels(material):
+    """Short ``C1, K0`` list of the colors animated by the current action."""
+    if material is None:
+        return ""
+    labels = []
+    curves = _find_curves(_action_for(material))
+    if not curves:
+        for action in _material_actions(material):
+            curves = _find_curves(action)
+            if curves:
+                break
+    for table, index in COLOR_ITEMS:
+        if (table, index) in curves:
+            labels.append(f"{table.upper()}{index}")
+    return ", ".join(labels)
+
+
+def sync_material_track_fields(material):
+    """Mirror every BRK color present in the actions into the track list."""
+    if material is None:
+        return []
+    present = present_colours(material)
+    added = []
+    for table, index in sorted(present):
+        number = bc.brk_track_number(table, index)
+        if bc.ensure_material_track(material, "BRK", brk_no=number):
+            added.append(bc.brk_track_label(number))
+    # The preview itself is enabled by the clip activation/import path; syncing
+    # the fields must not re-enable it for a non-BRK clip.
+    return added
+
+
+def _restore_holds(frame):
+    """Put manually edited colors back even while TEV preview is hidden."""
+    for material in _active_materials():
+        pointer = material.as_pointer()
+        held = _HOLD.get(pointer)
+        if held is None:
+            continue
+        if int(held[0]) == int(frame):
+            _restore_held_colors(material, held[1])
+        else:
+            _HOLD.pop(pointer, None)
+
+
+@bpy.app.handlers.persistent
+def _frame_change(scene, _depsgraph=None):
+    if scene is None:
+        scene = bpy.context.scene
+    frame = int(scene.frame_current)
+    if not _material_view_visible():
+        # Solid shading does not use the TEV nodes; only keep the edited
+        # field values alive, skip the node writes.
+        _restore_holds(frame)
+        return
+    for material in _active_materials():
+        update_material(material, frame)
+
+
+@bpy.app.handlers.persistent
+def _depsgraph_update(scene, _depsgraph=None):
+    global _VISIBLE_READY
+    if updates_suppressed():
+        return
+    if bc.animation_playing():
+        # The frame handler updates the preview once per played frame.
+        return
+    if scene is None:
+        scene = bpy.context.scene
+    frame = int(scene.frame_current)
+    if not _material_view_visible():
+        _restore_holds(frame)
+        return
+    # Visibility and scene composition may have changed; rebuild lazily.
+    _VISIBLE_READY = False
+    for material in _active_materials():
+        update_material(material, frame)
+
+
+def install():
+    global _HANDLER, _DEPSGRAPH_HANDLER, _INDEX_READY, _VISIBLE_READY
+    _TARGET_CACHE.clear()
+    _LAST_COLOR.clear()
+    _HOLD.clear()
+    _ACTIVE_INDEX.clear()
+    _INDEX_READY = False
+    _VISIBLE_READY = False
+    if _HANDLER is None:
+        _HANDLER = _frame_change
+        _DEPSGRAPH_HANDLER = _depsgraph_update
+        bpy.app.handlers.frame_change_post.append(_HANDLER)
+        bpy.app.handlers.depsgraph_update_post.append(_DEPSGRAPH_HANDLER)
+    if _reset_index not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_reset_index)
+
+
+def uninstall():
+    global _HANDLER, _DEPSGRAPH_HANDLER, _INDEX_READY, _VISIBLE_READY
+    _TARGET_CACHE.clear()
+    _LAST_COLOR.clear()
+    _HOLD.clear()
+    _ACTIVE_INDEX.clear()
+    _VISIBLE.clear()
+    _VISIBLE_USED.clear()
+    _INDEX_READY = False
+    _VISIBLE_READY = False
+    if _reset_index in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_reset_index)
+    for handler, owner in ((_HANDLER, bpy.app.handlers.frame_change_post),
+                           (_DEPSGRAPH_HANDLER,
+                            bpy.app.handlers.depsgraph_update_post)):
+        if handler is not None:
+            try:
+                owner.remove(handler)
+            except Exception:
+                pass
+    _HANDLER = None
+    _DEPSGRAPH_HANDLER = None

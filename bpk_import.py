@@ -50,7 +50,8 @@ def find_compatible_owner(context, animations):
     candidates = []
     seen = set()
 
-    for obj in [active] + selected + list(getattr(context, "scene", "objects", ())):
+    scene = getattr(context, "scene", None)
+    for obj in [active] + selected + list(getattr(scene, "objects", ())):
         if obj is None or obj.as_pointer() in seen:
             continue
         seen.add(obj.as_pointer())

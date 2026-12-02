@@ -1326,7 +1326,7 @@ def ensure_texture_node(material, slot, image=None, uv_index=None,
 
 
 def add_vertex_color(tree, bsdf, layer_name=""):
-    """Reuse/create the vertex colour node (tagged for later rebuilds)."""
+    """Reuse/create the vertex 5 node (tagged for later rebuilds)."""
     vc = next((node for node in tree.nodes
                if node.get(ROLE_PROP) == ROLE_VC), None)
     if vc is None:
@@ -2197,6 +2197,26 @@ def write_shader_color(material, kind, index, value):
         return
     _write_shader_data(material, data)
     _update_shader_parameter_nodes(material, kind, index, data)
+    if kind in {"tevColor", "kColor"}:
+        try:
+            from . import brk_preview
+            screen = getattr(bpy.context, "screen", None)
+            if (brk_preview.updates_suppressed()
+                    or getattr(screen, "is_animation_playing", False)):
+                return
+            if bc.auto_key_enabled(bpy.context):
+                brk_preview.auto_key(material, kind, index, values,
+                                     bpy.context)
+            else:
+                table = "k" if kind == "kColor" else "c"
+                number = bc.brk_track_number(table, index)
+                if any(track.type == "BRK"
+                       and int(track.brk_no) == number
+                       for track in material.bmd.tracks):
+                    brk_preview.set_track_value(material, table, index,
+                                                values)
+        except Exception:
+            pass
 
 
 def set_shader_color(material, kind, index, value):
@@ -2358,6 +2378,12 @@ def refresh_material_preview(material):
                 btp_preview.refresh_owner_mapping(owner)
             except Exception:
                 pass
+        if result:
+            try:
+                from . import brk_preview
+                brk_preview.refresh_material(material)
+            except Exception:
+                pass
         return result
     if material.get("bmd_simple"):
         # Simple materials (Create BMD Material / Import Shaders off) have no
@@ -2481,12 +2507,85 @@ def _update_shader_parameter_nodes(material, kind, index, data):
         pass
 
 
+def _raster_usage(data):
+    """Whether any used TEV stage consumes the raster color or alpha.
+
+    A stage may write a raster-derived value into a color register or leave
+    it in ``prev``; later stages that only read that register still depend on
+    the material color, so the taint is propagated through the stage list.
+    """
+    prev_color = False
+    prev_alpha = False
+    color_regs = [False, False, False]
+    alpha_regs = [False, False, False]
+
+    def _color_input_tainted(argument):
+        if argument in (10, 11):       # RASC / RASA
+            return True
+        if argument == 0:
+            return prev_color
+        if argument == 1:
+            return prev_alpha
+        if 2 <= argument <= 7:
+            index = (argument - 2) // 2
+            return color_regs[index] if index < 3 else False
+        return False
+
+    def _alpha_input_tainted(argument):
+        if argument == 5:              # RASA
+            return True
+        if argument == 0:
+            return prev_alpha
+        if 1 <= argument <= 3:
+            return alpha_regs[argument - 1]
+        return False
+
+    used = False
+    for _stage_index, stage in _used_stages(data):
+        color_in = []
+        for value in stage.get("colorIn") or []:
+            try:
+                color_in.append(int(value))
+            except (TypeError, ValueError):
+                pass
+        alpha_in = []
+        for value in stage.get("alphaIn") or []:
+            try:
+                alpha_in.append(int(value))
+            except (TypeError, ValueError):
+                pass
+
+        color_tainted = any(_color_input_tainted(value)
+                            for value in color_in)
+        alpha_tainted = any(_alpha_input_tainted(value)
+                            for value in alpha_in)
+        if color_tainted or alpha_tainted:
+            used = True
+        prev_color = color_tainted
+        prev_alpha = alpha_tainted
+
+        try:
+            color_reg = int(stage.get("colorReg", 0) or 0)
+        except (TypeError, ValueError):
+            color_reg = 0
+        if color_reg in (1, 2, 3):
+            color_regs[color_reg - 1] = color_tainted
+        try:
+            alpha_reg = int(stage.get("alphaReg", 0) or 0)
+        except (TypeError, ValueError):
+            alpha_reg = 0
+        if alpha_reg in (1, 2, 3):
+            alpha_regs[alpha_reg - 1] = alpha_tainted
+    return used
+
+
 def _shader_usage(data):
-    """Return (material colour used, used C, used K, used matrices)."""
+    """Return (material color used, used C, used K, used matrices)."""
     channels = data.get("colorChan") or []
-    uses_material_color = (not channels or any(
-        channel and channel[0] and len(channel) > 1 and int(channel[1]) == 0
-        for channel in channels))
+    channel = channels[0] if channels else None
+    material_source = (not channels or not channel
+                       or len(channel) < 2 or int(channel[1]) != 1)
+    uses_material_color = material_source and _raster_usage(data)
 
     used_c = set()
     used_k = set()
@@ -2786,40 +2885,131 @@ def _shader_color_entry(data, table, index):
     return list(entry)[:4] if entry else None
 
 
-def shader_clipboard_matches(kind, text):
-    """True when clipboard *text* can be pasted into this field kind."""
+SHADER_CLIP_FORMAT = "bmd-shader-v1"
+
+
+def color_clipboard_text(value, track_kind=None, track_values=None):
+    """Serialise one color for Shader Colors and material-track paste."""
+    payload = {"bmd_shader": SHADER_CLIP_FORMAT, "kind": "color",
+               "value": [float(component) for component in value]}
+    if track_kind:
+        payload["bmd"] = "material_track"
+        payload["version"] = 1
+        payload["track_kind"] = str(track_kind)
+        if track_values is not None:
+            payload["track_values"] = [float(component)
+                                       for component in track_values]
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def color_clipboard_data(text):
+    """Normalised 0..1 color from any Shader Colors / track copy, or None.
+
+    Returns ``{"kind": "SHADER"|"BRK"|"BPK", "values": [...], "unit": [...]}``.
+    ``values`` keeps the source representation (raw s16 for BRK) and ``unit``
+    is the 0..1 color used by shader fields.
+    """
     try:
         payload = json.loads(text or "")
     except (TypeError, ValueError):
-        return False
-    if (not isinstance(payload, dict)
-            or payload.get("bmd_shader") != SHADER_CLIP_FORMAT):
-        return False
-    if kind == "texMtx":
-        if payload.get("kind") != "matrix":
-            return False
+        return None
+    if not isinstance(payload, dict):
+        return None
+    kind = None
+    values = None
+    unit = None
+    if payload.get("bmd") == "material_track" and payload.get("version") == 1:
+        kind = payload.get("track_kind") or payload.get("kind")
+        stored = payload.get("track_values")
+        if stored is None:
+            stored = payload.get("values")
+        if kind not in {"BRK", "BPK"} or not isinstance(stored, list):
+            return None
         try:
-            location = [float(value)
-                        for value in list(payload.get("location") or [])[:2]]
-            scale = [float(value)
-                     for value in list(payload.get("scale") or [])[:2]]
-            rotation = float(payload.get("rotation", 0.0))
+            values = [float(component) for component in stored]
         except (TypeError, ValueError):
-            return False
-        return (len(location) == 2 and len(scale) == 2
-                and all(math.isfinite(value)
-                        for value in location + scale + [rotation]))
-    if payload.get("kind") != "color":
-        return False
+            return None
+        if len(values) != 4:
+            return None
+        display = payload.get("value")
+        if isinstance(display, list):
+            try:
+                display = [float(component) for component in display[:4]]
+            except (TypeError, ValueError):
+                display = None
+            if display is not None and len(display) == 4:
+                unit = [max(0.0, min(1.0, component))
+                        for component in display]
+    elif (payload.get("bmd_shader") == SHADER_CLIP_FORMAT
+            and payload.get("kind") == "color"):
+        kind = "SHADER"
+        try:
+            values = [float(component)
+                      for component in list(payload.get("value") or [])[:4]]
+        except (TypeError, ValueError):
+            return None
+        if len(values) != 4:
+            return None
+        unit = [max(0.0, min(1.0, component)) for component in values]
+    if kind is None or values is None:
+        return None
+    if unit is None:
+        if kind == "BRK":
+            unit = [_bmd_component(component, wrap=True)
+                    for component in values]
+        else:
+            unit = [max(0.0, min(1.0, component)) for component in values]
+    return {"kind": kind, "values": values, "unit": unit}
+
+
+def color_clipboard_raw(data):
+    """Raw 0..255 BRK components from :func:`color_clipboard_data`."""
+    if data is None:
+        return None
+    if data["kind"] == "BRK":
+        return tuple(max(-32768.0, min(32767.0, float(component)))
+                     for component in data["values"])
+    return tuple(max(0.0, min(255.0, float(component) * 255.0))
+                 for component in data["unit"])
+
+
+def color_clipboard_unit(data):
+    """0..1 BPK components from :func:`color_clipboard_data`."""
+    if data is None:
+        return None
+    return tuple(float(component) for component in data["unit"])
+
+
+def matrix_clipboard_data(text):
+    """Parsed texture-matrix payload, or ``None`` when incompatible."""
     try:
-        values = [float(value)
-                  for value in list(payload.get("value") or [])[:4]]
+        payload = json.loads(text or "")
     except (TypeError, ValueError):
-        return False
-    return len(values) == 4 and all(math.isfinite(value) for value in values)
+        return None
+    if (not isinstance(payload, dict)
+            or payload.get("bmd_shader") != SHADER_CLIP_FORMAT
+            or payload.get("kind") != "matrix"):
+        return None
+    try:
+        location = [float(value)
+                    for value in list(payload.get("location") or [])[:2]]
+        scale = [float(value)
+                 for value in list(payload.get("scale") or [])[:2]]
+        rotation = float(payload.get("rotation", 0.0))
+    except (TypeError, ValueError):
+        return None
+    if (len(location) != 2 or len(scale) != 2
+            or not all(math.isfinite(value)
+                       for value in location + scale + [rotation])):
+        return None
+    return {"location": location, "rotation": rotation, "scale": scale}
 
 
-SHADER_CLIP_FORMAT = "bmd-shader-v1"
+def shader_clipboard_matches(kind, text):
+    """True when clipboard *text* can be pasted into this field kind."""
+    if kind == "texMtx":
+        return matrix_clipboard_data(text) is not None
+    return color_clipboard_data(text) is not None
 
 
 def _shader_clipboard_group(material, index):
@@ -2865,11 +3055,8 @@ def shader_value_text(material, kind, index):
         params, prop = _shader_clipboard_prop(material, kind, index)
         if params is None or prop is None:
             return ""
-        payload = {
-            "bmd_shader": SHADER_CLIP_FORMAT,
-            "kind": "color",
-            "value": [float(value) for value in getattr(params, prop)],
-        }
+        return color_clipboard_text(
+            [float(value) for value in getattr(params, prop)])
     return json.dumps(payload, separators=(",", ":"))
 
 
@@ -2877,29 +3064,14 @@ def apply_shader_value_text(material, kind, index, text):
     """Paste a colour or texture matrix copied with `shader_value_text`."""
     if material is None:
         return False
-    try:
-        payload = json.loads(text or "")
-    except (TypeError, ValueError):
-        return False
-    if (not isinstance(payload, dict)
-            or payload.get("bmd_shader") != SHADER_CLIP_FORMAT):
-        return False
 
     if kind == "texMtx":
-        if payload.get("kind") != "matrix":
+        data = matrix_clipboard_data(text)
+        if data is None:
             return False
-        try:
-            location = [float(value)
-                        for value in list(payload.get("location") or [])[:2]]
-            scale = [float(value)
-                     for value in list(payload.get("scale") or [])[:2]]
-            rotation = float(payload.get("rotation", 0.0))
-        except (TypeError, ValueError):
-            return False
-        if (len(location) != 2 or len(scale) != 2
-                or not all(math.isfinite(value)
-                           for value in location + scale + [rotation])):
-            return False
+        location = data["location"]
+        scale = data["scale"]
+        rotation = data["rotation"]
         write_shader_matrix(
             material, index,
             (location[0], location[1], math.radians(rotation),
@@ -2907,19 +3079,14 @@ def apply_shader_value_text(material, kind, index, text):
         sync_shader_parameters(material, force=True)
         return True
 
-    if payload.get("kind") != "color":
+    data = color_clipboard_data(text)
+    if data is None:
         return False
     params, prop = _shader_clipboard_prop(material, kind, index)
     if params is None or prop is None:
         return False
-    try:
-        values = [float(value)
-                  for value in list(payload.get("value") or [])[:4]]
-    except (TypeError, ValueError):
-        return False
-    if len(values) != 4 or not all(math.isfinite(value) for value in values):
-        return False
-    setattr(params, prop, [max(0.0, min(1.0, value)) for value in values])
+    setattr(params, prop, [max(0.0, min(1.0, value))
+                           for value in data["unit"]])
     return True
 
 
@@ -4806,7 +4973,7 @@ def _animation_home_owner(material, material_entries, active_owner):
 
 def _make_assignment_copy(material, owner):
     """Create the per-model copy used for an assignment."""
-    from . import bpk_preview, btp_preview
+    from . import bpk_preview, brk_preview, btp_preview
 
     target = material.copy()
     target.use_fake_user = True
@@ -4815,6 +4982,7 @@ def _make_assignment_copy(material, owner):
     target[bc.MATERIAL_COPY_OF_PROP] = str(material.name)
     bpk_preview.strip_animation(target)
     btp_preview.strip_animation(target)
+    brk_preview.strip_animation(target)
     isolate_material_groups(target)
     bc.retarget_material_texture_slots(owner, target)
     return target
@@ -4826,7 +4994,7 @@ def _isolate_animated_materials(entries, active_owner):
     Meshes that share one armature are one owner, so they may keep the same
     material.  Every other owner gets a copy without animation.
     """
-    from . import btp_preview
+    from . import bpk_preview, btp_preview, brk_preview
 
     by_material = {}
     for entry in entries:
@@ -4834,7 +5002,9 @@ def _isolate_animated_materials(entries, active_owner):
 
     changed = False
     for material, material_entries in by_material.items():
-        if not btp_preview.has_animation(material):
+        if not (btp_preview.has_animation(material)
+                or bpk_preview.has_animation(material)
+                or brk_preview.has_animation(material)):
             continue
         owners = {entry[4] for entry in material_entries}
         if len(owners) <= 1:
@@ -4945,11 +5115,15 @@ def _other_material_owner(material, owner):
 
 
 def _animation_keeps_copy(owner, material, original):
-    from . import btp_preview
+    from . import bpk_preview, btp_preview, brk_preview
     # A copy the user animated must not be thrown away.
-    if btp_preview.has_animation(material):
+    if (btp_preview.has_animation(material)
+            or bpk_preview.has_animation(material)
+            or brk_preview.has_animation(material)):
         return True
-    if not btp_preview.has_animation(original):
+    if not (btp_preview.has_animation(original)
+            or bpk_preview.has_animation(original)
+            or brk_preview.has_animation(original)):
         return False
     # Animation belongs to the original model; another model keeps its copy.
     return _other_material_owner(original, owner) is not None
@@ -5081,7 +5255,7 @@ def ensure_foreign_material_slots():
             _forget_transfer_prompt(owner, candidates)
             prompt_candidates[(owner, material)] = candidates
 
-    from . import btp_preview
+    from . import bpk_preview, btp_preview, brk_preview
     animated_cache = {}
     copies = {}
     for _obj, _index, slot, material, owner in entries:
@@ -5090,7 +5264,9 @@ def ensure_foreign_material_slots():
         shared = len(owners.get(material, ())) > 1
         animated = animated_cache.get(material)
         if animated is None:
-            animated = btp_preview.has_animation(material)
+            animated = (btp_preview.has_animation(material)
+                        or bpk_preview.has_animation(material)
+                        or brk_preview.has_animation(material))
             animated_cache[material] = animated
         matched = bc.material_slots_match_owner(owner, material)
         if matched and not (animated and shared):
@@ -5156,6 +5332,11 @@ def ensure_foreign_material_slots():
 def _texture_recovery_handler(scene=None, depsgraph=None):
     """Follow slot assignments; preview image swaps are ignored."""
     if _RECOVERY_UPDATING or _UNDO_BUSY:
+        return
+    # During playback the only node changes come from the preview handlers, and
+    # texture slots cannot be edited.  Scanning every material each played
+    # frame is the biggest per-frame cost of the texture recovery.
+    if bc.animation_playing():
         return
     undo_recovery = _UNDO_RESTORED
     ensure_material_isolation()

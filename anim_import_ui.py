@@ -22,8 +22,9 @@ from . import blk_import
 from . import bls_import
 from . import bls_session
 from . import bpk_import
+from . import brk_import
 from . import btp_import
-from .j3d import anim, blk, bpk as bpk_data, btp as btp_data
+from .j3d import anim, blk, bpk as bpk_data, brk as brk_data, btp as btp_data
 
 
 MAX_ANIMATION_ROWS = 12
@@ -262,11 +263,12 @@ def _already_imported_for_target(item, arm, mesh):
 
         if animation_data is not None and animation_data.action is not None:
             actions.append(animation_data.action)
-    elif item.kind in {"BTP", "BPK"}:
+    elif item.kind in {"BTP", "BPK", "BRK"}:
         owner = animation_registry.owner_for(arm or mesh)
         if owner is None:
             return False
-        module = btp_import if item.kind == "BTP" else bpk_import
+        module = {"BTP": btp_import, "BPK": bpk_import,
+                  "BRK": brk_import}[item.kind]
         return module.already_imported(owner, item.filepath)
     else:
         if mesh is None:
@@ -435,7 +437,7 @@ def _refresh_impl(settings):
 
                 if not _was_imported:
                     item.include = False
-        elif item.kind in {"BTP", "BPK"}:
+        elif item.kind in {"BTP", "BPK", "BRK"}:
             if target is None:
                 item.status = "No target"
                 incompatible += 1
@@ -451,9 +453,14 @@ def _refresh_impl(settings):
                 incompatible += 1
                 continue
 
-            module = btp_import if item.kind == "BTP" else bpk_import
+            module = {"BTP": btp_import, "BPK": bpk_import,
+                      "BRK": brk_import}[item.kind]
             missing = module.missing_materials(owner, animation)
-            item.track_count = len(animation.entries)
+            if item.kind == "BRK":
+                item.track_count = (len(animation.register)
+                                    + len(animation.konst))
+            else:
+                item.track_count = len(animation.entries)
 
             if item.track_count == 0:
                 item.status = "No material tracks"
@@ -582,6 +589,9 @@ def _populate(settings, parsed):
 
             if kind == "BCK":
                 item.track_count = len(animation.tracks)
+            elif kind == "BRK":
+                item.track_count = (len(animation.register)
+                                    + len(animation.konst))
             elif kind in {"BTP", "BPK"}:
                 item.track_count = len(animation.entries)
             else:
@@ -591,6 +601,8 @@ def _populate(settings, parsed):
                 item.frame_end = _animation_frame_end(animation)
             elif kind == "BTP":
                 item.frame_end = int(btp_data.frame_end(animation))
+            elif kind == "BRK":
+                item.frame_end = int(brk_data.frame_end(animation))
             else:
                 item.frame_end = int(bpk_data.frame_end(animation))
 
@@ -600,7 +612,7 @@ def _populate(settings, parsed):
 
 
 def _is_relevant_target(context, obj, has_bck, has_blk, has_btp=False,
-                        has_bpk=False):
+                        has_bpk=False, has_brk=False):
     if obj is None or obj.type not in {"MESH", "ARMATURE"}:
         return False
 
@@ -617,7 +629,7 @@ def _is_relevant_target(context, obj, has_bck, has_blk, has_btp=False,
                 and mesh.data.shape_keys is not None):
             return True
 
-    if has_btp or has_bpk:
+    if has_btp or has_bpk or has_brk:
         owner = animation_registry.owner_for(obj)
         if owner is not None and bc.is_bmd_object(owner):
             return True
@@ -630,9 +642,10 @@ def _choose_target(context, parsed, selected):
     has_blk = any(item[1] == "BLK" for item in parsed)
     has_btp = any(item[1] == "BTP" for item in parsed)
     has_bpk = any(item[1] == "BPK" for item in parsed)
+    has_brk = any(item[1] == "BRK" for item in parsed)
 
     if _is_relevant_target(context, selected, has_bck, has_blk, has_btp,
-                           has_bpk):
+                           has_bpk, has_brk):
         return selected
 
     bck_items = [item for item in parsed if item[1] == "BCK"]
@@ -663,6 +676,11 @@ def _choose_target(context, parsed, selected):
     if bpk_items:
         return bpk_import.find_compatible_owner(
             context, [item[2] for item in bpk_items])
+
+    brk_items = [item for item in parsed if item[1] == "BRK"]
+    if brk_items:
+        return brk_import.find_compatible_owner(
+            context, [item[2] for item in brk_items])
 
     return None
 
@@ -697,6 +715,11 @@ def begin_import(context, paths, operator):
                     animation = bpk_data.parse_bpk(file.read())
 
                 parsed.append((filepath, "BPK", animation))
+            elif extension == ".brk":
+                with open(filepath, "rb") as file:
+                    animation = brk_data.parse_brk(file.read())
+
+                parsed.append((filepath, "BRK", animation))
             else:
                 operator.report(
                     {"WARNING"},
@@ -709,7 +732,7 @@ def begin_import(context, paths, operator):
     if not parsed:
         operator.report(
             {"ERROR"},
-            "No BCK, BLK, BTP or BPK animations could be read")
+            "No BCK, BLK, BTP, BPK or BRK animations could be read")
         return {"CANCELLED"}
 
     parsed.sort(key=lambda item: os.path.basename(item[0]).casefold())
@@ -822,7 +845,7 @@ def _bck_skeleton_usable(arm):
 
 def import_animations_for_bmd(context, arm, bmd_path, scale=0.01, report=None,
                               bls_ok=False):
-    """Import BCK/BTP/BPK (and BLK when BLS keys exist) next to a BMD.
+    """Import BCK/BTP/BPK/BRK (and BLK when BLS keys exist) next to a BMD.
 
     The BMD folder and the sibling ``bck`` / ``blk`` / ``btp`` / ``bpk``
     folders are scanned separately for each format.  No dialog is opened;
@@ -951,6 +974,27 @@ def import_animations_for_bmd(context, arm, bmd_path, scale=0.01, report=None,
             "compatible": not missing,
         })
 
+    for path in _animation_files(_bmd_animation_folders(bmd_path, "brk"),
+                                 ".brk"):
+        try:
+            with open(path, "rb") as file:
+                animation = brk_data.parse_brk(file.read())
+        except Exception as exc:
+            failed(path, exc)
+            continue
+        entries = list(animation.register) + list(animation.konst)
+        missing = any(entry.name not in available_materials
+                      for entry in entries)
+        candidates.append({
+            "path": path,
+            "format": "BRK",
+            "animation": animation,
+            "base": base_name(path),
+            "frame_end": int(brk_data.frame_end(animation)),
+            "loop": loop_name(animation.loop_mode),
+            "compatible": bool(entries) and not missing,
+        })
+
     # Same name = same clip.  BCK decides whether a clip fits this model:
     # when it does not, the material files of that clip are not imported alone.
     # BLK is checked on its own because it belongs to a shape-key mesh, not to the
@@ -967,7 +1011,7 @@ def import_animations_for_bmd(context, arm, bmd_path, scale=0.01, report=None,
         for item in items:
             if not item["compatible"]:
                 continue
-            if broken and item["format"] in ("BTP", "BPK"):
+            if broken and item["format"] in ("BTP", "BPK", "BRK"):
                 continue
             path = item["path"]
             try:
@@ -993,6 +1037,11 @@ def import_animations_for_bmd(context, arm, bmd_path, scale=0.01, report=None,
                     registry = animation_registry.registry_for(mesh)
                 elif item["format"] == "BTP":
                     entry = btp_import.import_btp(
+                        context, owner, item["animation"], path,
+                        report=report, name=item["base"])
+                    registry = animation_registry.registry_for(owner)
+                elif item["format"] == "BRK":
+                    entry = brk_import.import_brk(
                         context, owner, item["animation"], path,
                         report=report, name=item["base"])
                     registry = animation_registry.registry_for(owner)
@@ -1037,14 +1086,14 @@ def _open_settings_dialog():
 
 
 class BMD_ANIM_OT_import(Operator, ImportHelper):
-    """Import J3D joint, shape-key, texture and color animations
-    (.bck/.blk/.btp/.bpk)"""
+    """Import J3D joint, shape-key, texture, color and TEV animations
+    (.bck/.blk/.btp/.bpk/.brk)"""
     bl_idname = "import_anim.j3d"
     bl_label = "Import Animations"
     bl_options = {"UNDO"}
 
     filename_ext = ".bck"
-    filter_glob: StringProperty(default="*.bck;*.blk;*.btp;*.bpk",
+    filter_glob: StringProperty(default="*.bck;*.blk;*.btp;*.bpk;*.brk",
                                options={"HIDDEN"})
     files: CollectionProperty(
         type=bpy.types.OperatorFileListElement,
@@ -1108,7 +1157,8 @@ class BMD_ANIM_OT_select_bls(Operator):
 class BMD_ANIM_OT_settings(Operator):
     bl_idname = "import_anim.j3d_settings"
     bl_label = "Import J3D Animations"
-    bl_description = "Import the selected BCK, BLK, BTP and BPK animations"
+    bl_description = ("Import the selected BCK, BLK, BTP, BPK and BRK "
+                      "animations")
     bl_options = {"UNDO"}
 
     def invoke(self, context, _event):
@@ -1361,7 +1411,7 @@ class BMD_ANIM_OT_settings(Operator):
                  or settings.target)
 
         for item in selected:
-            if item.kind not in {"BTP", "BPK"}:
+            if item.kind not in {"BTP", "BPK", "BRK"}:
                 continue
 
             if owner is None or not bc.is_bmd_object(owner):
@@ -1374,9 +1424,12 @@ class BMD_ANIM_OT_settings(Operator):
             if session_item is None or session_item[0] != item.kind:
                 continue
 
-            module = btp_import if item.kind == "BTP" else bpk_import
-            importer = (module.import_btp if item.kind == "BTP"
-                        else module.import_bpk)
+            if item.kind == "BTP":
+                importer = btp_import.import_btp
+            elif item.kind == "BPK":
+                importer = bpk_import.import_bpk
+            else:
+                importer = brk_import.import_brk
             try:
                 entry = importer(
                     context, owner, session_item[1], item.filepath,

@@ -206,6 +206,41 @@ def _write_track_keys(action, data_path, axis, group, keys, frames):
     fcurve.update()
 
 
+def _add_closing_keys(action, closing):
+    """Keep a loop closing frame in the action without playing it.
+
+    BCK files repeat the first frame one frame past the loop end.  Importing
+    the played frames only would drop that key; the preview uses it for the
+    seam, while the clip range and exported duration stay unchanged.
+    """
+    for fcurve in list(action.fcurves):
+        points = list(fcurve.keyframe_points)
+
+        if len(points) < 2:
+            continue
+
+        first = points[0]
+        value = float(first.co[1])
+        left = first.handle_left
+        right = first.handle_right
+        dx_left = float(left[0] - first.co[0])
+        dx_right = float(right[0] - first.co[0])
+        tangent_in = ((float(left[1]) - value) / dx_left
+                      if abs(dx_left) > 1e-9 else 0.0)
+        tangent_out = ((float(right[1]) - value) / dx_right
+                       if abs(dx_right) > 1e-9 else 0.0)
+        point = fcurve.keyframe_points.insert(float(closing), value,
+                                              options={"FAST"})
+        point.interpolation = "BEZIER"
+        point.handle_left_type = "FREE"
+        point.handle_right_type = "FREE"
+        point.handle_left = (float(closing) - 1.0 / 3.0,
+                             value - tangent_in / 3.0)
+        point.handle_right = (float(closing) + 1.0 / 3.0,
+                              value + tangent_out / 3.0)
+        fcurve.update()
+
+
 def _key_joint(arm_obj, bone, smp, frames, s, fix, cyclic=False):
     pb = arm_obj.pose.bones[bone.name]
     rest_inv = np.linalg.inv(rest_local(bone, fix, s))
@@ -327,6 +362,11 @@ def import_bck(context, filepath, scale=0.01, set_scene_range=True, report=None,
             ad.action_slot = action.slots[0]
         except Exception:
             pass
+
+    if int(bck.loop_mode) in (anim.LOOP_LOOP, anim.LOOP_MIRROR_LOOP):
+        # Keep the closing frame in the action for the preview without making
+        # it part of the played range.  The file repeats the first frame there.
+        _add_closing_keys(action, frame_end + 1)
 
     if sheared and report:
         names = ", ".join(sheared[:8])

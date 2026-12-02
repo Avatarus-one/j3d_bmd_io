@@ -19,6 +19,57 @@ _HANDLER = None
 _DEPSGRAPH_HANDLER = None
 _SUPPRESS = 0
 _UPDATING = False
+# Materials with an active BPK preview: pointer -> name.
+_ACTIVE_INDEX = {}
+_INDEX_READY = False
+# Manually edited BPK values stay visible until the frame/clip changes.
+_HOLD = {}
+
+
+def _index_material(material):
+    try:
+        _ACTIVE_INDEX[material.as_pointer()] = material.name
+    except Exception:
+        pass
+
+
+def _unindex_material(material):
+    try:
+        _ACTIVE_INDEX.pop(material.as_pointer(), None)
+    except Exception:
+        pass
+
+
+def _active_materials():
+    """Previewed BPK materials without scanning the whole file every frame."""
+    global _INDEX_READY
+    if not _INDEX_READY:
+        _ACTIVE_INDEX.clear()
+        for material in bpy.data.materials:
+            if material.get(ACTIVE_PROP):
+                _index_material(material)
+        _INDEX_READY = True
+    result = []
+    stale = False
+    for pointer, name in tuple(_ACTIVE_INDEX.items()):
+        material = bpy.data.materials.get(name)
+        if material is None or material.as_pointer() != pointer:
+            _ACTIVE_INDEX.pop(pointer, None)
+            stale = True
+            continue
+        if not material.get(ACTIVE_PROP):
+            _ACTIVE_INDEX.pop(pointer, None)
+            continue
+        result.append(material)
+    if stale:
+        _INDEX_READY = False
+    return result
+
+
+@bpy.app.handlers.persistent
+def _reset_index(*_args):
+    global _INDEX_READY
+    _INDEX_READY = False
 
 
 def begin_update():
@@ -140,10 +191,26 @@ def prepare_material(material):
     if material is None:
         return
     material[ACTIVE_PROP] = 1
+    _index_material(material)
+    try:
+        _HOLD.pop(material.as_pointer(), None)
+    except Exception:
+        pass
     if not _find_curves(_action_for(material)):
         # No keys yet: start from the material's stored colour.
         set_field(material, base_color(material))
     update_material(material, bpy.context.scene.frame_current)
+
+
+def _restore_held_color(material, values):
+    """Write a held colour back after Blender re-evaluates the action."""
+    try:
+        current = tuple(float(value) for value in material.bmd_bpk_color)
+    except Exception:
+        return
+    if current == tuple(values):
+        return
+    set_field(material, values)
 
 
 def update_material(material, frame):
@@ -152,6 +219,15 @@ def update_material(material, frame):
         return
     if not material.get(ACTIVE_PROP):
         return
+    pointer = material.as_pointer()
+    held = _HOLD.get(pointer)
+    if held is not None:
+        if int(held[0]) == int(frame):
+            # Blender's animation evaluation overwrote the animated property;
+            # put the edited colour back until the frame or clip changes.
+            _restore_held_color(material, held[1])
+            return
+        _HOLD.pop(pointer, None)
     _UPDATING = True
     try:
         color = _evaluated_color(material, frame)
@@ -159,6 +235,124 @@ def update_material(material, frame):
         show_color(material, color)
     finally:
         _UPDATING = False
+
+
+def set_track_value(material, rgba):
+    """Apply a Material Color edit without inserting keys (Auto Keying off)."""
+    if material is None:
+        return
+    values = tuple(_clamp(value) for value in rgba)
+    # Keep the edited value until the frame or the clip changes.
+    hold_frame(material, bpy.context.scene.frame_current, values)
+    material[ACTIVE_PROP] = 1
+    _index_material(material)
+    set_field(material, values)
+    show_color(material, values)
+
+
+def keyed_at(material, frame):
+    """True when the material colour has a key on *frame*."""
+    if material is None:
+        return False
+    for curve in _find_curves(_action_for(material)).values():
+        try:
+            if any(abs(float(point.co[0]) - float(frame)) < 0.5
+                   for point in curve.keyframe_points):
+                return True
+        except (ReferenceError, RuntimeError):
+            continue
+    return False
+
+
+def has_keys(material):
+    """True when the material colour is animated in the current action."""
+    if material is None:
+        return False
+    return any(len(curve.keyframe_points)
+               for curve in _find_curves(_action_for(material)).values())
+
+
+def hold_frame(material, frame, rgba=None):
+    """Keep a manually edited colour until the frame or clip changes."""
+    if material is None:
+        return
+    try:
+        pointer = material.as_pointer()
+        frame = int(frame)
+        state = _HOLD.get(pointer)
+        if state is None or state[0] != frame:
+            state = (frame, ())
+            _HOLD[pointer] = state
+        if rgba is not None:
+            state = (frame, tuple(float(value) for value in rgba))
+            _HOLD[pointer] = state
+    except Exception:
+        pass
+
+
+def held_color(material, frame=None):
+    """The manually edited colour held on *frame*, or ``None``."""
+    if material is None:
+        return None
+    if frame is None:
+        frame = bpy.context.scene.frame_current
+    try:
+        state = _HOLD.get(material.as_pointer())
+        if state is None or int(state[0]) != int(frame) or not state[1]:
+            return None
+        return state[1]
+    except Exception:
+        return None
+
+
+def release_held_color(material):
+    """Forget a held colour once a real key takes over."""
+    if material is None:
+        return
+    try:
+        _HOLD.pop(material.as_pointer(), None)
+    except Exception:
+        pass
+
+
+def has_hold(material, frame=None):
+    """True when an edited colour is being kept on *frame*."""
+    if material is None:
+        return False
+    if frame is None:
+        frame = bpy.context.scene.frame_current
+    try:
+        state = _HOLD.get(material.as_pointer())
+        return bool(state and int(state[0]) == int(frame) and state[1])
+    except Exception:
+        return False
+
+
+def remove_key_at(material, frame):
+    """Delete the Material Color key on *frame*; return the removed count."""
+    if material is None:
+        return 0
+    action = _action_for(material)
+    if action is None:
+        return 0
+    removed = 0
+    for curve in list(action.fcurves):
+        if curve.data_path != COLOR_PATH:
+            continue
+        for point in reversed(list(curve.keyframe_points)):
+            try:
+                if abs(float(point.co[0]) - float(frame)) < 0.5:
+                    curve.keyframe_points.remove(point)
+                    removed += 1
+            except (ReferenceError, RuntimeError):
+                continue
+        curve.update()
+        try:
+            if not len(curve.keyframe_points):
+                action.fcurves.remove(curve)
+        except Exception:
+            pass
+    return removed
 
 
 def auto_key(material, rgba, context=None):
@@ -172,12 +366,14 @@ def auto_key(material, rgba, context=None):
     frame = int(scene.frame_current)
     bc.ensure_material_track(material, "BPK")
     material[ACTIVE_PROP] = 1
+    _index_material(material)
     try:
         for index in range(4):
             material.keyframe_insert(data_path=COLOR_PATH, index=index,
                                      frame=frame)
     except Exception:
         return
+    release_held_color(material)
     action = _action_for(material)
     if action is not None:
         action.use_fake_user = True
@@ -279,12 +475,17 @@ def reset_material(material):
     """Stop the BPK preview and restore the stored material colour."""
     if material is None:
         return
+    try:
+        _HOLD.pop(material.as_pointer(), None)
+    except Exception:
+        pass
     show_color(material, base_color(material))
     set_field(material, base_color(material))
     try:
         material.pop(ACTIVE_PROP, None)
     except Exception:
         pass
+    _unindex_material(material)
 
 
 def has_animation(material):
@@ -336,29 +537,29 @@ def _frame_change(scene, _depsgraph=None):
     if scene is None:
         scene = bpy.context.scene
     frame = int(scene.frame_current)
-    for material in bpy.data.materials:
-        if material.get(ACTIVE_PROP):
-            update_material(material, frame)
+    for material in _active_materials():
+        update_material(material, frame)
 
 
 @bpy.app.handlers.persistent
 def _depsgraph_update(scene, _depsgraph=None):
     if updates_suppressed():
         return
-    screen = getattr(bpy.context, "screen", None)
-    if screen is not None and getattr(screen, "is_animation_playing", False):
+    if bc.animation_playing():
         # The frame handler updates the preview once per played frame.
         return
     if scene is None:
         scene = bpy.context.scene
     frame = int(scene.frame_current)
-    for material in bpy.data.materials:
-        if material.get(ACTIVE_PROP):
-            update_material(material, frame)
+    for material in _active_materials():
+        update_material(material, frame)
 
 
 def install():
-    global _HANDLER, _DEPSGRAPH_HANDLER
+    global _HANDLER, _DEPSGRAPH_HANDLER, _INDEX_READY
+    _ACTIVE_INDEX.clear()
+    _HOLD.clear()
+    _INDEX_READY = False
     if _HANDLER is None:
         _HANDLER = _frame_change
     if _DEPSGRAPH_HANDLER is None:
@@ -369,9 +570,17 @@ def install():
     depsgraph_handlers = bpy.app.handlers.depsgraph_update_post
     if _DEPSGRAPH_HANDLER not in depsgraph_handlers:
         depsgraph_handlers.append(_DEPSGRAPH_HANDLER)
+    if _reset_index not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_reset_index)
 
 
 def uninstall():
+    global _INDEX_READY
+    _ACTIVE_INDEX.clear()
+    _HOLD.clear()
+    _INDEX_READY = False
+    if _reset_index in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_reset_index)
     handlers = bpy.app.handlers.frame_change_post
     if _HANDLER in handlers:
         handlers.remove(_HANDLER)

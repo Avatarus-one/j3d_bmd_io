@@ -832,11 +832,72 @@ RENDER_ITEMS = [
 BTP_SLOT_COUNT = 8
 BPK_TRACK_DESCRIPTION = "BPK animation: MAT3 material color"
 BPK_COLOR_PATH = "bmd_bpk_color"
+BRK_TRACK_DESCRIPTION = "BRK animation: TEV register and konst colors"
+BRK_COLOR_PREFIX = "bmd_brk_"
+BRK_TRACK_LABELS = ("C0", "C1", "C2", "C3", "K0", "K1", "K2", "K3")
+BRK_TRACK_COUNT = len(BRK_TRACK_LABELS)
 
 MATERIAL_TRACK_ITEMS = [
     ("BTP", "Texture Index", ""),
     ("BPK", "Material Color", BPK_TRACK_DESCRIPTION),
+    ("BRK", "TEV Colors", BRK_TRACK_DESCRIPTION),
 ]
+
+
+def brk_color_path(table, index):
+    """Animatable material property for one BRK register/konst color."""
+    table = "k" if str(table).lower().startswith("k") else "c"
+    index = max(0, min(3, int(index)))
+    return f"{BRK_COLOR_PREFIX}{table}{index}"
+
+
+BRK_COLOR_PATHS = tuple(brk_color_path(table, index)
+                        for table in ("c", "k") for index in range(4))
+
+
+def brk_track_item(number):
+    """``(table, index)`` for a 0..7 BRK color track number."""
+    number = max(0, min(BRK_TRACK_COUNT - 1, int(number)))
+    return ("c" if number < 4 else "k", number % 4)
+
+
+def brk_track_number(table, index):
+    """0..7 BRK color track number for ``(table, index)``."""
+    offset = 0 if str(table).lower().startswith("c") else 4
+    return offset + max(0, min(3, int(index)))
+
+
+def brk_track_label(number):
+    try:
+        number = int(number)
+    except (TypeError, ValueError):
+        number = 0
+    return BRK_TRACK_LABELS[max(0, min(BRK_TRACK_COUNT - 1, number))]
+
+
+def auto_key_enabled(context=None):
+    """Blender's Auto Keying toggle."""
+    context = context or bpy.context
+    settings = getattr(context, "tool_settings", None)
+    return bool(settings is not None
+                and getattr(settings, "use_keyframe_insert_auto", False))
+
+
+def animation_playing():
+    """True while any Blender window plays animation back."""
+    try:
+        windows = bpy.context.window_manager.windows
+    except Exception:
+        windows = ()
+    for window in windows:
+        screen = getattr(window, "screen", None)
+        if screen is not None and getattr(screen, "is_animation_playing",
+                                          False):
+            return True
+    screen = getattr(bpy.context, "screen", None)
+    return bool(screen is not None
+                and getattr(screen, "is_animation_playing", False))
+
 
 
 def btp_index_prop(slot):
@@ -890,6 +951,8 @@ def material_curve_format(path):
         return "BTP"
     if path == BPK_COLOR_PATH:
         return "BPK"
+    if path in BRK_COLOR_PATHS:
+        return "BRK"
     return None
 
 
@@ -906,6 +969,12 @@ def clear_material_curves(action, fmt):
         if material_curve_format(curve.data_path) == fmt:
             action.fcurves.remove(curve)
             removed += 1
+    if removed and fmt == "BRK":
+        try:
+            from . import brk_preview
+            brk_preview.invalidate_curves()
+        except Exception:
+            pass
     return removed
 
 
@@ -942,8 +1011,11 @@ def _material_btp_slot_changed(self, context, slot):
             # middle of the evaluation; the frame handler swaps it once instead.
             return
         if not btp_preview.updates_suppressed():
-            btp_preview.auto_key(material, value, slot, context)
-            btp_preview.show_index(material, value, slot)
+            if auto_key_enabled(context):
+                btp_preview.auto_key(material, value, slot, context)
+                btp_preview.show_index(material, value, slot)
+            else:
+                btp_preview.set_track_value(material, value, slot)
     except Exception:
         pass
 
@@ -995,9 +1067,32 @@ def _material_bpk_color_changed(self, context):
             return
         if bpk_preview.updates_suppressed():
             return
-        bpk_preview.auto_key(material, tuple(self.bmd_bpk_color), context)
+        if auto_key_enabled(context):
+            bpk_preview.auto_key(material, tuple(self.bmd_bpk_color), context)
+        else:
+            bpk_preview.set_track_value(material, tuple(self.bmd_bpk_color))
     except Exception:
         pass
+
+
+def _make_brk_color_update(table, index):
+    """Mirror a native TEV color edit into the BRK preview."""
+    def update(self, context):
+        try:
+            from . import brk_preview
+            if brk_preview.updates_suppressed():
+                return
+            values = tuple(float(value) * 255.0 for value in getattr(
+                self, brk_color_path(table, index)))
+            if auto_key_enabled(context):
+                brk_preview.auto_key(
+                    self, "kColor" if table == "k" else "tevColor",
+                    index, values, context)
+            else:
+                brk_preview.set_track_value(self, table, index, values)
+        except Exception:
+            pass
+    return update
 
 
 def _material_render_mode_changed(self, context):
@@ -1017,6 +1112,37 @@ def _dithered_translucency_changed(self, context):
         pass
 
 
+def _brk_track_color_get(self):
+    """Display the current native TEV color of this track as an RGBA swatch."""
+    table, index = brk_track_item(self.brk_no)
+    material = self.id_data
+    try:
+        return tuple(float(value) for value in getattr(
+            material, brk_color_path(table, index)))
+    except Exception:
+        return (1.0, 1.0, 1.0, 1.0) if table == "k" else (0.0, 0.0, 0.0, 1.0)
+
+
+def _brk_track_color_set(self, value):
+    """Key the edited TEV color on the current frame of this track."""
+    table, index = brk_track_item(self.brk_no)
+    material = self.id_data
+    if material is None:
+        return
+    raw = tuple(max(0.0, min(255.0, float(component) * 255.0))
+                for component in value)
+    try:
+        from . import brk_preview
+        if auto_key_enabled(bpy.context):
+            brk_preview.auto_key(
+                material, "kColor" if table == "k" else "tevColor",
+                index, raw, bpy.context)
+        else:
+            brk_preview.set_track_value(material, table, index, raw)
+    except Exception:
+        pass
+
+
 class BMDMaterialTrack(PropertyGroup):
     """One animatable material field shown in the Material Animation box."""
     type: EnumProperty(name="Track", items=MATERIAL_TRACK_ITEMS, default="BTP",
@@ -1025,6 +1151,15 @@ class BMDMaterialTrack(PropertyGroup):
         name="Texture Slot", default=0, min=0, max=7,
         description="Material texture slot (texNo) this BTP track drives",
         update=_material_track_tex_no_changed, options=set())
+    brk_no: IntProperty(
+        name="TEV Color", default=0, min=0, max=BRK_TRACK_COUNT - 1,
+        description="TEV register/konst color this BRK track animates",
+        options=set())
+    color: FloatVectorProperty(
+        name="TEV Color", size=4, subtype="COLOR", min=0.0, max=1.0,
+        default=(0.0, 0.0, 0.0, 1.0),
+        description="Current TEV register/konst color",
+        get=_brk_track_color_get, set=_brk_track_color_set, options=set())
 
 
 def _shader_color_update(prop, kind, index):
@@ -1163,8 +1298,12 @@ def material_track_types(material):
         return []
 
 
-def ensure_material_track(material, track_type="BTP", tex_no=0):
-    """Add the material animation track unless that slot is already there."""
+def ensure_material_track(material, track_type="BTP", tex_no=0, brk_no=0):
+    """Add the material animation track unless that field is already there.
+
+    BTP tracks are keyed by texture slot.  BRK tracks are keyed by the 0..7
+    TEV color number (C0-C3, K0-K3).
+    """
     if material is None:
         return False
     try:
@@ -1172,7 +1311,12 @@ def ensure_material_track(material, track_type="BTP", tex_no=0):
     except Exception:
         return False
     tex_no = max(0, min(BTP_SLOT_COUNT - 1, int(tex_no)))
-    if track_type == "BTP":
+    number = max(0, min(BRK_TRACK_COUNT - 1, int(brk_no)))
+    if track_type == "BRK":
+        if any(track.type == "BRK" and int(track.brk_no) == number
+               for track in tracks):
+            return False
+    elif track_type == "BTP":
         if any(track.type == "BTP" and int(track.tex_no) == tex_no
                for track in tracks):
             return False
@@ -1181,15 +1325,16 @@ def ensure_material_track(material, track_type="BTP", tex_no=0):
     track = tracks.add()
     track.type = track_type
     track.tex_no = tex_no
+    track.brk_no = number if track_type == "BRK" else 0
     track["bmd_prev_tex_no"] = tex_no
     return True
 
 
 def _set_image_colorspace(image, name):
-    """Change an image's colour space without losing its pixels.
+    """Change an image's color space without losing its pixels.
 
     Blender regenerates a ``GENERATED`` image (which every imported texture is)
-    when its colour space changes, which throws the buffer away - so the pixels
+    when its color space changes, which throws the buffer away - so the pixels
     are kept in memory and written back.
     """
     try:
@@ -1220,7 +1365,7 @@ def _set_image_colorspace(image, name):
 
 
 def _sync_image_colorspace(image, fmt):
-    """Data formats (I4/I8/IA4/IA8) are sampled raw, colour formats as sRGB."""
+    """Data formats (I4/I8/IA4/IA8) are sampled raw, color formats as sRGB."""
     from .j3d import gx_texture as gx
     try:
         value = fmt if isinstance(fmt, int) else gx.NAME_TO_FORMAT.get(str(fmt))
@@ -2992,6 +3137,19 @@ def register_classes():
             name="Material Color", size=4, subtype="COLOR", min=0.0, max=1.0,
             default=(1.0, 1.0, 1.0, 1.0), description=BPK_TRACK_DESCRIPTION,
             update=_material_bpk_color_changed))
+    for _table in ("c", "k"):
+        _default = ((0.0, 0.0, 0.0, 1.0) if _table == "c"
+                    else (1.0, 1.0, 1.0, 1.0))
+        for _index in range(4):
+            _name = brk_color_path(_table, _index)
+            _register_type_property(
+                bpy.types.Material, _name,
+                FloatVectorProperty(
+                    name=_name, size=4, subtype="COLOR",
+                    default=_default,
+                    soft_min=-128.0, soft_max=128.0,
+                    description=BRK_TRACK_DESCRIPTION,
+                    update=_make_brk_color_update(_table, _index)))
     _register_type_property(
         bpy.types.Image, "bmd", PointerProperty(type=BMDImageProps))
     _register_type_property(
@@ -3029,6 +3187,8 @@ def unregister_classes():
         _remove_type_property(bpy.types.Object, name)
     _remove_type_property(bpy.types.Image, "bmd")
     _remove_type_property(bpy.types.Material, "bmd_bpk_color")
+    for _name in BRK_COLOR_PATHS:
+        _remove_type_property(bpy.types.Material, _name)
     _remove_type_property(bpy.types.Material, "bmd")
     _remove_type_property(bpy.types.Scene, "bmd_dithered_translucency")
 

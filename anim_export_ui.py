@@ -1,10 +1,10 @@
-"""Unified export dialog for J3D animations (``.bck``, ``.blk``, ``.btp``
-and ``.bpk``).
+"""Unified export dialog for J3D animations (``.bck``, ``.blk``, ``.btp``,
+``.bpk`` and ``.brk``).
 
 The dialog lists every mesh of the scene with the animations stored in its
-:mod:`animation_registry` registry.  BCK, BLK, BTP and BPK can be exported in one
-batch, optionally into ``bck`` / ``blk`` / ``btp`` sub-folders of an ``.arc``
-hierarchy.
+:mod:`animation_registry` registry.  BCK, BLK, BTP, BPK and BRK can be exported
+in one batch, optionally into ``bck`` / ``blk`` / ``btp`` / ``bpk`` / ``brk``
+sub-folders of an ``.arc`` hierarchy.
 """
 
 from __future__ import annotations
@@ -27,13 +27,16 @@ from . import blk_export
 from . import blender_common as bc
 from . import bls_export_ui
 from . import bpk_export
+from . import brk_export
 from . import btp_export
+from .j3d import brk as brk_data
 
 
 FORMAT_BCK = registry_data.FORMAT_BCK
 FORMAT_BLK = registry_data.FORMAT_BLK
 FORMAT_BTP = registry_data.FORMAT_BTP
 FORMAT_BPK = registry_data.FORMAT_BPK
+FORMAT_BRK = registry_data.FORMAT_BRK
 MAX_TREE_ROWS = 12
 MAX_KEY_ROWS = 8
 _SYNCING = False
@@ -78,7 +81,7 @@ def _mesh_has_format(mesh_obj, entry, fmt):
                    and registry_data._track_has_keys(track)
                    for track in entry.tracks)
 
-    if fmt in {FORMAT_BTP, FORMAT_BPK}:
+    if fmt in {FORMAT_BTP, FORMAT_BPK, FORMAT_BRK}:
         materials = {slot.material.name for slot in mesh_obj.material_slots
                      if slot.material is not None}
         return any(track.format == fmt and track.target in materials
@@ -104,6 +107,9 @@ def _visible_formats(settings, mesh_obj, entry):
 
     if settings.export_bpk and _mesh_has_format(mesh_obj, entry, FORMAT_BPK):
         formats.append(FORMAT_BPK)
+
+    if settings.export_brk and _mesh_has_format(mesh_obj, entry, FORMAT_BRK):
+        formats.append(FORMAT_BRK)
 
     return formats
 
@@ -353,7 +359,8 @@ def _convert_units_changed(self, context):
 class BMD_ANIM_ExportSettings(PropertyGroup):
     folder: StringProperty(
         name="Export Folder",
-        description="Folder that receives the exported .bck, .blk, .btp and .bpk files",
+        description="Folder that receives the exported .bck, .blk, .btp, .bpk "
+                    "and .brk files",
         subtype="DIR_PATH",
         default="",
         options=set(),
@@ -386,9 +393,17 @@ class BMD_ANIM_ExportSettings(PropertyGroup):
         update=_formats_changed,
         options=set(),
     )
+    export_brk: BoolProperty(
+        name="BRK",
+        description="Export TEV register and konst color animations",
+        default=True,
+        update=_formats_changed,
+        options=set(),
+    )
     arc_hierarchy: BoolProperty(
         name="Create .arc hierarchy",
-        description="Write animations into bck/, blk/, btp/ and bpk/ sub-folders",
+        description="Write animations into bck/, blk/, btp/, bpk/ and brk/ "
+                    "sub-folders",
         default=False,
         options=set(),
     )
@@ -403,6 +418,7 @@ class BMD_ANIM_ExportSettings(PropertyGroup):
     blk_available: BoolProperty(default=True, options=set())
     btp_available: BoolProperty(default=True, options=set())
     bpk_available: BoolProperty(default=True, options=set())
+    brk_available: BoolProperty(default=True, options=set())
     meshes: CollectionProperty(type=BMD_ANIM_ExportMeshItem)
     animations: CollectionProperty(type=BMD_ANIM_ExportAnimItem)
     tree_rows: CollectionProperty(type=BMD_ANIM_ExportTreeRow)
@@ -487,7 +503,7 @@ def scene_has_animations(context):
 
 
 def _populate(settings, context):
-    """Collect every mesh of the scene and its BCK/BLK/BTP/BPK animations."""
+    """Collect every mesh of the scene and its BCK/BLK/BTP/BPK/BRK animations."""
     global _SYNCING
 
     if settings is None:
@@ -508,6 +524,7 @@ def _populate(settings, context):
         has_blk = False
         has_btp = False
         has_bpk = False
+        has_brk = False
         meshes = sorted(
             (obj for obj in context.scene.objects if obj.type == "MESH"),
             key=lambda obj: obj.name.casefold())
@@ -528,11 +545,12 @@ def _populate(settings, context):
                 blk = _mesh_has_format(obj, entry, FORMAT_BLK)
                 btp = _mesh_has_format(obj, entry, FORMAT_BTP)
                 bpk = _mesh_has_format(obj, entry, FORMAT_BPK)
+                brk = _mesh_has_format(obj, entry, FORMAT_BRK)
 
-                if not (bck or blk or btp or bpk):
+                if not (bck or blk or btp or bpk or brk):
                     continue
 
-                rows.append((entry, bck, blk, btp, bpk))
+                rows.append((entry, bck, blk, btp, bpk, brk))
 
             if not rows:
                 continue
@@ -542,11 +560,12 @@ def _populate(settings, context):
             mesh_item.include = True
             mesh_item.expanded = True
 
-            for entry, bck, blk, btp, bpk in rows:
+            for entry, bck, blk, btp, bpk, brk in rows:
                 has_bck = has_bck or bck
                 has_blk = has_blk or blk
                 has_btp = has_btp or btp
                 has_bpk = has_bpk or bpk
+                has_brk = has_brk or brk
                 item = settings.animations.add()
                 item.mesh_name = obj.name
                 item.name = entry.name
@@ -559,9 +578,13 @@ def _populate(settings, context):
         settings.bck_available = has_bck
         settings.blk_available = has_blk
         settings.btp_available = has_btp
+        settings.bpk_available = has_bpk
+        settings.brk_available = has_brk
         settings.export_bck = has_bck
         settings.export_blk = has_blk
         settings.export_btp = has_btp
+        settings.export_bpk = has_bpk
+        settings.export_brk = has_brk
         _refresh_formats(settings)
         _rebuild_tree(settings)
 
@@ -819,10 +842,11 @@ def _export_all(context, settings, operator):
         return {"CANCELLED"}
 
     if not (settings.export_bck or settings.export_blk
-            or settings.export_btp or settings.export_bpk):
+            or settings.export_btp or settings.export_bpk
+            or settings.export_brk):
         operator.report(
             {"ERROR"},
-            "Select BCK, BLK, BTP, BPK or any combination")
+            "Select BCK, BLK, BTP, BPK, BRK or any combination")
         return {"CANCELLED"}
 
     selected_meshes = {mesh_item.name for mesh_item in settings.meshes
@@ -852,7 +876,8 @@ def _export_all(context, settings, operator):
             for fmt, enabled in ((FORMAT_BCK, settings.export_bck),
                                  (FORMAT_BLK, settings.export_blk),
                                  (FORMAT_BTP, settings.export_btp),
-                                 (FORMAT_BPK, settings.export_bpk)):
+                                 (FORMAT_BPK, settings.export_bpk),
+                                 (FORMAT_BRK, settings.export_brk)):
                 if enabled:
                     os.makedirs(
                         os.path.join(folder, fmt.lower()), exist_ok=True)
@@ -866,6 +891,7 @@ def _export_all(context, settings, operator):
     done_bck = set()
     done_btp = set()
     done_bpk = set()
+    done_brk = set()
     written = 0
     errors = []
 
@@ -1060,6 +1086,58 @@ def _export_all(context, settings, operator):
                             errors.append(
                                 f"{os.path.basename(path)}: {exc}")
 
+        if settings.export_brk:
+            brk_tracks = [
+                track for track in entry.tracks
+                if track.format == FORMAT_BRK
+                and registry_data._track_has_keys(track)
+            ]
+
+            if brk_tracks:
+                dedupe = (entry.name,
+                          tuple(sorted(track.target for track in brk_tracks)))
+
+                if dedupe not in done_brk:
+                    done_brk.add(dedupe)
+                    register_entries = []
+                    konst_entries = []
+                    loop_mode = entry.loop_mode
+                    start = int(entry.frame_start)
+                    end = max(start, int(entry.frame_end))
+                    local_end = end - start
+                    from . import brk_preview
+                    for track in brk_tracks:
+                        action = registry_data._track_action(track)
+                        if action is None:
+                            continue
+                        material = bpy.data.materials.get(track.target)
+                        base = (brk_preview.base_colors(material)
+                                if material is not None else {})
+                        name = (bc.material_export_name(material)
+                                if material is not None
+                                else bc.strip_blender_suffix(track.target))
+                        reg, kon = brk_export.entries_from_action(
+                            action, name, base, start, end)
+                        register_entries.extend(reg)
+                        konst_entries.extend(kon)
+
+                    if register_entries or konst_entries:
+                        path = _output_path(
+                            settings,
+                            registry_data.entry_display_name(entry), "brk")
+                        if not _claim_export_path(path, claimed_paths):
+                            skipped_paths.append(path)
+                            continue
+                        length = brk_data.header_length(local_end, loop_mode)
+                        try:
+                            brk_export.export_brk(
+                                path, register_entries, konst_entries,
+                                loop_mode, length, operator.report)
+                            written += 1
+                        except Exception as exc:
+                            errors.append(
+                                f"{os.path.basename(path)}: {exc}")
+
     if skipped_paths:
         names = ", ".join(os.path.basename(path)
                           for path in skipped_paths[:4])
@@ -1088,7 +1166,8 @@ def _export_all(context, settings, operator):
 class BMD_ANIM_OT_export(Operator):
     bl_idname = "export_anim.j3d"
     bl_label = "Export J3D Animations"
-    bl_description = ("Export the scene's BCK, BLK, BTP and BPK animations")
+    bl_description = ("Export the scene's BCK, BLK, BTP, BPK and BRK "
+                      "animations")
     bl_options = {"UNDO"}
 
     @classmethod
@@ -1143,8 +1222,8 @@ class BMD_ANIM_OT_export(Operator):
 
         row = layout.row(align=True)
         row.alignment = "LEFT"
-        # Six compact format cells: the four current formats plus room for two
-        # more without stretching across the whole dialog.
+        # Six compact format cells: the five current formats plus one blank
+        # cell so the row does not stretch across the whole dialog.
         formats = row.grid_flow(row_major=True, columns=6,
                                 even_columns=True, even_rows=False,
                                 align=True)
@@ -1152,11 +1231,12 @@ class BMD_ANIM_OT_export(Operator):
                 ("export_bck", "BCK", settings.bck_available),
                 ("export_blk", "BLK", settings.blk_available),
                 ("export_btp", "BTP", settings.btp_available),
-                ("export_bpk", "BPK", settings.bpk_available)):
+                ("export_bpk", "BPK", settings.bpk_available),
+                ("export_brk", "BRK", settings.brk_available)):
             cell = formats.row(align=True)
             cell.enabled = available
             cell.prop(settings, prop, text=label)
-        for _ in range(2):
+        for _ in range(1):
             formats.row(align=True).label(text="")
 
         layout.prop(settings, "arc_hierarchy")

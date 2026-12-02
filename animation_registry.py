@@ -34,17 +34,20 @@ FORMAT_BCK = "BCK"
 FORMAT_BLK = "BLK"
 FORMAT_BTP = "BTP"
 FORMAT_BPK = "BPK"
+FORMAT_BRK = "BRK"
 FORMAT_ICONS = {
     FORMAT_BCK: "ARMATURE_DATA",
     FORMAT_BLK: "SHAPEKEY_DATA",
     FORMAT_BTP: "RENDERLAYERS",
     FORMAT_BPK: "BRUSH_DATA",
+    FORMAT_BRK: "COLOR",
 }
 FORMAT_META_KEYS = {
     FORMAT_BCK: "j3d_owner",
     FORMAT_BLK: "j3d_mesh",
     FORMAT_BTP: "j3d_material",
     FORMAT_BPK: "j3d_material",
+    FORMAT_BRK: "j3d_material",
 }
 
 # Cached (entry signature -> column widths) for the animation list.
@@ -52,7 +55,7 @@ _COLUMN_WIDTHS = {}
 
 # Formats that animate material properties and therefore share one action per
 # material and clip.  New material formats are added here.
-MATERIAL_FORMATS = {FORMAT_BTP, FORMAT_BPK}
+MATERIAL_FORMATS = {FORMAT_BTP, FORMAT_BPK, FORMAT_BRK}
 
 # Blender ID names are limited to 63 bytes. Uniqueness is inserted before the
 # type suffix so it always stays last.
@@ -507,6 +510,16 @@ def _has_bpk_action(action):
         return False
 
 
+def _has_brk_action(action):
+    if action is None:
+        return False
+    try:
+        return any(bc.material_curve_format(curve.data_path) == FORMAT_BRK
+                   for curve in action.fcurves)
+    except Exception:
+        return False
+
+
 def entry_has_format(entry, fmt):
     if entry is None:
         return False
@@ -596,13 +609,16 @@ def _format_owners(owner):
             # BPK-only action would be mistaken for BTP and its track pruned.
             btp = _has_btp_action(action)
             bpk = _has_bpk_action(action)
-            if not (btp or bpk):
+            brk = _has_brk_action(action)
+            if not (btp or bpk or brk):
                 continue
             seen_materials.add(material.name)
             if btp:
                 yield FORMAT_BTP, material.name, material
             if bpk:
                 yield FORMAT_BPK, material.name, material
+            if brk:
+                yield FORMAT_BRK, material.name, material
 
 
 def _format_targets(owner):
@@ -625,7 +641,26 @@ def _assign_track(owner, track):
         _assign_action(action_owner, action.name)
 
 
-def _clear_track(owner, track):
+def _preview_has_hold(fmt, material):
+    """True when the material is keeping a manually edited value."""
+    if material is None:
+        return False
+    try:
+        if fmt == FORMAT_BTP:
+            from . import btp_preview
+            return btp_preview.has_hold(material)
+        if fmt == FORMAT_BPK:
+            from . import bpk_preview
+            return bpk_preview.has_hold(material)
+        if fmt == FORMAT_BRK:
+            from . import brk_preview
+            return brk_preview.has_hold(material)
+    except Exception:
+        pass
+    return False
+
+
+def _clear_track(owner, track, reset_preview=True, keep_action=False):
     action = _track_action(track)
 
     if action is None:
@@ -633,10 +668,13 @@ def _clear_track(owner, track):
 
     action_owner = _format_owner(track.format, track.target)
 
-    if action_owner is not None:
+    if action_owner is not None and not keep_action:
         _clear_action(action_owner, action.name)
 
-    if action_owner is not None and track.format == FORMAT_BTP:
+    if action_owner is None or not reset_preview:
+        return
+
+    if track.format == FORMAT_BTP:
         # The material keeps its last texture index when the action goes away;
         # fall back to the material's default (the keys are gone).
         try:
@@ -644,10 +682,16 @@ def _clear_track(owner, track):
             btp_preview.reset_material(action_owner)
         except Exception:
             pass
-    elif action_owner is not None and track.format == FORMAT_BPK:
+    elif track.format == FORMAT_BPK:
         try:
             from . import bpk_preview
             bpk_preview.reset_material(action_owner)
+        except Exception:
+            pass
+    elif track.format == FORMAT_BRK:
+        try:
+            from . import brk_preview
+            brk_preview.reset_material(action_owner)
         except Exception:
             pass
 
@@ -831,7 +875,22 @@ def _prune_tracks(entry, registry, owner=None, remove_actions=True):
             continue
 
         if owner is not None:
-            _clear_track(owner, track)
+            # Deleting the last key prunes the registry track; keep the
+            # manually edited value that is still being held on this frame.
+            material = _format_owner(track.format, track.target)
+            keep_preview = (action is not None
+                            and _preview_has_hold(track.format, material))
+            # BPK/BRK/BTP tracks of one material share a single action.
+            # Detaching it because one format lost its keys would also stop
+            # the formats that still have keys.
+            keep_action = (action is not None and any(
+                other_index != index
+                and other.target == track.target
+                and other.action_name == action.name
+                and _track_has_keys(other)
+                for other_index, other in enumerate(entry.tracks)))
+            _clear_track(owner, track, reset_preview=not keep_preview,
+                         keep_action=keep_action)
 
         entry.tracks.remove(index)
         changed = True
@@ -957,9 +1016,28 @@ def reset_to_rest(context, owner):
         for block in keys.key_blocks[1:]:
             block.value = 0.0
 
+    # Reset every material animation field that still has a track, even when
+    # neither the current nor the next clip animates that format.  Relying on
+    # the current action alone leaves manually edited values alive when the
+    # switch goes from one unkeyed clip to another.
+    targets = {}
     for fmt, _target, action_owner in _format_owners(owner):
-        if fmt not in MATERIAL_FORMATS:
-            continue
+        if fmt in MATERIAL_FORMATS:
+            targets[(fmt, action_owner.as_pointer())] = action_owner
+    for mesh in _owner_meshes(owner):
+        for slot in mesh.material_slots:
+            material = slot.material
+            if material is None:
+                continue
+            try:
+                tracks = material.bmd.tracks
+            except Exception:
+                continue
+            for track in tracks:
+                if track.type in MATERIAL_FORMATS:
+                    targets[(track.type, material.as_pointer())] = material
+
+    for (fmt, _pointer), action_owner in targets.items():
         animation_data = action_owner.animation_data
         if animation_data is not None:
             animation_data.action = None
@@ -967,6 +1045,9 @@ def reset_to_rest(context, owner):
             if fmt == FORMAT_BTP:
                 from . import btp_preview
                 btp_preview.reset_material(action_owner)
+            elif fmt == FORMAT_BRK:
+                from . import brk_preview
+                brk_preview.reset_material(action_owner)
             else:
                 from . import bpk_preview
                 bpk_preview.reset_material(action_owner)
@@ -990,6 +1071,12 @@ def activate_animation(context, owner, entry):
     if registry is not None:
         _prune_tracks(entry, registry, owner)
 
+    # Attach every action before preparing the preview: a preview built from
+    # the previous (or missing) action would miss constant colours until the
+    # next animated frame, which never comes for a single-key entry.
+    for track in entry.tracks:
+        _assign_track(owner, track)
+
     for track in entry.tracks:
         if track.format == FORMAT_BTP:
             try:
@@ -1011,16 +1098,24 @@ def activate_animation(context, owner, entry):
                     bpk_preview.prepare_material(material)
             except Exception:
                 pass
-        _assign_track(owner, track)
+        elif track.format == FORMAT_BRK:
+            try:
+                from . import brk_preview
+                material = bpy.data.materials.get(track.target)
+                if material is not None:
+                    brk_preview.prepare_material(material)
+            except Exception:
+                pass
 
     # The material track list mirrors every format animated by its actions.
     try:
-        from . import btp_preview, bpk_preview
+        from . import btp_preview, bpk_preview, brk_preview
         for mesh in _owner_meshes(owner):
             for slot in mesh.material_slots:
                 if slot.material is not None:
                     btp_preview.sync_material_track_fields(slot.material)
                     bpk_preview.sync_material_track_fields(slot.material)
+                    brk_preview.sync_material_track_fields(slot.material)
     except Exception:
         pass
 
@@ -1202,6 +1297,12 @@ def register_material_action(owner, material, action, name, fmt=FORMAT_BTP,
         try:
             from . import bpk_preview
             bpk_preview.prepare_material(material)
+        except Exception:
+            pass
+    elif fmt == FORMAT_BRK:
+        try:
+            from . import brk_preview
+            brk_preview.prepare_material(material)
         except Exception:
             pass
 
@@ -1715,7 +1816,17 @@ def _action_belongs_to(action, owner):
 
 def _action_range(action):
     start, end = action.frame_range
-    return int(math.floor(start)), int(math.ceil(end))
+    start = int(math.floor(start))
+    end = int(math.ceil(end))
+    # Imported actions store the last played frame; their F-curves may extend
+    # one frame further to keep the loop closing key outside the clip range.
+    stored = action.get("bmd_duration")
+    if stored is not None:
+        try:
+            end = int(stored)
+        except (TypeError, ValueError):
+            pass
+    return start, max(start, end)
 
 
 def _scan_entry_name(registry, action):
@@ -1843,6 +1954,11 @@ def scan_actions(context, owner, select=True):
                 btp_preview.set_step_interpolation(action)
                 if material is not None:
                     btp_preview.sync_material_track_fields(material)
+            elif fmt == FORMAT_BRK:
+                from . import brk_preview
+                if material is not None:
+                    brk_preview.prepare_material(material)
+                    brk_preview.sync_material_track_fields(material)
             else:
                 from . import bpk_preview
                 if material is not None:
@@ -2089,6 +2205,14 @@ def _attach_active_actions(entry, owner, registry):
                         bpk_preview.sync_material_track_fields(action_owner)
                 except Exception:
                     pass
+            elif fmt == FORMAT_BRK:
+                try:
+                    from . import brk_preview
+                    if action_owner is not None:
+                        brk_preview.prepare_material(action_owner)
+                        brk_preview.sync_material_track_fields(action_owner)
+                except Exception:
+                    pass
 
     return changed
 
@@ -2170,6 +2294,11 @@ def _schedule_sync():
 
 @bpy.app.handlers.persistent
 def _depsgraph_update_post(_scene, _depsgraph):
+    # Playback preview handlers rewrite node values every frame.  Recomputing
+    # the registry signature for those updates is wasted work: the frame
+    # handler already notices an active-owner switch while playing.
+    if bc.animation_playing():
+        return
     _schedule_sync()
 
 
@@ -2177,17 +2306,25 @@ def _depsgraph_update_post(_scene, _depsgraph):
 def _frame_change_post(_scene, _depsgraph=None):
     # Animation playback changes the frame without running the depsgraph update
     # handlers, so switching the active armature/mesh mid-playback was only
-    # noticed when the selection change happened to tag the depsgraph.  Checking
-    # the owner on every frame change makes the scene range follow the active
-    # model while playing as well.
+    # noticed when the selection change happened to tag the depsgraph.  Only
+    # schedule the sync when the active owner actually changed: the timer would
+    # otherwise recompute the whole action signature on every played frame.
+    owner = context_owner(bpy.context)
+    target = owner.as_pointer() if owner is not None else 0
+
+    if target == _LAST_TARGET:
+        return
+
     _schedule_sync()
 
 
 @bpy.app.handlers.persistent
 def _load_post_ensure_animations(*_args):
-    global _SYNC_SCHEDULED
+    global _SYNC_SCHEDULED, _LAST_SYNC, _LAST_TARGET
 
     _SYNC_SCHEDULED = False
+    _LAST_SYNC = None
+    _LAST_TARGET = None
 
     # Python handlers are dropped on file load unless persistent; re-attach
     # in case this module was registered by an older build or a reload.

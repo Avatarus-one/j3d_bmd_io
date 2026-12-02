@@ -26,6 +26,10 @@ _HANDLER = None
 _DEPSGRAPH_HANDLER = None
 _SUPPRESS = 0
 _UPDATING = False
+# Parsed ``bmd_btp_images`` per material: pointer -> (raw value, mapping).
+_MAPPING_CACHE = {}
+# Manually edited BTP values stay visible until the frame/clip changes.
+_HOLD = {}
 
 
 def begin_update():
@@ -54,6 +58,16 @@ def set_field(material, value, tex_no=0):
         pass
     finally:
         end_update()
+
+
+def set_track_value(material, value, tex_no=0):
+    """Apply a Texture Index edit without keys; keep it until frame/clip change."""
+    if material is None:
+        return
+    value = int(value)
+    hold_frame(material, bpy.context.scene.frame_current, tex_no, value)
+    set_field(material, value, tex_no)
+    show_index(material, value, tex_no)
 
 
 def default_index(material, tex_no=0):
@@ -206,6 +220,10 @@ def prepare_preview(material, owner, frames=None, tex_no=0):
     """
     if material is None or owner is None:
         return None
+    try:
+        _HOLD.pop(material.as_pointer(), None)
+    except Exception:
+        pass
     if material.node_tree is None:
         try:
             material.use_nodes = True
@@ -406,7 +424,119 @@ def _owner_for_material(material, context):
     return None
 
 
-def auto_key(material, value, tex_no=0, context=None):
+def keyed_at(material, tex_no, frame):
+    """True when this Texture Index has a key on *frame*."""
+    if material is None:
+        return False
+    animation_data = material.animation_data
+    action = animation_data.action if animation_data is not None else None
+    curve = _find_btp_curve(action, tex_no)
+    if curve is None:
+        return False
+    try:
+        return any(abs(float(point.co[0]) - float(frame)) < 0.5
+                   for point in curve.keyframe_points)
+    except (ReferenceError, RuntimeError):
+        return False
+
+
+def remove_key_at(material, tex_no, frame):
+    """Delete the Texture Index key on *frame*; return the removed count."""
+    if material is None:
+        return 0
+    animation_data = material.animation_data
+    action = animation_data.action if animation_data is not None else None
+    curve = _find_btp_curve(action, tex_no)
+    if curve is None:
+        return 0
+    removed = 0
+    for point in reversed(list(curve.keyframe_points)):
+        try:
+            if abs(float(point.co[0]) - float(frame)) < 0.5:
+                curve.keyframe_points.remove(point)
+                removed += 1
+        except (ReferenceError, RuntimeError):
+            continue
+    curve.update()
+    if removed and not len(curve.keyframe_points):
+        try:
+            action.fcurves.remove(curve)
+        except Exception:
+            pass
+    return removed
+
+
+def has_keys(material, tex_no):
+    """True when this Texture Index is animated in the current action."""
+    if material is None:
+        return False
+    animation_data = material.animation_data
+    action = animation_data.action if animation_data is not None else None
+    curve = _find_btp_curve(action, tex_no)
+    return bool(curve is not None and len(curve.keyframe_points))
+
+
+def hold_frame(material, frame, tex_no=None, value=None):
+    """Keep manually edited Texture Indices until the frame or clip changes."""
+    if material is None:
+        return
+    try:
+        pointer = material.as_pointer()
+        frame = int(frame)
+        state = _HOLD.get(pointer)
+        if state is None or state[0] != frame:
+            state = (frame, {})
+            _HOLD[pointer] = state
+        if tex_no is not None and value is not None:
+            state[1][int(tex_no)] = int(value)
+    except Exception:
+        pass
+
+
+def held_index(material, tex_no, frame=None):
+    """The manually edited Texture Index held on *frame*, or ``None``."""
+    if material is None:
+        return None
+    if frame is None:
+        frame = bpy.context.scene.frame_current
+    try:
+        state = _HOLD.get(material.as_pointer())
+        if state is None or int(state[0]) != int(frame):
+            return None
+        return state[1].get(int(tex_no))
+    except Exception:
+        return None
+
+
+def release_held_index(material, tex_no):
+    """Forget a held Texture Index once a real key takes over."""
+    if material is None:
+        return
+    try:
+        pointer = material.as_pointer()
+        state = _HOLD.get(pointer)
+        if state is not None:
+            state[1].pop(int(tex_no), None)
+            if not state[1]:
+                _HOLD.pop(pointer, None)
+    except Exception:
+        pass
+
+
+def has_hold(material, frame=None):
+    """True when an edited Texture Index is being kept on *frame*."""
+    if material is None:
+        return False
+    if frame is None:
+        frame = bpy.context.scene.frame_current
+    try:
+        state = _HOLD.get(material.as_pointer())
+        return bool(state and int(state[0]) == int(frame) and state[1])
+    except Exception:
+        return False
+
+
+def auto_key(material, value, tex_no=0, context=None, force=False):
     """Insert/update a BTP key at the current frame after a UI change."""
     if material is None or updates_suppressed():
         return
@@ -428,11 +558,14 @@ def auto_key(material, value, tex_no=0, context=None):
         fcurve = _find_btp_curve(action, tex_no)
         if fcurve is not None:
             current = _curve_index(fcurve, frame)
-            if current is not None and current == int(value):
+            if (not force and current is not None
+                    and current == int(value)):
+                release_held_index(material, tex_no)
                 return
 
     material.keyframe_insert(
         data_path=f"bmd.{bc.btp_index_prop(tex_no)}", frame=frame)
+    release_held_index(material, tex_no)
     animation_data = material.animation_data
     action = animation_data.action if animation_data is not None else None
     set_step_interpolation(action)
@@ -521,19 +654,56 @@ def refresh_owner_mapping(owner, frame=None):
     return changed
 
 
+def _images_mapping(material):
+    """Parsed ``bmd_btp_images`` mapping, cached until the stored value changes."""
+    raw = material.get(IMAGES_PROP)
+    if not raw:
+        return None
+    key = material.as_pointer()
+    cached = _MAPPING_CACHE.get(key)
+    if cached is not None and cached[0] == raw:
+        return cached[1]
+    try:
+        mapping = json.loads(raw)
+    except Exception:
+        return None
+    _MAPPING_CACHE[key] = (raw, mapping)
+    return mapping
+
+
+def _restore_held_index(material, values):
+    """Write held Texture Indices back after Blender re-evaluates the action."""
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return
+    for tex_no, value in values.items():
+        try:
+            current = int(getattr(bmd, bc.btp_index_prop(tex_no)))
+        except Exception:
+            continue
+        if current != int(value):
+            set_field(material, value, tex_no)
+        show_index(material, value, tex_no)
+
+
 def update_material(material, frame):
     global _UPDATING
     if material is None or material.node_tree is None or _UPDATING:
         return
+    pointer = material.as_pointer()
+    held = _HOLD.get(pointer)
+    if held is not None:
+        if int(held[0]) == int(frame):
+            # Blender's animation evaluation overwrote the animated property;
+            # put the edited indices back until the frame or clip changes.
+            _restore_held_index(material, held[1])
+            return
+        _HOLD.pop(pointer, None)
     slots = _material_btp_slots(material)
     if not slots:
         return
-    raw = material.get(IMAGES_PROP)
-    if not raw:
-        return
-    try:
-        mapping = json.loads(raw)
-    except Exception:
+    mapping = _images_mapping(material)
+    if not mapping:
         return
 
     animation_data = material.animation_data
@@ -579,7 +749,7 @@ def _frame_change(scene, _depsgraph=None):
         scene = bpy.context.scene
     frame = int(scene.frame_current)
     for material in bpy.data.materials:
-        if IMAGES_PROP in material:
+        if IMAGES_PROP in material or material.as_pointer() in _HOLD:
             update_material(material, frame)
 
 
@@ -587,15 +757,15 @@ def _frame_change(scene, _depsgraph=None):
 def _depsgraph_update(scene, _depsgraph=None):
     if updates_suppressed():
         return
-    screen = getattr(bpy.context, "screen", None)
-    if screen is not None and getattr(screen, "is_animation_playing", False):
+    if bc.animation_playing():
         # The frame handler updates the preview once per played frame.
         return
     if scene is None:
         scene = bpy.context.scene
     frame = int(scene.frame_current)
     for material in bpy.data.materials:
-        if IMAGES_PROP not in material:
+        held = material.as_pointer() in _HOLD
+        if IMAGES_PROP not in material and not held:
             continue
         animation_data = material.animation_data
         action = animation_data.action if animation_data is not None else None
@@ -607,6 +777,8 @@ def _depsgraph_update(scene, _depsgraph=None):
 
 def install():
     global _HANDLER, _DEPSGRAPH_HANDLER
+    _MAPPING_CACHE.clear()
+    _HOLD.clear()
     if _HANDLER is None:
         _HANDLER = _frame_change
     if _DEPSGRAPH_HANDLER is None:
@@ -620,6 +792,8 @@ def install():
 
 
 def uninstall():
+    _MAPPING_CACHE.clear()
+    _HOLD.clear()
     handlers = bpy.app.handlers.frame_change_post
     if _HANDLER in handlers:
         handlers.remove(_HANDLER)
@@ -631,6 +805,10 @@ def uninstall():
 def reset_material(material):
     if material is None or material.node_tree is None:
         return
+    try:
+        _HOLD.pop(material.as_pointer(), None)
+    except Exception:
+        pass
     raw = material.get(IMAGES_PROP)
     if not raw:
         return
@@ -928,3 +1106,4 @@ def sync_material_track_fields(material):
         if bc.ensure_material_track(material, "BTP", tex_no):
             added.append(tex_no)
     return added
+
