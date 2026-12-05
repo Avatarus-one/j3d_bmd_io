@@ -212,6 +212,21 @@ def _clamp_raw(value):
         return 0.0
 
 
+def _clamp_register(value, table):
+    """Clamp one animated TEV component like the game.
+
+    C registers keep their signed range; the TEV input conversion wraps them
+    when they feed an A/B/C operand.  K registers go through ``GXColor``, so
+    the engine clamps the interpolated value to 0..255 instead of wrapping it.
+    A negative K tangent (common in fast fades) must therefore preview as
+    black, not as a near-white wrapped byte.
+    """
+    value = _clamp_raw(value)
+    if table == "k":
+        value = max(0.0, min(255.0, value))
+    return value
+
+
 def base_colors(material):
     """Raw MAT3 colors for every register and konst entry."""
     defaults = {("c", index): (0.0, 0.0, 0.0, 255.0) for index in range(4)}
@@ -231,12 +246,12 @@ def base_colors(material):
 
 
 def _field(material, table, index):
-    return getattr(material, bc.brk_color_path(table, index))
+    return bc.brk_values(material, table, index)
 
 
-def _prop_color(raw):
+def _prop_color(raw, table=None):
     """Raw s16 TEV color -> native 0..1 material color."""
-    return tuple(_clamp_raw(value) / 255.0 for value in raw)
+    return tuple(_clamp_register(value, table) / 255.0 for value in raw)
 
 
 def _raw_color(values):
@@ -248,7 +263,7 @@ def set_field(material, table, index, raw):
     """Set one raw color property without inserting keys."""
     if material is None:
         return
-    values = _prop_color(raw)
+    values = _prop_color(raw, table)
     try:
         if tuple(float(value) for value in _field(material, table, index)) == values:
             return
@@ -256,7 +271,7 @@ def set_field(material, table, index, raw):
         pass
     begin_update()
     try:
-        setattr(material, bc.brk_color_path(table, index), values)
+        bc.set_brk_values(material, table, index, values)
     except Exception:
         pass
     finally:
@@ -324,6 +339,9 @@ def _apply_color(material, targets, table, index, raw,
     tree = material.node_tree
     if tree is None:
         return True
+    if table == "k":
+        # getTevKonstReg() clamps the interpolated value to GXColor 0..255.
+        raw = tuple(_clamp_register(value, table) for value in raw)
     valid = True
     for component in components:
         for name, wrap in targets.get((table, index, component), ()):
@@ -358,14 +376,12 @@ def show_color(material, table, index, raw):
 
 def _build_curves(action):
     curves = {}
-    paths = {bc.brk_color_path(table, index): (table, index)
-             for table, index in COLOR_ITEMS}
     try:
         fcurves = list(action.fcurves)
     except Exception:
         return curves
     for fcurve in fcurves:
-        item = paths.get(fcurve.data_path)
+        item = bc.brk_curve_item(fcurve.data_path)
         if item is not None and 0 <= fcurve.array_index < 4:
             curves.setdefault(item, {})[fcurve.array_index] = fcurve
     return curves
@@ -386,27 +402,6 @@ def _find_curves(action):
     curves = _build_curves(action)
     _CURVE_CACHE[key] = (count, curves)
     return curves
-
-
-def animated_items(action):
-    """``(table, index)`` colors with actual movement (more than one key)."""
-    result = set()
-    for item, channels in _find_curves(action).items():
-        try:
-            if any(len(curve.keyframe_points) > 1
-                   for curve in channels.values()):
-                result.add(item)
-        except (ReferenceError, RuntimeError):
-            continue
-    return result
-
-
-def animated_colours(material):
-    """Animated TEV colors across every action of *material*."""
-    result = set()
-    for action in _material_actions(material):
-        result.update(animated_items(action))
-    return result
 
 
 def present_colours(material):
@@ -448,9 +443,37 @@ def _evaluated_color(material, table, index, frame, base=None, curves=None):
     values = []
     for channel in range(4):
         curve = curves.get(channel)
-        values.append(_clamp_raw(curve.evaluate(frame) * 255.0)
+        values.append(_clamp_register(curve.evaluate(frame) * 255.0, table)
                       if curve is not None else float(fallback[channel]))
     return tuple(values)
+
+
+def current_color(material, table, index, frame=None):
+    """Exact raw color shown by a BRK track at *frame*.
+
+    Held edits win, then the animated curve, then the static MAT3 value.  This
+    keeps signed C values (and K bytes) visible even though the color swatch
+    can only show a wrapped 0..1 preview.
+    """
+    if material is None:
+        return (0.0, 0.0, 0.0, 255.0)
+    table = "k" if str(table).lower().startswith("k") else "c"
+    index = max(0, min(3, int(index)))
+    if frame is None:
+        frame = bpy.context.scene.frame_current
+    held = held_color(material, table, index, frame)
+    if held is not None:
+        return tuple(float(value) for value in held)
+    curves = _find_curves(_action_for(material)).get((table, index), {})
+    if curves:
+        return _evaluated_color(material, table, index, frame, curves=curves)
+    try:
+        return _raw_color(_field(material, table, index))
+    except Exception:
+        return base_colors(material).get(
+            (table, index),
+            (0.0, 0.0, 0.0, 255.0) if table == "c"
+            else (255.0, 255.0, 255.0, 255.0))
 
 
 def prepare_material(material):
@@ -469,17 +492,13 @@ def prepare_material(material):
 def _restore_held_colors(material, colors):
     """Write held colors back after Blender re-evaluates the action."""
     for (table, index), raw in colors.items():
-        path = bc.brk_color_path(table, index)
-        try:
-            current = getattr(material, path)
-        except Exception:
-            continue
-        target = _prop_color(raw)
+        current = bc.brk_values(material, table, index)
+        target = _prop_color(raw, table)
         if tuple(float(value) for value in current) == target:
             continue
         begin_update()
         try:
-            setattr(material, path, target)
+            bc.set_brk_values(material, table, index, target)
         except Exception:
             pass
         finally:
@@ -517,6 +536,13 @@ def update_material(material, frame, full=False):
     curves = _find_curves(action)
     if full:
         items = COLOR_ITEMS
+        stored_items = set(curves)
+        try:
+            stored_items.update(
+                bc.brk_track_item(int(track.brk_no))
+                for track in material.bmd.tracks if track.type == "BRK")
+        except Exception:
+            pass
     else:
         # Per-frame path: refresh only colors with more than one key.  A
         # constant color was written once by prepare/reset and never changes.
@@ -541,7 +567,7 @@ def update_material(material, frame, full=False):
             except Exception:
                 driver_paths = set()
         for item in COLOR_ITEMS:
-            path = bc.brk_color_path(*item)
+            path = bc.brk_curve_path(*item)
             if path in driver_paths and item not in items:
                 items.append(item)
         if not items:
@@ -561,7 +587,8 @@ def update_material(material, frame, full=False):
                 for channel in range(4):
                     curve = channel_curves.get(channel)
                     if curve is not None:
-                        values.append(_clamp_raw(curve.evaluate(frame) * 255.0))
+                        values.append(_clamp_register(
+                            curve.evaluate(frame) * 255.0, table))
                     else:
                         values.append(float(fallback[channel]))
             except (ReferenceError, RuntimeError):
@@ -590,7 +617,7 @@ def update_material(material, frame, full=False):
             if not full and _LAST_COLOR.get(cache_key) == (quantized, components):
                 # The displayed color did not change between these frames.
                 continue
-            if full:
+            if full and (table, index) in stored_items:
                 set_field(material, table, index, color)
             if not _apply_color(material, targets, table, index, color,
                                 components):
@@ -611,12 +638,11 @@ def set_track_value(material, table, index, raw):
         return
     # The edited value stays visible until the frame or the clip changes,
     # even though the color is animated at this frame.
-    values = tuple(_clamp_raw(value) for value in raw)
+    values = tuple(_clamp_register(value, table) for value in raw)
     hold_frame(material, bpy.context.scene.frame_current, table, index, values)
-    path = bc.brk_color_path(table, index)
     begin_update()
     try:
-        setattr(material, path, _prop_color(values))
+        bc.set_brk_values(material, table, index, _prop_color(values, table))
     except Exception:
         return
     finally:
@@ -719,7 +745,7 @@ def remove_key_at(material, table, index, frame):
     """Delete the TEV color key on *frame*; return the removed count."""
     if material is None:
         return 0
-    path = bc.brk_color_path(table, index)
+    path = bc.brk_curve_path(table, index)
     action = _action_for(material)
     if action is None:
         return 0
@@ -765,11 +791,11 @@ def auto_key(material, kind, index, raw, context=None):
     frame = int(scene.frame_current)
     material[ACTIVE_PROP] = 1
     _index_material(material)
-    path = bc.brk_color_path(table, index)
-    values = tuple(_clamp_raw(value) for value in raw)
+    path = bc.brk_curve_path(table, index)
+    values = tuple(_clamp_register(value, table) for value in raw)
     begin_update()
     try:
-        setattr(material, path, _prop_color(values))
+        bc.set_brk_values(material, table, index, _prop_color(values, table))
         for channel in range(4):
             material.keyframe_insert(data_path=path, index=channel,
                                      frame=frame)
@@ -882,7 +908,7 @@ def remove_color_keys(material, number):
     if material is None:
         return 0
     table, index = bc.brk_track_item(number)
-    path = bc.brk_color_path(table, index)
+    path = bc.brk_curve_path(table, index)
     removed = 0
     for action in _material_actions(material):
         try:
@@ -895,6 +921,7 @@ def remove_color_keys(material, number):
                 removed += 1
     invalidate_curves(material)
     reset_color(material, table, index)
+    bc.clear_brk_values(material, table, index)
     return removed
 
 
@@ -932,7 +959,7 @@ def reset_material(material):
     base = base_colors(material)
     for table, index in COLOR_ITEMS:
         show_color(material, table, index, base[(table, index)])
-        set_field(material, table, index, base[(table, index)])
+        bc.clear_brk_values(material, table, index)
     try:
         material.pop(ACTIVE_PROP, None)
     except Exception:
@@ -971,23 +998,6 @@ def strip_animation(material):
     return had
 
 
-def animated_labels(material):
-    """Short ``C1, K0`` list of the colors animated by the current action."""
-    if material is None:
-        return ""
-    labels = []
-    curves = _find_curves(_action_for(material))
-    if not curves:
-        for action in _material_actions(material):
-            curves = _find_curves(action)
-            if curves:
-                break
-    for table, index in COLOR_ITEMS:
-        if (table, index) in curves:
-            labels.append(f"{table.upper()}{index}")
-    return ", ".join(labels)
-
-
 def sync_material_track_fields(material):
     """Mirror every BRK color present in the actions into the track list."""
     if material is None:
@@ -1001,6 +1011,70 @@ def sync_material_track_fields(material):
     # The preview itself is enabled by the clip activation/import path; syncing
     # the fields must not re-enable it for a non-BRK clip.
     return added
+
+
+_UNDO_BUSY = False
+_UNDO_TIMER = False
+
+
+def _finish_undo():
+    """Resume the preview from a timer after undo/redo finished restoring."""
+    global _UNDO_BUSY, _UNDO_TIMER
+    _UNDO_TIMER = False
+    _UNDO_BUSY = False
+    try:
+        frame = int(bpy.context.scene.frame_current)
+        materials = list(_active_materials())
+    except Exception:
+        return None
+    for material in materials:
+        try:
+            update_material(material, frame, full=True)
+        except Exception:
+            pass
+    return None
+
+
+def _cancel_undo_timer():
+    global _UNDO_TIMER
+    try:
+        if bpy.app.timers.is_registered(_finish_undo):
+            bpy.app.timers.unregister(_finish_undo)
+    except Exception:
+        pass
+    _UNDO_TIMER = False
+
+
+@bpy.app.handlers.persistent
+def _undo_busy_pre(*_args):
+    """Stop writing TEV nodes while undo/redo is restoring the data."""
+    global _UNDO_BUSY, _INDEX_READY, _VISIBLE_READY
+    _cancel_undo_timer()
+    _UNDO_BUSY = True
+    _HOLD.clear()
+    _LAST_COLOR.clear()
+    # Actions/fcurves and node trees may have been replaced.  Drop every
+    # pointer-based cache so the post-undo refresh rebuilds it from the
+    # restored data instead of dereferencing freed RNA.
+    _CURVE_CACHE.clear()
+    _TARGET_CACHE.clear()
+    _ACTIVE_INDEX.clear()
+    _INDEX_READY = False
+    _VISIBLE_READY = False
+
+
+@bpy.app.handlers.persistent
+def _undo_finished(*_args):
+    global _UNDO_TIMER
+    if _UNDO_TIMER:
+        return
+    _UNDO_TIMER = True
+    try:
+        bpy.app.timers.register(_finish_undo, first_interval=0.3)
+    except Exception:
+        global _UNDO_BUSY
+        _UNDO_BUSY = False
+        _UNDO_TIMER = False
 
 
 def _restore_holds(frame):
@@ -1018,6 +1092,8 @@ def _restore_holds(frame):
 
 @bpy.app.handlers.persistent
 def _frame_change(scene, _depsgraph=None):
+    if _UNDO_BUSY:
+        return
     if scene is None:
         scene = bpy.context.scene
     frame = int(scene.frame_current)
@@ -1033,7 +1109,7 @@ def _frame_change(scene, _depsgraph=None):
 @bpy.app.handlers.persistent
 def _depsgraph_update(scene, _depsgraph=None):
     global _VISIBLE_READY
-    if updates_suppressed():
+    if _UNDO_BUSY or updates_suppressed():
         return
     if bc.animation_playing():
         # The frame handler updates the preview once per played frame.
@@ -1052,6 +1128,9 @@ def _depsgraph_update(scene, _depsgraph=None):
 
 def install():
     global _HANDLER, _DEPSGRAPH_HANDLER, _INDEX_READY, _VISIBLE_READY
+    global _UNDO_BUSY, _UNDO_TIMER
+    _UNDO_BUSY = False
+    _UNDO_TIMER = False
     _TARGET_CACHE.clear()
     _LAST_COLOR.clear()
     _HOLD.clear()
@@ -1065,10 +1144,20 @@ def install():
         bpy.app.handlers.depsgraph_update_post.append(_DEPSGRAPH_HANDLER)
     if _reset_index not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_reset_index)
+    for handlers in (bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        if _undo_busy_pre not in handlers:
+            handlers.append(_undo_busy_pre)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if _undo_finished not in handlers:
+            handlers.append(_undo_finished)
 
 
 def uninstall():
     global _HANDLER, _DEPSGRAPH_HANDLER, _INDEX_READY, _VISIBLE_READY
+    global _UNDO_BUSY, _UNDO_TIMER
+    _UNDO_BUSY = False
+    _UNDO_TIMER = False
+    _cancel_undo_timer()
     _TARGET_CACHE.clear()
     _LAST_COLOR.clear()
     _HOLD.clear()
@@ -1079,6 +1168,13 @@ def uninstall():
     _VISIBLE_READY = False
     if _reset_index in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_reset_index)
+    for handlers in (bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        if _undo_busy_pre in handlers:
+            handlers.remove(_undo_busy_pre)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if _undo_finished in handlers:
+            handlers.remove(_undo_finished)
+    _cancel_undo_timer()
     for handler, owner in ((_HANDLER, bpy.app.handlers.frame_change_post),
                            (_DEPSGRAPH_HANDLER,
                             bpy.app.handlers.depsgraph_update_post)):

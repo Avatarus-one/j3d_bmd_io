@@ -201,22 +201,11 @@ def is_kcl_object(obj):
 
 
 def is_bmd_material(mat):
-    """True when a material belongs to a BMD model (metadata or BMD nodes)."""
+    """True when a material carries the add-on's BMD metadata."""
     if mat is None:
         return False
-
-    if "bmd_material" in mat or "bmd_name" in mat:
-        return True
-
-    tree = mat.node_tree
-
-    if tree is not None:
-        for node in tree.nodes:
-            if (node.type == "TEX_IMAGE"
-                    and node.name.startswith("bmd_tex")):
-                return True
-
-    return False
+    return any(key in mat for key in (
+        "bmd_material", "bmd_name", "bmd_simple", "bmd_shader_active"))
 
 
 def is_bmd_image(image):
@@ -823,10 +812,12 @@ MAG_FILTER_ITEMS = [
 ]
 
 RENDER_ITEMS = [
-    ("AUTO", "Auto (keep imported)", "Keep imported material settings; derive them for new materials"),
-    (mat3.RENDER_OPAQUE, "Opaque", "No transparency"),
-    (mat3.RENDER_CUTOUT, "Cutout (alpha test)", "Pixels below the alpha reference are discarded"),
-    (mat3.RENDER_TRANSLUCENT, "Translucent (alpha blend)", "Alpha blended, no depth write"),
+    (mat3.RENDER_OPAQUE, "Opaque", "Writes color with no blending"),
+    (mat3.RENDER_CUTOUT, "Cutout", "Opaque blend with an alpha compare"),
+    (mat3.RENDER_TRANSLUCENT, "Translucent", "Standard source-alpha blending"),
+    (mat3.RENDER_ADDITIVE, "Additive", "Adds the source color to the framebuffer"),
+    (mat3.RENDER_SUBTRACT, "Subtract", "Subtracts the source color from the framebuffer"),
+    (mat3.RENDER_REPLACE, "Replace", "Replaces the framebuffer with the source color"),
 ]
 
 BTP_SLOT_COUNT = 8
@@ -836,23 +827,165 @@ BRK_TRACK_DESCRIPTION = "BRK animation: TEV register and konst colors"
 BRK_COLOR_PREFIX = "bmd_brk_"
 BRK_TRACK_LABELS = ("C0", "C1", "C2", "C3", "K0", "K1", "K2", "K3")
 BRK_TRACK_COUNT = len(BRK_TRACK_LABELS)
+BTK_NORMAL_MATRIX_COUNT = 10
+BTK_POST_MATRIX_COUNT = 20
+# Normal matrices occupy 0..9; post texture matrices use 10..29 so one native
+# property namespace and one track index space cover both tables.
+BTK_MATRIX_COUNT = BTK_NORMAL_MATRIX_COUNT + BTK_POST_MATRIX_COUNT
+BTK_TRACK_DESCRIPTION = "BTK animation: texture matrix SRT"
 
 MATERIAL_TRACK_ITEMS = [
     ("BTP", "Texture Index", ""),
     ("BPK", "Material Color", BPK_TRACK_DESCRIPTION),
     ("BRK", "TEV Colors", BRK_TRACK_DESCRIPTION),
+    ("BTK", "Texture Matrix", BTK_TRACK_DESCRIPTION),
 ]
 
 
+# One custom property per BTK matrix that actually has a track.  It stores
+# location.xy, rotation, scale.xy, center.xyz and the unused TTK1 W/U/V tracks:
+# [loc_x, loc_y, rotation, scale_x, scale_y,
+#  center_x, center_y, center_z, loc_w, rot_u, rot_v, scale_w]
+BTK_VALUE_SIZE = 12
+BTK_VALUE_DEFAULT = (0.0, 0.0, 0.0, 1.0, 1.0,
+                     0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0)
+BTK_VALUE_PARTS = {
+    "loc": (0, 2),
+    "rot": (2, 1),
+    "scale": (3, 2),
+    "center": (5, 3),
+    "locw": (8, 1),
+    "rotu": (9, 1),
+    "rotv": (10, 1),
+    "scalew": (11, 1),
+}
+def btk_value_key(index):
+    """Custom property holding one BTK matrix value vector."""
+    index = max(0, min(BTK_MATRIX_COUNT - 1, int(index)))
+    return f"bmd_btk_{index}"
+
+
+def btk_curve_path(index):
+    """F-curve / driver data path of one BTK value vector."""
+    return f'["{btk_value_key(index)}"]'
+
+
+def btk_curve_index(path):
+    """BTK matrix index of a value-vector curve path, or ``None``."""
+    if not isinstance(path, str):
+        return None
+    prefix = '["bmd_btk_'
+    if not path.startswith(prefix) or not path.endswith('"]'):
+        return None
+    try:
+        index = int(path[len(prefix):-2])
+    except ValueError:
+        return None
+    return index if 0 <= index < BTK_MATRIX_COUNT else None
+
+
+def btk_values(material, index):
+    """Current vector of one BTK matrix, without creating the property."""
+    values = list(BTK_VALUE_DEFAULT)
+    if material is None:
+        return values
+    raw = material.get(btk_value_key(index))
+    if raw is None:
+        return values
+    try:
+        stored = [float(value) for value in raw][:BTK_VALUE_SIZE]
+    except (TypeError, ValueError):
+        return values
+    values[:len(stored)] = stored
+    return values
+
+
+def set_btk_values(material, index, values):
+    """Store one BTK matrix vector; the property appears only for real tracks."""
+    if material is None:
+        return
+    result = list(BTK_VALUE_DEFAULT)
+    for slot, value in enumerate(list(values)[:BTK_VALUE_SIZE]):
+        try:
+            result[slot] = float(value)
+        except (TypeError, ValueError):
+            pass
+    material[btk_value_key(index)] = result
+
+
+def clear_btk_values(material, index):
+    if material is not None:
+        material.pop(btk_value_key(index), None)
+
+
+def btk_is_post(index):
+    """True for the 10..29 post-texture-matrix index range."""
+    return int(index) >= BTK_NORMAL_MATRIX_COUNT
+
+
+def btk_matrix_slot(index):
+    """MAT3 slot (0..9 normal, 0..19 post) for a track index."""
+    index = int(index)
+    return index - BTK_NORMAL_MATRIX_COUNT if btk_is_post(index) else index
+
+
 def brk_color_path(table, index):
-    """Animatable material property for one BRK register/konst color."""
+    """Custom property for one BRK register/konst color."""
     table = "k" if str(table).lower().startswith("k") else "c"
     index = max(0, min(3, int(index)))
     return f"{BRK_COLOR_PREFIX}{table}{index}"
 
 
-BRK_COLOR_PATHS = tuple(brk_color_path(table, index)
-                        for table in ("c", "k") for index in range(4))
+def brk_curve_path(table, index):
+    """F-curve / driver data path of one BRK color."""
+    return f'["{brk_color_path(table, index)}"]'
+
+
+def brk_curve_item(path):
+    """``(table, index)`` of a BRK color curve path, or ``None``."""
+    if not isinstance(path, str):
+        return None
+    prefix = '["bmd_brk_'
+    if not path.startswith(prefix) or not path.endswith('"]'):
+        return None
+    rest = path[len(prefix):-2]
+    if len(rest) != 2 or rest[0] not in ("c", "k") or not rest[1].isdigit():
+        return None
+    return rest[0], int(rest[1])
+
+
+def brk_values(material, table, index):
+    """Current BRK color, without creating its custom property."""
+    table = "k" if str(table).lower().startswith("k") else "c"
+    default = (1.0, 1.0, 1.0, 1.0) if table == "k" else (0.0, 0.0, 0.0, 1.0)
+    if material is None:
+        return default
+    raw = material.get(brk_color_path(table, index))
+    if raw is None:
+        return default
+    try:
+        values = [float(value) for value in raw][:4]
+    except (TypeError, ValueError):
+        return default
+    return tuple(values + [1.0] * (4 - len(values)))
+
+
+def set_brk_values(material, table, index, values):
+    """Store one BRK color; the property appears only for real tracks."""
+    if material is None:
+        return
+    result = [0.0, 0.0, 0.0, 1.0]
+    for slot, value in enumerate(list(values)[:4]):
+        try:
+            result[slot] = max(0.0, min(1.0, float(value)))
+        except (TypeError, ValueError):
+            pass
+    material[brk_color_path(table, index)] = result
+
+
+def clear_brk_values(material, table, index):
+    if material is not None:
+        material.pop(brk_color_path(table, index), None)
 
 
 def brk_track_item(number):
@@ -951,8 +1084,10 @@ def material_curve_format(path):
         return "BTP"
     if path == BPK_COLOR_PATH:
         return "BPK"
-    if path in BRK_COLOR_PATHS:
+    if brk_curve_item(path) is not None:
         return "BRK"
+    if btk_curve_index(path) is not None:
+        return "BTK"
     return None
 
 
@@ -978,16 +1113,70 @@ def clear_material_curves(action, fmt):
     return removed
 
 
-def format_action_prop(action, fmt, key, default=None):
-    """Per-format value stored on an action, with the old name as fallback."""
-    if action is None:
-        return default
-    value = None
-    if fmt:
-        value = action.get(f"{key}_{fmt.lower()}")
-    if value is None:
-        value = action.get(key, default)
-    return default if value is None else value
+def _fcurve_slope(fcurve, frame, step=0.5):
+    """Value-per-frame slope of an F-curve around *frame*."""
+    left = float(fcurve.evaluate(float(frame) - step))
+    right = float(fcurve.evaluate(float(frame) + step))
+    return (right - left) / (2.0 * step)
+
+
+def _fcurve_key_slope(point, other, use_left):
+    """Value-per-frame slope from a Bezier handle, with a neighbour fallback."""
+    handle = point.handle_left if use_left else point.handle_right
+    dx = float(handle[0] - point.co[0])
+    if abs(dx) > 1e-6:
+        return float(handle[1] - point.co[1]) / dx
+    if other is not None:
+        dx = float(other.co[0] - point.co[0])
+        if abs(dx) > 1e-6:
+            return float(other.co[1] - point.co[1]) / dx
+    return 0.0
+
+
+def export_curve_keys(fcurve, start, end=None):
+    """Keys of *fcurve* clipped to ``start..end`` with boundary keys.
+
+    Returns ``[(absolute_frame, value, tangent_in, tangent_out)]``.  When the
+    curve has keys outside the exported range, keys at the range boundaries
+    are sampled from the curve so its shape is preserved without exporting
+    the outside keys themselves.  A key exactly on a boundary keeps its own
+    Bezier tangents.
+    """
+    if fcurve is None:
+        return []
+    try:
+        points = sorted(fcurve.keyframe_points, key=lambda point: point.co[0])
+    except Exception:
+        return []
+    if not points:
+        return []
+    start = int(start)
+    if end is None:
+        limit = int(round(points[-1].co[0]))
+    else:
+        limit = int(end)
+    limit = max(start, limit)
+    times = [int(round(point.co[0])) for point in points]
+    has_outside = any(time < start or time > limit for time in times)
+    keys = {}
+    for index, point in enumerate(points):
+        absolute = times[index]
+        if absolute < start or absolute > limit:
+            continue
+        previous = points[index - 1] if index > 0 else None
+        following = points[index + 1] if index + 1 < len(points) else None
+        keys[absolute] = (
+            absolute,
+            float(point.co[1]),
+            _fcurve_key_slope(point, previous or following, True),
+            _fcurve_key_slope(point, following or previous, False))
+    if has_outside:
+        for frame in (start, limit):
+            if frame in keys:
+                continue
+            slope = _fcurve_slope(fcurve, frame)
+            keys[frame] = (frame, float(fcurve.evaluate(frame)), slope, slope)
+    return [keys[frame] for frame in sorted(keys)]
 
 
 def set_format_action_prop(action, fmt, key, value):
@@ -1075,50 +1264,107 @@ def _material_bpk_color_changed(self, context):
         pass
 
 
-def _make_brk_color_update(table, index):
-    """Mirror a native TEV color edit into the BRK preview."""
-    def update(self, context):
-        try:
-            from . import brk_preview
-            if brk_preview.updates_suppressed():
-                return
-            values = tuple(float(value) * 255.0 for value in getattr(
-                self, brk_color_path(table, index)))
-            if auto_key_enabled(context):
-                brk_preview.auto_key(
-                    self, "kColor" if table == "k" else "tevColor",
-                    index, values, context)
-            else:
-                brk_preview.set_track_value(self, table, index, values)
-        except Exception:
-            pass
-    return update
-
-
-def _material_render_mode_changed(self, context):
+def _material_blend_changed(self, context):
     try:
         from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        blender_mat.write_blend_props(self.id_data)
         blender_mat.sync_shading(self.id_data)
     except Exception:
         pass
 
 
-def _dithered_translucency_changed(self, context):
+def _material_alpha_compare_changed(self, context):
     try:
         from . import blender_mat
-        blender_mat.apply_dithered_translucency(
-            bool(self.bmd_dithered_translucency))
+        blender_mat.write_alpha_compare_props(self.id_data)
+        blender_mat.sync_shading(self.id_data)
     except Exception:
         pass
 
 
+def _material_alpha_ref_changed(self, context, index):
+    try:
+        from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        blender_mat.write_alpha_compare_props(self.id_data)
+        if not blender_mat.update_alpha_compare_ref(self.id_data, index):
+            blender_mat.sync_shading(self.id_data)
+    except Exception:
+        pass
+
+
+def _material_alpha_ref0_changed(self, context):
+    _material_alpha_ref_changed(self, context, 0)
+
+
+def _material_alpha_ref1_changed(self, context):
+    _material_alpha_ref_changed(self, context, 1)
+
+
+def _material_frontface_culling_changed(self, context):
+    try:
+        from . import blender_mat
+        blender_mat.sync_frontface_culling(self.id_data)
+    except Exception:
+        pass
+
+
+def _material_depth_changed(self, context):
+    try:
+        from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        blender_mat.write_depth_props(self.id_data)
+    except Exception:
+        pass
+
+
+def _material_dither_changed(self, context):
+    try:
+        from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        blender_mat.write_dither_props(self.id_data)
+        blender_mat.apply_material_dither(self.id_data)
+    except Exception:
+        pass
+
+
+def _brk_display_color(raw, table):
+    """Engine-visible 0..1 preview of raw BRK components.
+
+    C registers wrap negative components to their low byte and clamp values
+    above 255; K registers are plain GXColor bytes.  The color widget uses
+    this local range, not the raw s16 value.
+    """
+    values = []
+    for value in list(raw)[:4]:
+        try:
+            component = int(round(float(value)))
+        except (TypeError, ValueError):
+            component = 0
+        if table == "k":
+            component = max(0, min(255, component))
+        else:
+            if component < 0:
+                component &= 0xFF
+            component = max(0, min(255, component))
+        values.append(component / 255.0)
+    values += [1.0] * (4 - len(values))
+    return tuple(values)
+
+
 def _brk_track_color_get(self):
-    """Display the current native TEV color of this track as an RGBA swatch."""
+    """Display the current TEV color of this track as an RGBA swatch."""
     table, index = brk_track_item(self.brk_no)
     material = self.id_data
     try:
-        return tuple(float(value) for value in getattr(
-            material, brk_color_path(table, index)))
+        from . import brk_preview
+        raw = brk_preview.current_color(material, table, index)
+        return _brk_display_color(raw, table)
     except Exception:
         return (1.0, 1.0, 1.0, 1.0) if table == "k" else (0.0, 0.0, 0.0, 1.0)
 
@@ -1129,10 +1375,31 @@ def _brk_track_color_set(self, value):
     material = self.id_data
     if material is None:
         return
-    raw = tuple(max(0.0, min(255.0, float(component) * 255.0))
-                for component in value)
+    incoming = list(value)[:4]
+    incoming += [1.0] * (4 - len(incoming))
     try:
         from . import brk_preview
+        old_raw = brk_preview.current_color(material, table, index)
+        old_display = _brk_display_color(old_raw, table)
+        # The widget operates on the 8-bit preview.  Quantize the requested
+        # color to that same grid and ignore a no-op step; otherwise a drag
+        # of the Value slider alternates between two neighbouring bytes.
+        target = tuple(
+            round(max(0.0, min(1.0, float(incoming[channel]))) * 255.0) / 255.0
+            for channel in range(4))
+        if all(abs(target[channel] - old_display[channel]) < 1e-9
+               for channel in range(4)):
+            return
+        # Move the raw value by the same amount the widget moved inside its
+        # local preview range.  This keeps a signed C component in its own
+        # band: -130 shown as 0.494 becomes -103 when the widget is moved to
+        # 0.6, instead of being reset to 0..255.
+        raw = tuple(float(old_raw[channel])
+                    + (target[channel] - old_display[channel]) * 255.0
+                    for channel in range(4))
+        if table == "k":
+            # Konst colors go through GXColor, so the engine clamps them.
+            raw = tuple(max(0.0, min(255.0, component)) for component in raw)
         if auto_key_enabled(bpy.context):
             brk_preview.auto_key(
                 material, "kColor" if table == "k" else "tevColor",
@@ -1141,6 +1408,47 @@ def _brk_track_color_set(self, value):
             brk_preview.set_track_value(material, table, index, raw)
     except Exception:
         pass
+
+
+def _btk_track_value(track, part):
+    offset, count = BTK_VALUE_PARTS[part]
+    values = btk_values(track.id_data, track.btk_no)
+    if count == 1:
+        return float(values[offset])
+    return tuple(values[offset:offset + count])
+
+
+def _btk_track_get(part):
+    def get(self):
+        return _btk_track_value(self, part)
+    return get
+
+
+def _btk_track_set(part):
+    def set(self, value):
+        material = self.id_data
+        index = int(self.btk_no)
+        offset, count = BTK_VALUE_PARTS[part]
+        values = btk_values(material, index)
+        if count == 1:
+            values[offset] = float(value)
+        else:
+            values[offset:offset + count] = [float(item) for item in value]
+        set_btk_values(material, index, values)
+        try:
+            from . import btk_preview
+            if btk_preview.updates_suppressed():
+                return
+            current = btk_preview.current_values(material, index)
+            if part == "center":
+                btk_preview.refresh(material, index, current)
+            elif auto_key_enabled(bpy.context):
+                btk_preview.auto_key(material, index, current, bpy.context)
+            else:
+                btk_preview.set_track_value(material, index, current)
+        except Exception:
+            pass
+    return set
 
 
 class BMDMaterialTrack(PropertyGroup):
@@ -1155,17 +1463,40 @@ class BMDMaterialTrack(PropertyGroup):
         name="TEV Color", default=0, min=0, max=BRK_TRACK_COUNT - 1,
         description="TEV register/konst color this BRK track animates",
         options=set())
+    btk_no: IntProperty(
+        name="Texture Matrix", default=0, min=0, max=BTK_MATRIX_COUNT - 1,
+        description="Texture matrix this BTK track animates",
+        options=set())
+    location: FloatVectorProperty(
+        name="Location", size=2, soft_min=-10.0, soft_max=10.0,
+        get=_btk_track_get("loc"), set=_btk_track_set("loc"),
+        description=BTK_TRACK_DESCRIPTION, options=set())
+    rotation: FloatProperty(
+        name="Rotation", subtype="ANGLE",
+        soft_min=math.radians(-180.0), soft_max=math.radians(180.0),
+        get=_btk_track_get("rot"), set=_btk_track_set("rot"),
+        description=BTK_TRACK_DESCRIPTION, options=set())
+    scale: FloatVectorProperty(
+        name="Scale", size=2, soft_min=-10.0, soft_max=10.0,
+        get=_btk_track_get("scale"), set=_btk_track_set("scale"),
+        description=BTK_TRACK_DESCRIPTION, options=set())
+    center: FloatVectorProperty(
+        name="Center", size=3, soft_min=-10.0, soft_max=10.0,
+        get=_btk_track_get("center"), set=_btk_track_set("center"),
+        description="Texture-space pivot of this matrix", options=set())
     color: FloatVectorProperty(
-        name="TEV Color", size=4, subtype="COLOR", min=0.0, max=1.0,
+        name="TEV Color", size=4, subtype="COLOR",
+        min=0.0, max=1.0,
         default=(0.0, 0.0, 0.0, 1.0),
-        description="Current TEV register/konst color",
+        description=("Current TEV register/konst color; C registers may hold "
+                     "signed s10 values, use the Raw button for exact entry"),
         get=_brk_track_color_get, set=_brk_track_color_set, options=set())
 
 
 def _shader_color_update(prop, kind, index):
     def update(self, context):
         from . import blender_mat
-        blender_mat.write_shader_color(
+        blender_mat.write_shader_color_local(
             self.id_data, kind, index, getattr(self, prop))
     return update
 
@@ -1184,8 +1515,122 @@ def _shader_matrix_part_update(part):
     return update
 
 
+TEX_EFFECT_ITEMS = [
+    ("0", "None",
+     "No effect. Uses only the texture matrix."),
+    ("1", "Env Map (Basic)",
+     "Basic environment map. Uses the view direction; the effect matrix is ignored."),
+    ("2", "Proj Map (Basic)",
+     "Basic projection. Uses the effect matrix on model positions."),
+    ("3", "ViewProj Map (Basic)",
+     "Basic projection. Uses the effect matrix on camera-space positions."),
+    ("4", "Effect 4",
+     "Unknown effect. Uses the effect matrix without model or camera transform."),
+    ("5", "Effect 5",
+     "Unknown effect. Uses the effect matrix with model rotation only."),
+    ("6", "Env Map (Old)",
+     "Older environment map. Uses the view direction and texture matrix."),
+    ("7", "Env Map",
+     "Environment map. Uses the view direction and texture matrix."),
+    ("8", "Proj Map",
+     "Projects world positions with the effect matrix."),
+    ("9", "ViewProj Map",
+     "Projects camera-space positions with the effect matrix."),
+    ("10", "Env Map Old (Effect Mtx)",
+     "Older environment map combined with the effect matrix."),
+    ("11", "Env Map (Effect Mtx)",
+     "Environment map combined with the effect matrix."),
+]
+TEX_PROJECTION_ITEMS = [
+    ("0", "Matrix 3x4", ""),
+    ("1", "Matrix 2x4", ""),
+]
+ALPHA_COMPARE_ITEMS = [
+    ("0", "Never", "Alpha compare is always false."),
+    ("1", "Less", "Alpha < reference."),
+    ("2", "Equal", "Alpha == reference."),
+    ("3", "Less Equal", "Alpha <= reference."),
+    ("4", "Greater", "Alpha > reference."),
+    ("5", "Not Equal", "Alpha != reference."),
+    ("6", "Greater Equal", "Alpha >= reference."),
+    ("7", "Always", "Alpha compare is always true."),
+]
+DEPTH_FUNC_ITEMS = [
+    ("0", "Never", "Depth test never passes."),
+    ("1", "Less", "Pass when the fragment is nearer."),
+    ("2", "Equal", "Pass when the depth is equal."),
+    ("3", "Less Equal", "Pass when the fragment is nearer or equal."),
+    ("4", "Greater", "Pass when the fragment is farther."),
+    ("5", "Not Equal", "Pass when the depth is different."),
+    ("6", "Greater Equal", "Pass when the fragment is farther or equal."),
+    ("7", "Always", "Depth test always passes."),
+]
+ALPHA_OP_ITEMS = [
+    ("0", "AND", "Both comparisons must pass."),
+    ("1", "OR", "Either comparison may pass."),
+    ("2", "XOR", "Exactly one comparison must pass."),
+    ("3", "XNOR", "Both comparisons must have the same result."),
+]
+BLEND_MODE_ITEMS = [
+    ("0", "None", "No blending"),
+    ("1", "Blend", "Standard framebuffer blending"),
+    ("2", "Logic", "Logical color operation"),
+    ("3", "Subtract", "Framebuffer minus source"),
+    ("4", "Maximum", "Larger of source and destination"),
+    ("5", "Minimum", "Smaller of source and destination"),
+]
+BLEND_FACTOR_ITEMS = [
+    ("0", "Zero", "Zero"),
+    ("1", "One", "One"),
+    ("2", "Source Color", "Source color"),
+    ("3", "Inverse Source Color", "One minus source color"),
+    ("4", "Source Alpha", "Source alpha"),
+    ("5", "Inverse Source Alpha", "One minus source alpha"),
+    ("6", "Destination Alpha", "Destination alpha"),
+    ("7", "Inverse Destination Alpha", "One minus destination alpha"),
+]
+BLEND_LOGIC_ITEMS = [
+    ("0", "Clear", "Clear"),
+    ("1", "And", "Source AND destination"),
+    ("2", "And Reverse", "Source AND NOT destination"),
+    ("3", "Copy", "Copy source"),
+    ("4", "And Inverted", "NOT source AND destination"),
+    ("5", "No Operation", "No operation"),
+    ("6", "Exclusive Or", "Source XOR destination"),
+    ("7", "Or", "Source OR destination"),
+    ("8", "Nor", "NOT (source OR destination)"),
+    ("9", "Equivalent", "NOT (source XOR destination)"),
+    ("10", "Invert", "NOT destination"),
+    ("11", "Or Reverse", "Source OR NOT destination"),
+    ("12", "Or Inverted", "NOT source OR destination"),
+    ("13", "Nand", "NOT (source AND destination)"),
+    ("14", "Set", "Set"),
+]
+
+
+def tex_effect_used_rows(effect):
+    """Rows of the effect matrix read by a TexEffect (2 or 3)."""
+    try:
+        effect = int(effect)
+    except (TypeError, ValueError):
+        return 2
+    # Projection effects consume the generated XYZ coordinates; ordinary
+    # UV/EnvMap effects only use XY.
+    return 3 if effect in (2, 3, 4, 5, 8, 9, 10, 11) else 2
+
+
+def tex_effect_uses_matrix(effect):
+    """False for effects whose calculation ignores ProjectionMatrix."""
+    # 1 (EnvMap Basic) uses J3DGetTextureMtxOld and ignores the stored
+    # effect matrix, just like 0, 6 and 7.
+    try:
+        return int(effect) not in (0, 1, 6, 7)
+    except (TypeError, ValueError):
+        return True
+
+
 class BMDShaderMatrix(PropertyGroup):
-    """Mapping-style Location / Rotation / Scale of one texture matrix."""
+    """Mapping-style Location / Rotation / Scale plus constant Center."""
 
     matrix_index: IntProperty(default=0, options=set())
     location: FloatVectorProperty(
@@ -1200,6 +1645,31 @@ class BMDShaderMatrix(PropertyGroup):
         name="Scale", size=2, default=(1.0, 1.0),
         soft_min=-10.0, soft_max=10.0,
         update=_shader_matrix_part_update("scale"), options=set())
+    center: FloatVectorProperty(
+        name="Center", size=3, default=(0.5, 0.5, 0.5),
+        soft_min=-10.0, soft_max=10.0,
+        description="Texture-space pivot of this matrix",
+        update=_shader_matrix_part_update("center"), options=set())
+    projection: EnumProperty(
+        name="Projection", items=TEX_PROJECTION_ITEMS, default="1",
+        description="GX texture-matrix type",
+        update=_shader_matrix_part_update("projection"), options=set())
+    effect: EnumProperty(
+        name="Effect", items=TEX_EFFECT_ITEMS, default="0",
+        description="GX texture-matrix effect (TexEffect)",
+        update=_shader_matrix_part_update("effect"), options=set())
+    maya: BoolProperty(
+        name="Maya SRT", default=False,
+        description="Use the Maya SRT calculation instead of Softimage",
+        update=_shader_matrix_part_update("maya"), options=set())
+    matrix: FloatVectorProperty(
+        name="Effect Matrix", size=16,
+        default=(1.0, 0.0, 0.0, 0.0,
+                 0.0, 1.0, 0.0, 0.0,
+                 0.0, 0.0, 1.0, 0.0,
+                 0.0, 0.0, 0.0, 1.0),
+        description="Effect/projection matrix used by projection texGen effects",
+        update=_shader_matrix_part_update("matrix"), options=set())
 
 
 class BMDShaderParams(PropertyGroup):
@@ -1248,18 +1718,89 @@ class BMDShaderParams(PropertyGroup):
     tex7: PointerProperty(type=BMDShaderMatrix)
     tex8: PointerProperty(type=BMDShaderMatrix)
     tex9: PointerProperty(type=BMDShaderMatrix)
+    tex10: PointerProperty(type=BMDShaderMatrix)
+    tex11: PointerProperty(type=BMDShaderMatrix)
+    tex12: PointerProperty(type=BMDShaderMatrix)
+    tex13: PointerProperty(type=BMDShaderMatrix)
+    tex14: PointerProperty(type=BMDShaderMatrix)
+    tex15: PointerProperty(type=BMDShaderMatrix)
+    tex16: PointerProperty(type=BMDShaderMatrix)
+    tex17: PointerProperty(type=BMDShaderMatrix)
+    tex18: PointerProperty(type=BMDShaderMatrix)
+    tex19: PointerProperty(type=BMDShaderMatrix)
+    tex20: PointerProperty(type=BMDShaderMatrix)
+    tex21: PointerProperty(type=BMDShaderMatrix)
+    tex22: PointerProperty(type=BMDShaderMatrix)
+    tex23: PointerProperty(type=BMDShaderMatrix)
+    tex24: PointerProperty(type=BMDShaderMatrix)
+    tex25: PointerProperty(type=BMDShaderMatrix)
+    tex26: PointerProperty(type=BMDShaderMatrix)
+    tex27: PointerProperty(type=BMDShaderMatrix)
+    tex28: PointerProperty(type=BMDShaderMatrix)
+    tex29: PointerProperty(type=BMDShaderMatrix)
 
 
 class BMDMaterialProps(PropertyGroup):
-    render_mode: EnumProperty(name="Render Mode", items=RENDER_ITEMS, default="AUTO",
-                              description="How the game renders this material",
-                              update=_material_render_mode_changed,
-                              options=set())
-    alpha_ref: IntProperty(name="Alpha Reference", default=128, min=0, max=255,
-                           description="Alpha test threshold for the Cutout "
-                                       "and Translucent modes",
-                           update=_material_render_mode_changed,
+    alpha_ref: IntProperty(name="Alpha Ref 1", default=128, min=0, max=255,
+                           description="First GX alpha compare reference",
+                           update=_material_alpha_ref0_changed,
                            options=set())
+    alpha_ref2: IntProperty(name="Alpha Ref 2", default=0, min=0, max=255,
+                            description="Second GX alpha compare reference",
+                            update=_material_alpha_ref1_changed,
+                            options=set())
+    alpha_compare_0: EnumProperty(
+        name="Compare 1", items=ALPHA_COMPARE_ITEMS, default="7",
+        description="First GX alpha comparison",
+        update=_material_alpha_compare_changed, options=set())
+    alpha_compare_1: EnumProperty(
+        name="Compare 2", items=ALPHA_COMPARE_ITEMS, default="7",
+        description="Second GX alpha comparison",
+        update=_material_alpha_compare_changed, options=set())
+    alpha_op: EnumProperty(
+        name="Operation", items=ALPHA_OP_ITEMS, default="0",
+        description="How the two GX alpha comparisons are combined",
+        update=_material_alpha_compare_changed, options=set())
+    blend_mode: EnumProperty(
+        name="Blend Mode", items=BLEND_MODE_ITEMS, default="0",
+        description="GX blend equation",
+        update=_material_blend_changed, options=set())
+    blend_src_factor: EnumProperty(
+        name="Source Factor", items=BLEND_FACTOR_ITEMS, default="1",
+        description="Source blend factor",
+        update=_material_blend_changed, options=set())
+    blend_dst_factor: EnumProperty(
+        name="Destination Factor", items=BLEND_FACTOR_ITEMS, default="0",
+        description="Destination blend factor",
+        update=_material_blend_changed, options=set())
+    blend_logic_op: EnumProperty(
+        name="Logic Operation", items=BLEND_LOGIC_ITEMS, default="3",
+        description="Logic operation used by the Logic blend mode",
+        update=_material_blend_changed, options=set())
+    depth_test: BoolProperty(
+        name="Depth Test", default=True,
+        description="Enable the GX depth test",
+        update=_material_depth_changed, options=set())
+    depth_func: EnumProperty(
+        name="Depth Function", items=DEPTH_FUNC_ITEMS, default="3",
+        description="GX depth comparison function",
+        update=_material_depth_changed, options=set())
+    depth_write: BoolProperty(
+        name="Depth Write", default=True,
+        description="Write the fragment depth to the depth buffer",
+        update=_material_depth_changed, options=set())
+    z_comp_loc: BoolProperty(
+        name="Depth Compare", default=True,
+        description="Perform the depth comparison before texture mapping",
+        update=_material_depth_changed, options=set())
+    dither: BoolProperty(
+        name="Dither", default=True,
+        description="GX color dithering",
+        update=_material_dither_changed, options=set())
+    frontface_culling: BoolProperty(
+        name="Frontface Culling", default=False,
+        description="Hide front-facing polygons",
+        update=_material_frontface_culling_changed, options=set())
     btp_texture_index: IntProperty(
         name="Texture Index", default=0, min=0, max=65535,
         update=_material_btp_index_changed)
@@ -1288,17 +1829,8 @@ class BMDMaterialProps(PropertyGroup):
     shader_params: PointerProperty(type=BMDShaderParams)
 
 
-def material_track_types(material):
-    """Track types already added to the material's Material Animation box."""
-    if material is None:
-        return []
-    try:
-        return [track.type for track in material.bmd.tracks]
-    except Exception:
-        return []
-
-
-def ensure_material_track(material, track_type="BTP", tex_no=0, brk_no=0):
+def ensure_material_track(material, track_type="BTP", tex_no=0, brk_no=0,
+                          btk_no=0):
     """Add the material animation track unless that field is already there.
 
     BTP tracks are keyed by texture slot.  BRK tracks are keyed by the 0..7
@@ -1312,6 +1844,7 @@ def ensure_material_track(material, track_type="BTP", tex_no=0, brk_no=0):
         return False
     tex_no = max(0, min(BTP_SLOT_COUNT - 1, int(tex_no)))
     number = max(0, min(BRK_TRACK_COUNT - 1, int(brk_no)))
+    matrix = max(0, min(BTK_MATRIX_COUNT - 1, int(btk_no)))
     if track_type == "BRK":
         if any(track.type == "BRK" and int(track.brk_no) == number
                for track in tracks):
@@ -1320,12 +1853,17 @@ def ensure_material_track(material, track_type="BTP", tex_no=0, brk_no=0):
         if any(track.type == "BTP" and int(track.tex_no) == tex_no
                for track in tracks):
             return False
+    elif track_type == "BTK":
+        if any(track.type == "BTK" and int(track.btk_no) == matrix
+               for track in tracks):
+            return False
     elif any(track.type == track_type for track in tracks):
         return False
     track = tracks.add()
     track.type = track_type
     track.tex_no = tex_no
     track.brk_no = number if track_type == "BRK" else 0
+    track.btk_no = matrix if track_type == "BTK" else 0
     track["bmd_prev_tex_no"] = tex_no
     return True
 
@@ -1664,28 +2202,6 @@ def texture_slot_key(slot):
     return ""
 
 
-def texture_duplicates(arm_obj):
-    """{key: [slot indices]} for textures used by more than one slot."""
-    by_key = {}
-    for i, slot in enumerate(arm_obj.bmd_texture_list):
-        key = texture_slot_key(slot)
-        if key:
-            by_key.setdefault(key, []).append(i)
-    return {key: indices for key, indices in by_key.items() if len(indices) > 1}
-
-
-def texture_is_duplicate(arm_obj, key):
-    if not key:
-        return False
-    count = 0
-    for slot in arm_obj.bmd_texture_list:
-        if texture_slot_key(slot) == key:
-            count += 1
-            if count > 1:
-                return True
-    return False
-
-
 def image_by_key(key):
     if not key:
         return None
@@ -1774,14 +2290,6 @@ def texture_slot(arm_obj, image):
         if slot.image == image or texture_slot_key(slot) == key:
             return i, slot
     return -1, None
-
-
-def texture_label(arm_obj, image):
-    """Human readable texture reference for the material panel."""
-    index, slot = texture_slot(arm_obj, image)
-    if slot is not None:
-        return f"{index}: {slot.name or image.name}"
-    return f"{image.name} (not in BMD list)"
 
 
 def active_material_json(material):
@@ -1936,6 +2444,7 @@ def retarget_material_texture_slots(owner, material):
                      else None)
             if node.image != image:
                 node.image = image
+                _refresh_texture_wrap(node, material)
     return changed
 
 
@@ -2111,36 +2620,6 @@ def prune_auto_texture_slots(owner):
     return removed
 
 
-def count_texture_users(key):
-    """Materials that reference the texture *key* (hidden key, never the name)."""
-    if not key:
-        return 0
-    count = 0
-    for material in bpy.data.materials:
-        tree = material.node_tree
-        stored = active_material_json(material)
-        names = None
-        if stored:
-            try:
-                names = json.loads(stored).get("texNames")
-            except Exception:
-                names = None
-        if names:
-            count += sum(1 for name in names if name == key)
-        if tree is None:
-            continue
-        for node in tree.nodes:
-            if node.type != "TEX_IMAGE":
-                continue
-            if names and key in names:
-                continue
-            if node.get("bmd_cleared_texture") == key:
-                count += 1
-            elif node.image is not None and texture_key(node.image) == key:
-                count += 1
-    return count
-
-
 def clear_material_textures(old_key, slot_index=None, owner=None):
     """Clear the material image but keep the texture link for a later assignment."""
     if not old_key:
@@ -2161,6 +2640,7 @@ def clear_material_textures(old_key, slot_index=None, owner=None):
                 if node is not None and node.type == "TEX_IMAGE":
                     node.image = None
                     node["bmd_cleared_texture"] = old_key
+                    _refresh_texture_wrap(node, material)
             continue
         if tree is None:
             continue
@@ -2178,11 +2658,22 @@ def clear_material_textures(old_key, slot_index=None, owner=None):
                     if node is not None and node.type == "TEX_IMAGE":
                         node.image = None
                         node["bmd_cleared_texture"] = old_key
+                        _refresh_texture_wrap(node, material)
         for node in tree.nodes:
             if (node.type == "TEX_IMAGE" and node.image is not None
                     and texture_key(node.image) == old_key):
                 node["bmd_cleared_texture"] = old_key
                 node.image = None
+                _refresh_texture_wrap(node, material)
+
+
+def _refresh_texture_wrap(node, material):
+    """Refresh the wrap group after a texture node's image changes."""
+    try:
+        from . import blender_mat
+        blender_mat.refresh_texture_wrap(node, material)
+    except Exception:
+        pass
 
 
 def _refresh_recovery(material):
@@ -2231,6 +2722,7 @@ def retarget_material_textures(old_key, new_key, new_image, slot_index=None,
                     node = tree.nodes.get(f"bmd_tex{n}")
                     if node is not None and node.type == "TEX_IMAGE":
                         node.image = new_image
+                        _refresh_texture_wrap(node, material)
                         if "bmd_cleared_texture" in node:
                             del node["bmd_cleared_texture"]
                 if drop_slot and not new_key:
@@ -2263,6 +2755,7 @@ def retarget_material_textures(old_key, new_key, new_image, slot_index=None,
                         node = tree.nodes.get(f"bmd_tex{slot}")
                         if node is not None and node.type == "TEX_IMAGE":
                             node.image = new_image
+                            _refresh_texture_wrap(node, material)
                             if "bmd_cleared_texture" in node:
                                 del node["bmd_cleared_texture"]
                 if changed:
@@ -2275,10 +2768,12 @@ def retarget_material_textures(old_key, new_key, new_image, slot_index=None,
                 continue
             if node.get("bmd_cleared_texture") == old_key:
                 node.image = new_image
+                _refresh_texture_wrap(node, material)
                 del node["bmd_cleared_texture"]
             elif (node.image is not None
                   and texture_key(node.image) == old_key):
                 node.image = new_image
+                _refresh_texture_wrap(node, material)
         _refresh_recovery(material)
 
 
@@ -2707,6 +3202,112 @@ def _bind_mesh_to_armature(mesh, arm):
         modifier.object = arm
 
 
+def _iter_material_image_nodes(material):
+    """Every image node used by a material, including inside node groups."""
+    tree = getattr(material, "node_tree", None)
+    if tree is None:
+        return
+    seen_trees = set()
+
+    def walk(node_tree):
+        marker = node_tree.as_pointer()
+        if marker in seen_trees:
+            return
+        seen_trees.add(marker)
+        for node in node_tree.nodes:
+            if node.type == "TEX_IMAGE" and node.image is not None:
+                yield node
+            elif node.type == "GROUP":
+                group_tree = getattr(node, "node_tree", None)
+                if group_tree is not None:
+                    yield from walk(group_tree)
+
+    yield from walk(tree)
+
+
+def _image_node_sampler(node):
+    """GX wrap/filter values derived from a Blender image texture node."""
+    wrap = {"REPEAT": 1, "MIRROR": 2, "EXTEND": 0, "CLIP": 0}.get(
+        getattr(node, "extension", "REPEAT"), 1)
+    mag = 0 if getattr(node, "interpolation", "Linear") == "Closest" else 1
+    return wrap, wrap, mag
+
+
+def _initialize_material_textures(arm, mesh):
+    """Collect textures from every mesh of the model into armature metadata."""
+    textures = ensure_texture_list(arm)
+    meshes = owner_meshes(arm)
+    if mesh not in meshes:
+        meshes.append(mesh)
+    existing = {}
+    for index, texture in enumerate(textures):
+        image = texture.image
+        key = texture_key(image) if image is not None else str(texture.key or "")
+        if not key:
+            continue
+        try:
+            sampler = (int(texture.wrap_s), int(texture.wrap_t),
+                       int(texture.mag_filter))
+        except (TypeError, ValueError):
+            sampler = (1, 1, 1)
+        existing.setdefault((key, *sampler), index)
+
+    material_slots = [slot for mesh_obj in meshes
+                      for slot in getattr(mesh_obj, "material_slots", ())]
+    was_loading = bool(arm.get("bmd_texture_loading", False))
+    arm["bmd_texture_loading"] = True
+    added = False
+    seen_materials = set()
+    try:
+        for material_slot in material_slots:
+            material = getattr(material_slot, "material", None)
+            if material is None:
+                continue
+            marker = material.as_pointer()
+            if marker in seen_materials:
+                continue
+            seen_materials.add(marker)
+
+            material_textures = [None] * 8
+            used = set()
+            out_index = 0
+            try:
+                for node in _iter_material_image_nodes(material):
+                    image = node.image
+                    key = texture_key(image)
+                    if not key:
+                        continue
+                    wrap_s, wrap_t, mag_filter = _image_node_sampler(node)
+                    signature = (key, wrap_s, wrap_t, mag_filter)
+                    if signature in used:
+                        continue
+                    used.add(signature)
+                    index = existing.get(signature)
+                    if index is None:
+                        texture = textures.add()
+                        texture.key = key
+                        texture.name = clean_texture_name(image)
+                        texture.image = image
+                        texture.wrap_s = str(wrap_s)
+                        texture.wrap_t = str(wrap_t)
+                        texture.mag_filter = str(mag_filter)
+                        texture.sampler_ready = True
+                        index = len(textures) - 1
+                        existing[signature] = index
+                        added = True
+                    if out_index < 8:
+                        material_textures[out_index] = index
+                        out_index += 1
+            except Exception:
+                pass
+            set_material_texture_slots(material, material_textures)
+    finally:
+        if not was_loading and "bmd_texture_loading" in arm:
+            del arm["bmd_texture_loading"]
+    if added:
+        sync_texture_legacy(arm)
+
+
 def initialize_as_bmd(context, mesh):
     """Add the BMD metadata and (if needed) armature to a custom mesh.
 
@@ -2725,6 +3326,11 @@ def initialize_as_bmd(context, mesh):
     else:
         _initialize_armature_data(arm)
         _bind_mesh_to_armature(mesh, arm)
+
+    try:
+        _initialize_material_textures(arm, mesh)
+    except Exception:
+        pass
 
     try:
         context.view_layer.update()
@@ -3063,6 +3669,7 @@ def material_preset_payload(material, owner=None):
     from .j3d import mat3_json
 
     data = blender_mat.material_data(material) or {}
+    data = blender_mat.prepare_shader_export(material, data) or {}
     names = [None] * 8
     try:
         slots = material_texture_slots(material, owner) if owner is not None else []
@@ -3137,19 +3744,6 @@ def register_classes():
             name="Material Color", size=4, subtype="COLOR", min=0.0, max=1.0,
             default=(1.0, 1.0, 1.0, 1.0), description=BPK_TRACK_DESCRIPTION,
             update=_material_bpk_color_changed))
-    for _table in ("c", "k"):
-        _default = ((0.0, 0.0, 0.0, 1.0) if _table == "c"
-                    else (1.0, 1.0, 1.0, 1.0))
-        for _index in range(4):
-            _name = brk_color_path(_table, _index)
-            _register_type_property(
-                bpy.types.Material, _name,
-                FloatVectorProperty(
-                    name=_name, size=4, subtype="COLOR",
-                    default=_default,
-                    soft_min=-128.0, soft_max=128.0,
-                    description=BRK_TRACK_DESCRIPTION,
-                    update=_make_brk_color_update(_table, _index)))
     _register_type_property(
         bpy.types.Image, "bmd", PointerProperty(type=BMDImageProps))
     _register_type_property(
@@ -3161,12 +3755,6 @@ def register_classes():
     _register_type_property(
         bpy.types.Object, "bmd_vtx",
         PointerProperty(type=BMD_VertexFormatSettings))
-    _register_type_property(
-        bpy.types.Scene, "bmd_dithered_translucency",
-        BoolProperty(name="Dithered Translucency", default=False,
-                     description="Render Translucent materials with the "
-                                 "Dithered method",
-                     update=_dithered_translucency_changed))
 
 
 def _remove_type_property(owner, name):
@@ -3187,10 +3775,7 @@ def unregister_classes():
         _remove_type_property(bpy.types.Object, name)
     _remove_type_property(bpy.types.Image, "bmd")
     _remove_type_property(bpy.types.Material, "bmd_bpk_color")
-    for _name in BRK_COLOR_PATHS:
-        _remove_type_property(bpy.types.Material, _name)
     _remove_type_property(bpy.types.Material, "bmd")
-    _remove_type_property(bpy.types.Scene, "bmd_dithered_translucency")
 
     for cls in (BMD_VertexFormatSettings, BMDTextureSlot,
                 BMDImageProps, BMDMaterialProps, BMDShaderParams,

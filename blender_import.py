@@ -432,19 +432,22 @@ def _create_material(bmd, index, m, images, warn=None, scale=0.01,
     mat = bpy.data.materials.new(name)
     mat.use_fake_user = True
     mat["bmd_name"] = name
-    mat["bmd_index"] = index
     mat[bc.MATERIAL_LAST_NAME_PROP] = str(mat.name)
     key_to_index = {t.key: i for i, t in enumerate(bmd.textures)}
     mat["bmd_texture_slots"] = json.dumps(
         [key_to_index.get(key) if key else None
          for key in m.get("texNames", [])], separators=(",", ":"))
-    mat.use_backface_culling = (m.get("cull") == 2)
-    alpha_ref = m["alphaComp"][1] if m.get("alphaComp") else 128
-    mat.bmd.alpha_ref = int(alpha_ref)
-    if import_shaders:
-        mat["bmd_material"] = _get_json_material(m)
-        mat.bmd.render_mode = "AUTO"
-        blender_mat.capture_shader_defaults(mat)
+    mat.use_backface_culling = (m.get("cull") in (2, 3))
+    try:
+        mat.bmd.frontface_culling = (m.get("cull") in (1, 3))
+    except Exception:
+        pass
+    blender_mat.sync_blend_properties(mat, m)
+    blender_mat.sync_alpha_compare_properties(mat, m)
+    blender_mat.sync_depth_properties(mat, m)
+    blender_mat.sync_dither_properties(mat, m)
+    mat["bmd_material"] = _get_json_material(m)
+    blender_mat.capture_shader_defaults(mat)
     try:
         samplers = {texture.key: {
             "wrap_s": int(texture.wrap_s),
@@ -460,23 +463,6 @@ def _create_material(bmd, index, m, images, warn=None, scale=0.01,
     except Exception as exc:  # node API differences must never break the import
         _warn(warn, f"Material '{name}': preview nodes could not be built: {exc}")
 
-    try:
-        mapping = {}
-        for texture_index, texture in enumerate(bmd.textures):
-            image = images.get(texture.key)
-            if image is not None:
-                mapping[str(texture_index)] = image.name
-        mat["bmd_btp_images"] = json.dumps(mapping, separators=(",", ":"))
-        slots = json.loads(mat["bmd_texture_slots"])
-        slot = next((i for i, value in enumerate(slots) if value is not None),
-                    None)
-        base = slots[slot] if slot is not None else 0
-        mat["bmd_btp_slot"] = int(slot) if slot is not None else -1
-        mat["bmd_btp_base"] = int(base)
-        from . import btp_preview
-        btp_preview.set_field(mat, base)
-    except Exception:
-        pass
     return mat
 
 

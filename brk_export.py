@@ -20,86 +20,45 @@ def _clamp_s16(value):
     return max(-32768, min(32767, value))
 
 
-def _curve_slope(fcurve, frame):
-    step = 0.5
-    left = float(fcurve.evaluate(float(frame) - step))
-    right = float(fcurve.evaluate(float(frame) + step))
-    return (right - left) * BRK_SCALE / (2.0 * step)
-
-
-def _tangent(point, other, use_left):
-    handle = point.handle_left if use_left else point.handle_right
-    dx = float(handle[0] - point.co[0])
-    if abs(dx) > 1e-6:
-        slope = (float(handle[1] - point.co[1]) / dx) * BRK_SCALE
-    elif other is not None:
-        dx = float(other.co[0] - point.co[0])
-        slope = ((float(other.co[1] - point.co[1]) / dx) * BRK_SCALE
-                 if abs(dx) > 1e-6 else 0.0)
-    else:
-        slope = 0.0
-    return _clamp_s16(slope)
+def _is_loop(loop_mode):
+    if loop_mode is None:
+        return False
+    mode = loop_mode
+    if isinstance(mode, str):
+        try:
+            mode = anim.LOOP_NAMES.index(mode)
+        except ValueError:
+            return False
+    try:
+        return int(mode) in (anim.LOOP_LOOP, anim.LOOP_MIRROR_LOOP)
+    except (TypeError, ValueError):
+        return False
 
 
 def _constant_key(value):
     return [(0, _clamp_s16(value), 0, 0)]
 
 
-def _component_keys(fcurve, start, end, base):
-    """Raw key list for the absolute range ``start..end``, re-timed to 0.
+def _component_keys(fcurve, start, end, base, loop_mode=None):
+    """Raw key list for the exported range, re-timed to 0.
 
-    BRK keeps a closing key one frame past the played range: at ``length`` for
-    looping clips and at ``length + 1`` for ONCE clips.  That key belongs to
-    the exported animation and is preserved instead of being cropped away.
+    Keys outside ``start..end`` are replaced by boundary keys sampled from the
+    curve.  Looping clips also keep the closing frame at ``end + 1``; that key
+    is taken from the curve and is never snapped to the first key, so panning
+    animations stay continuous.
     """
     if fcurve is None or not len(fcurve.keyframe_points):
         return _constant_key(base)
-    points = sorted(fcurve.keyframe_points, key=lambda point: point.co[0])
-    if end is None:
-        channel_end = int(round(points[-1].co[0]))
-        limit = channel_end
-    else:
-        channel_end = int(end)
-        limit = channel_end + 1
-    if channel_end < start:
-        channel_end = start
-    if limit < channel_end:
-        limit = channel_end
-    local_limit = limit - start
-    # A track keeps its last value after its final key, so only a real crop
-    # needs a boundary key.
-    clipped_start = any(int(round(point.co[0])) < start for point in points)
-    clipped_end = (end is not None
-                   and any(int(round(point.co[0])) > limit
-                           for point in points))
-    keys = {}
-    for key_index, point in enumerate(points):
-        absolute = int(round(point.co[0]))
-        if absolute < start or absolute > limit:
-            continue
-        previous = points[key_index - 1] if key_index > 0 else None
-        following = (points[key_index + 1]
-                     if key_index + 1 < len(points) else None)
-        local = absolute - start
-        keys[local] = (
-            local,
-            _clamp_s16(float(point.co[1]) * BRK_SCALE),
-            _tangent(point, previous or following, True),
-            _tangent(point, following or previous, False),
-        )
-    if clipped_start and 0 not in keys:
-        slope = _clamp_s16(_curve_slope(fcurve, start))
-        keys[0] = (0, _clamp_s16(fcurve.evaluate(start) * BRK_SCALE),
-                   slope, slope)
-    if clipped_end and local_limit > 0 and local_limit not in keys:
-        slope = _clamp_s16(_curve_slope(fcurve, limit))
-        keys[local_limit] = (
-            local_limit,
-            _clamp_s16(fcurve.evaluate(limit) * BRK_SCALE),
-            slope, slope)
+    limit = end
+    if end is not None and _is_loop(loop_mode):
+        limit = int(end) + 1
+    keys = bc.export_curve_keys(fcurve, start, limit)
     if not keys:
-        return _constant_key(fcurve.evaluate(start) * BRK_SCALE)
-    ordered = [keys[time] for time in sorted(keys)]
+        return _constant_key(base)
+    ordered = [(absolute - int(start), _clamp_s16(value * BRK_SCALE),
+                _clamp_s16(tangent_in * BRK_SCALE),
+                _clamp_s16(tangent_out * BRK_SCALE))
+               for absolute, value, tangent_in, tangent_out in keys]
     if len(ordered) > 1:
         values = {key[1] for key in ordered}
         flat = all(key[2] == 0 and key[3] == 0 for key in ordered)
@@ -112,26 +71,31 @@ def _paths(action):
     result = {}
     if action is None:
         return result
-    paths = {bc.brk_color_path(table, index): (table, index)
-             for table in ("c", "k") for index in range(4)}
     try:
         fcurves = list(action.fcurves)
     except Exception:
         return result
     for fcurve in fcurves:
-        item = paths.get(fcurve.data_path)
+        item = bc.brk_curve_item(fcurve.data_path)
         if item is not None and 0 <= fcurve.array_index < 4:
             result.setdefault(item, {})[fcurve.array_index] = fcurve
     return result
 
 
-def entries_from_action(action, material_name, base, start=0, end=None):
+def entries_from_action(action, material_name, base, start=0, end=None,
+                        loop_mode=None):
     """Build register/konst entries for one material action.
 
     *base* maps ``(table, index)`` to the material's raw MAT3 color, used for
-    channels the action does not animate.
+    channels the action does not animate.  *loop_mode* keeps one evaluated
+    closing key for looping clips.
     """
     curves = _paths(action)
+    if loop_mode is None and action is not None:
+        try:
+            loop_mode = int(action.get("bmd_loop_mode", anim.LOOP_ONCE))
+        except (TypeError, ValueError):
+            loop_mode = None
     register = []
     konst = []
     for table, index in sorted(curves):
@@ -142,7 +106,7 @@ def entries_from_action(action, material_name, base, start=0, end=None):
             value = fallback[channel_index] if channel_index < len(fallback) else 255
             components[channel] = brk_data.BrkTrack(
                 _component_keys(channels.get(channel_index), start, end,
-                                value))
+                                value, loop_mode))
         entry = brk_data.BrkEntry(material_name, index, components)
         (register if table == "c" else konst).append(entry)
     return register, konst

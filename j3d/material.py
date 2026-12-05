@@ -343,6 +343,26 @@ def default_fog():
 
 RENDER_OPAQUE, RENDER_CUTOUT, RENDER_TRANSLUCENT = "OPAQUE", "CUTOUT", "TRANSLUCENT"
 RENDER_ADDITIVE = "ADDITIVE"
+RENDER_SUBTRACT = "SUBTRACT"
+RENDER_REPLACE = "REPLACE"
+
+# GX blend modes (GXBlendMode) and factors (GXBlendFactor).
+BLEND_NONE, BLEND_BLEND, BLEND_LOGIC, BLEND_SUBTRACT, BLEND_MAX, BLEND_MIN = range(6)
+FACTOR_ZERO, FACTOR_ONE, FACTOR_SRCCOLOR, FACTOR_INVSRCCOLOR = range(4)
+FACTOR_SRCALPHA, FACTOR_INVSRCALPHA, FACTOR_DSTALPHA, FACTOR_INVDSTALPHA = range(4, 8)
+
+# GXCompare (alpha test comparison) and GXAlphaOp (how the two comparisons join).
+COMPARE_NEVER, COMPARE_LESS, COMPARE_EQUAL, COMPARE_LEQUAL = range(4)
+COMPARE_GREATER, COMPARE_NEQUAL, COMPARE_GEQUAL, COMPARE_ALWAYS = range(4, 8)
+ALPHA_OP_AND, ALPHA_OP_OR, ALPHA_OP_XOR, ALPHA_OP_XNOR = range(4)
+
+# Preview classes derived from the full blend equation.
+BLEND_KIND_OPAQUE = "opaque"
+BLEND_KIND_TRANSLUCENT = "translucent"
+BLEND_KIND_ADDITIVE = "additive"
+BLEND_KIND_REPLACE = "replace"
+BLEND_KIND_SUBTRACT = "subtract"
+BLEND_KIND_UNSUPPORTED = "unsupported"
 
 
 def apply_render_mode(mat, mode, alpha_ref=128):
@@ -376,19 +396,32 @@ def apply_render_mode(mat, mode, alpha_ref=128):
         mat["blend"] = [1, 4, 1, 3]
         mat["zMode"] = [1, 3, 0, 0xFF]
         mat["zCompLoc"] = 0
+    elif mode == RENDER_SUBTRACT:
+        # GX subtract ignores the factors; One/Zero keeps the group readable.
+        mat["flags"] = 1
+        mat["alphaComp"] = [7, 0, 1, 7, 0, 0xFF, 0xFF, 0xFF]
+        mat["blend"] = [3, 1, 0, 3]
+        mat["zMode"] = [1, 3, 1, 0xFF]
+        mat["zCompLoc"] = 0
+    elif mode == RENDER_REPLACE:
+        mat["flags"] = 4
+        mat["alphaComp"] = [7, 0, 1, 7, 0, 0xFF, 0xFF, 0xFF]
+        mat["blend"] = [1, 1, 0, 3]
+        mat["zMode"] = [1, 3, 0, 0xFF]
+        mat["zCompLoc"] = 1
     else:
         raise ValueError(mode)
     return mat
 
 
 def default_material(texture_name=None, use_vertex_colors=False, mode=RENDER_OPAQUE,
-                     cull_back=True, alpha_ref=128):
+                     cull_back=True, cull_front=False, alpha_ref=128):
     """Build a simple unlit material: texture * vertex colour (or white)."""
     src = 1 if use_vertex_colors else 0  # GX_SRC_VTX / GX_SRC_REG
     unlit = lambda s: [0, s, 0, 2, 1, 0, 0xFF, 0xFF]
     tex = texture_name is not None
     mat = {
-        "cull": 2 if cull_back else 0,
+        "cull": (2 if cull_back else 0) | (1 if cull_front else 0),
         "colorChanCount": 1,
         "matColor": [[255, 255, 255, 255], [255, 255, 255, 255]],
         "colorChan": [unlit(src), unlit(src), unlit(0), unlit(0)],
@@ -427,9 +460,14 @@ def default_material(texture_name=None, use_vertex_colors=False, mode=RENDER_OPA
 
 
 def classify_alpha(mat):
-    """Return (kind, reference) with kind in OPAQUE / CUTOUT / TRANSLUCENT, as the game draws it."""
-    blend = mat.get("blend") or [0]
-    if blend[0] == 1:
+    """Return (kind, reference) with kind in OPAQUE / CUTOUT / TRANSLUCENT.
+
+    The blend equation decides whether the material is translucent at all;
+    the alpha compare is an independent pre-blend test, so a Replace or
+    Additive material with an alpha test is still reported as CUTOUT here.
+    The special preview kinds are resolved by :func:`blend_kind` first.
+    """
+    if blend_kind(mat) == BLEND_KIND_TRANSLUCENT:
         return RENDER_TRANSLUCENT, None
     ref = alpha_test_reference(mat)
     if ref is not None:
@@ -437,19 +475,126 @@ def classify_alpha(mat):
     return RENDER_OPAQUE, None
 
 
-def alpha_test_reference(mat):
-    """GX alpha compare threshold, or ``None`` when every fragment passes.
+def alpha_compare(mat):
+    """Full GX alpha compare: ``(comp0, ref0, op, comp1, ref1)`` or ``None``.
 
-    GX tests alpha before blending, so a Translucent material can still carry
-    an alpha test (blend mode and alpha compare are independent settings).
+    GX combines two comparisons with AND / OR / XOR / XNOR.  Keeping the whole
+    description lets the preview build the correct Math node instead of
+    assuming a single ``GREATER_THAN``.
     """
     ac = mat.get("alphaComp")
-    if not ac:
+    if not ac or len(ac) < 5:
         return None
-    if ac[0] in (4, 6):      # GREATER / GEQUAL
-        return int(ac[1])
-    if ac[3] in (4, 6) and ac[0] == 7 and ac[2] != 1:
-        return int(ac[4])
+    try:
+        comp0, ref0, op, comp1, ref1 = (
+            int(ac[0]), int(ac[1]), int(ac[2]), int(ac[3]), int(ac[4]))
+    except (TypeError, ValueError):
+        return None
+    return (max(0, min(COMPARE_ALWAYS, comp0)),
+            max(0, min(255, ref0)),
+            max(0, min(ALPHA_OP_XNOR, op)),
+            max(0, min(COMPARE_ALWAYS, comp1)),
+            max(0, min(255, ref1)))
+
+
+def alpha_compare_constant(comp, ref):
+    """``True``/``False`` when one GX compare always passes/fails.
+
+    ``GEQUAL 0`` and ``LEQUAL 255`` are true for every 8-bit alpha, while
+    ``LESS 0`` and ``GREATER 255`` are always false.  Recognizing these avoids
+    redundant Math nodes for the common ``GEQUAL ref AND LEQUAL 255`` pattern.
+    """
+    if comp == COMPARE_ALWAYS:
+        return True
+    if comp == COMPARE_NEVER:
+        return False
+    if comp == COMPARE_GEQUAL and ref <= 0:
+        return True
+    if comp == COMPARE_LEQUAL and ref >= 255:
+        return True
+    if comp == COMPARE_LESS and ref <= 0:
+        return False
+    if comp == COMPARE_GREATER and ref >= 255:
+        return False
+    return None
+
+
+def _alpha_compare_constant(info):
+    """``True``/``False`` when the combined compare is constant, else ``None``."""
+    comp0, ref0, op, comp1, ref1 = info
+    a = alpha_compare_constant(comp0, ref0)
+    b = alpha_compare_constant(comp1, ref1)
+    if op == ALPHA_OP_AND:
+        if a is False or b is False:
+            return False
+        if a is True and b is True:
+            return True
+        return None
+    if op == ALPHA_OP_OR:
+        if a is True or b is True:
+            return True
+        if a is False and b is False:
+            return False
+        return None
+    if op == ALPHA_OP_XOR:
+        if a is None or b is None:
+            return None
+        return a != b
+    if op == ALPHA_OP_XNOR:
+        if a is None or b is None:
+            return None
+        return a == b
+    return None
+
+
+def alpha_compare_always(info):
+    """True when the combined GX compare accepts every fragment."""
+    return info is not None and _alpha_compare_constant(info) is True
+
+
+def alpha_test_reference(mat):
+    """Primary GX alpha compare threshold, or ``None`` when it always passes.
+
+    The full comparison is available from :func:`alpha_compare`.  This single
+    reference is the value shown/edited in the panel and written back by the
+    exporter; a two-sided compare keeps its second reference unchanged.
+    """
+    info = alpha_compare(mat)
+    if info is None:
+        return None
+    constant = _alpha_compare_constant(info)
+    if constant is True:
+        return None
+    comp0, ref0, _op, comp1, ref1 = info
+    if constant is False:
+        return ref0
+    if comp0 not in (COMPARE_ALWAYS, COMPARE_NEVER):
+        return ref0
+    if comp1 not in (COMPARE_ALWAYS, COMPARE_NEVER):
+        return ref1
+    return ref0
+
+
+def alpha_test_reference_slot(mat):
+    """Which alpha compare reference :func:`alpha_test_reference` returns."""
+    info = alpha_compare(mat)
+    if info is None:
+        return None
+    comp0, _ref0, _op, comp1, _ref1 = info
+    if comp0 not in (COMPARE_ALWAYS, COMPARE_NEVER):
+        return 0
+    if comp1 not in (COMPARE_ALWAYS, COMPARE_NEVER):
+        return 1
+    return 0
+
+
+def render_mode_alpha_compare(mode, alpha_ref=128):
+    """The GX alpha compare written by :func:`apply_render_mode`."""
+    ref = max(0, min(255, int(alpha_ref)))
+    if mode == RENDER_CUTOUT:
+        return (COMPARE_GEQUAL, ref, ALPHA_OP_AND, COMPARE_LEQUAL, 255)
+    if mode == RENDER_TRANSLUCENT:
+        return (COMPARE_GREATER, ref, ALPHA_OP_AND, COMPARE_ALWAYS, 0)
     return None
 
 
@@ -469,36 +614,73 @@ def uses_vertex_colors(mat):
 
 def blend_uses_alpha(mat):
     """True when the GX blend factors read the source/destination alpha."""
-    blend = mat.get("blend") or []
-    if len(blend) < 3 or blend[0] != 1:
+    op, source, destination = blend_equation(mat)
+    if op != BLEND_BLEND:
         return False
-    return any(int(factor) in (4, 5, 6, 7) for factor in blend[1:3])
+    return any(factor in (FACTOR_SRCALPHA, FACTOR_INVSRCALPHA,
+                          FACTOR_DSTALPHA, FACTOR_INVDSTALPHA)
+               for factor in (source, destination))
 
 
 def blend_equation(mat):
     """(type, source factor, destination factor) of the GX blend."""
     blend = mat.get("blend") or []
     if len(blend) < 4:
-        return 0, 1, 0
-    return int(blend[0]), int(blend[1]), int(blend[2])
+        return BLEND_NONE, FACTOR_ONE, FACTOR_ZERO
+    try:
+        return int(blend[0]), int(blend[1]), int(blend[2])
+    except (TypeError, ValueError):
+        return BLEND_NONE, FACTOR_ONE, FACTOR_ZERO
+
+
+def blend_kind(mat):
+    """Classify the full GX blend equation into one preview kind.
+
+    This is intentionally *not* a list of factor combinations.  Only the
+    destination contribution decides the surface class:
+
+    ``dstFactor = ZERO`` -> the framebuffer is replaced,
+    ``dstFactor = ONE``  -> the source is added,
+    any other factor     -> ordinary alpha/translucent blending,
+    ``SUBTRACT``         -> its own framebuffer operation,
+    ``LOGIC/MAX/MIN``    -> unsupported without the destination framebuffer.
+
+    The alpha compare is a separate pre-blend test and is handled by
+    :func:`classify_alpha` / :func:`alpha_test_reference`.
+    """
+    op, _source, destination = blend_equation(mat)
+    if op == BLEND_SUBTRACT:
+        return BLEND_KIND_SUBTRACT
+    if op == BLEND_BLEND:
+        if destination == FACTOR_ZERO:
+            return BLEND_KIND_REPLACE
+        if destination == FACTOR_ONE:
+            return BLEND_KIND_ADDITIVE
+        return BLEND_KIND_TRANSLUCENT
+    if op in (BLEND_LOGIC, BLEND_MAX, BLEND_MIN):
+        return BLEND_KIND_UNSUPPORTED
+    return BLEND_KIND_OPAQUE
 
 
 def blend_is_additive(mat):
-    """True for GX blends that add the source to the framebuffer (dst = ONE).
-
-    ``dst = ONE`` covers SRCALPHA/ONE (the water and glow materials) as well as
-    ONE/ONE and INVSRCALPHA/ONE; the source factor decides how much is added.
-    """
-    kind, source, destination = blend_equation(mat)
-    return kind == 1 and destination == 1 and source in (1, 2, 3, 4, 5)
+    """True when the destination framebuffer is kept and the source is added."""
+    return blend_kind(mat) == BLEND_KIND_ADDITIVE
 
 
 def blend_is_source_squared(mat):
     """True for SRCCOLOR / ZERO, where GX writes source_color * source_color."""
-    blend = mat.get("blend") or []
-    if len(blend) < 4 or blend[0] != 1:
-        return False
-    return int(blend[1]) == 2 and int(blend[2]) == 0
+    op, source, destination = blend_equation(mat)
+    return (op == BLEND_BLEND and source == FACTOR_SRCCOLOR
+            and destination == FACTOR_ZERO)
+
+
+def blend_is_subtract(mat):
+    """True for GX_BM_SUBTRACT (framebuffer = destination - source).
+
+    The subtract blend type ignores the source/destination factors: GX always
+    computes ``dst - src`` (clamped per channel) for these materials.
+    """
+    return blend_kind(mat) == BLEND_KIND_SUBTRACT
 
 
 def deep_copy(mat):

@@ -151,15 +151,13 @@ def export_bmd(context, filepath, scale=100.0, use_selection=True, apply_modifie
                 prepared.add(mat.name)
                 bc.ensure_material_texture_slots(texture_owner, mat)
         mats.preload_original_textures(texture_owner, source_file, allow_missing_textures, report)
-    # Keep every imported material slot, including slots that currently have
-    # no faces.  The game addresses materials by index, so dropping an unused
-    # original material would shift every later material index.  New materials
-    # are built lazily with the mesh that uses them (they have no original
-    # index to preserve).
+    # Keep every material slot, including slots that currently have no faces.
+    # Pre-registration follows the current mesh slot order, so mixed BMD and
+    # ordinary materials keep that order in the exported material table.
     for obj in mesh_objs:
         for slot in obj.material_slots:
             mat = slot.material
-            if mat is not None and mat.get("bmd_material"):
+            if mat is not None:
                 mats.register_material(mat)
     normal_updates = []
     for obj in mesh_objs:
@@ -348,11 +346,15 @@ def _add_empty_shapes(model, mesh_objs, mats, joint_map=None):
 
     present = {int(mesh.sort_key) for mesh in model.meshes}
     added = set()
-    by_bmd_index = {}
-    for material in bpy.data.materials:
-        index = material.get("bmd_index")
-        if index is not None:
-            by_bmd_index.setdefault(int(index), material)
+    current_materials = []
+    seen_materials = set()
+    for obj in mesh_objs:
+        for slot in obj.material_slots:
+            material = slot.material
+            if material is None or material.name in seen_materials:
+                continue
+            seen_materials.add(material.name)
+            current_materials.append(material)
 
     for info in table:
         if len(info) < 4:
@@ -366,7 +368,8 @@ def _add_empty_shapes(model, mesh_objs, mats, joint_map=None):
         material_index = int(info[1])
         order = int(info[3])
         matrix_type = int(info[4]) if len(info) > 4 else None
-        material = by_bmd_index.get(material_index)
+        material = (current_materials[material_index]
+                    if 0 <= material_index < len(current_materials) else None)
         material_slot = mats.register_material(material) if material is not None else 0
 
         em = writer.ExportMesh()
@@ -1026,7 +1029,6 @@ class _MaterialCollector:
         self.mat_index = {}
         self.images = {}   # tex key -> (Texture)
         self.pending = []  # (ExportMesh)
-        self.sort_keys = {}  # material index -> original index
         self._source = None
         self.owner = None
         self.texture_keys = []  # sidebar texture index -> exported TEX1 key
@@ -1039,8 +1041,6 @@ class _MaterialCollector:
             d, name = self._build(bl_mat, None)
             self.model.materials.append(d)
             self.model.material_names.append(name)
-            n = self.mat_index[key]
-            self.sort_keys[n] = int(bl_mat.get("bmd_index", 1e6 + n)) if bl_mat else 1e6 + n
         return self.mat_index[key]
 
     def index_for(self, bl_mat, mesh):
@@ -1050,8 +1050,6 @@ class _MaterialCollector:
             d, name = self._build(bl_mat, mesh)
             self.model.materials.append(d)
             self.model.material_names.append(name)
-            n = self.mat_index[key]
-            self.sort_keys[n] = int(bl_mat.get("bmd_index", 1e6 + n)) if bl_mat else 1e6 + n
         idx = self.mat_index[key]
         self.pending.append((mesh, idx))
         return idx
@@ -1261,10 +1259,16 @@ class _MaterialCollector:
         stored = bc.active_material_json(bl_mat) if bl_mat else None
         is_bmd = bool(bl_mat is not None
                       and (bc.is_bmd_material(bl_mat)
-                           or bl_mat.get("bmd_shader_active")))
-        mode = bl_mat.bmd.render_mode if is_bmd else "AUTO"
+                           or bl_mat.get("bmd_shader_active")
+                           or bl_mat.get("bmd_simple")))
         alpha_ref = bl_mat.bmd.alpha_ref if is_bmd else 128
         cull_back = bool(bl_mat.use_backface_culling) if bl_mat else True
+        cull_front = False
+        if is_bmd:
+            try:
+                cull_front = bool(bl_mat.bmd.frontface_culling)
+            except Exception:
+                cull_front = False
         name = ((bc.material_export_name(bl_mat)) if bl_mat else "default")
 
         # The J3D Textures sidebar is authoritative for this model, but a
@@ -1291,18 +1295,17 @@ class _MaterialCollector:
                     if slot < 8 and key in self.images:
                         tex_names[slot] = key
             d["texNames"] = tex_names
-            if (d.get("cull") == 2) != cull_back:
-                d["cull"] = 2 if cull_back else 0
-            if mode != "AUTO":
-                mat3.apply_render_mode(d, mode, alpha_ref)
-            else:
-                kind, ref = mat3.classify_alpha(d)
-                if kind == mat3.RENDER_CUTOUT and ref is not None and int(ref) != int(alpha_ref):
-                    ac = d["alphaComp"]
-                    if ac[0] in (4, 6):
-                        ac[1] = int(alpha_ref)
-                    else:
-                        ac[4] = int(alpha_ref)
+            cull = (2 if cull_back else 0) | (1 if cull_front else 0)
+            if int(d.get("cull", 0) or 0) != cull:
+                d["cull"] = cull
+            if is_bmd and bl_mat is not None:
+                depth = [1 if bl_mat.bmd.depth_test else 0,
+                         int(bl_mat.bmd.depth_func),
+                         1 if bl_mat.bmd.depth_write else 0, 0xFF]
+                d["zMode"] = depth
+                d["zCompLoc"] = 1 if bl_mat.bmd.z_comp_loc else 0
+                d["dither"] = 1 if bl_mat.bmd.dither else 0
+            # The panel groups already write into the stored data.
             return d, name
 
         # brand-new material: build a simple unlit texture * vertex colour material
@@ -1310,22 +1313,56 @@ class _MaterialCollector:
         has_alpha = False
         if tex_name is not None:
             has_alpha = gx.has_alpha(self.images[tex_name].rgba)
-        if mode == "AUTO":
-            blended = False
-            try:
-                blended = bl_mat is not None and bl_mat.surface_render_method == "BLENDED"
-            except Exception:
-                pass
-            if blended:
-                mode = mat3.RENDER_TRANSLUCENT
-            elif has_alpha:
-                mode = mat3.RENDER_CUTOUT
-            else:
-                mode = mat3.RENDER_OPAQUE
+        blended = False
+        try:
+            blended = (bl_mat is not None
+                       and bl_mat.surface_render_method == "BLENDED")
+        except Exception:
+            pass
+        if blended:
+            mode = mat3.RENDER_TRANSLUCENT
+        elif has_alpha:
+            mode = mat3.RENDER_CUTOUT
+        else:
+            mode = mat3.RENDER_OPAQUE
         d = mat3.default_material(
             tex_name,
             use_vertex_colors=bool(mesh is not None and mesh.loop_colors[0] is not None),
-            mode=mode, cull_back=cull_back, alpha_ref=alpha_ref)
+            mode=mode, cull_back=cull_back, cull_front=cull_front,
+            alpha_ref=alpha_ref)
+        if is_bmd and bl_mat is not None:
+            # Materials without stored shader data (Create BMD Material /
+            # Import Shaders off) keep their Blend/Alpha Compare panel values.
+            blend = [int(bl_mat.bmd.blend_mode),
+                     int(bl_mat.bmd.blend_src_factor),
+                     int(bl_mat.bmd.blend_dst_factor),
+                     int(bl_mat.bmd.blend_logic_op)]
+            ac = [int(bl_mat.bmd.alpha_compare_0),
+                  int(bl_mat.bmd.alpha_ref),
+                  int(bl_mat.bmd.alpha_op),
+                  int(bl_mat.bmd.alpha_compare_1),
+                  int(bl_mat.bmd.alpha_ref2)]
+            compare_added = not mat3.alpha_compare_always(tuple(ac))
+            kind = mat3.blend_kind({"blend": blend})
+            if kind == mat3.BLEND_KIND_ADDITIVE:
+                export_mode = mat3.RENDER_ADDITIVE
+            elif kind == mat3.BLEND_KIND_SUBTRACT:
+                export_mode = mat3.RENDER_SUBTRACT
+            elif kind == mat3.BLEND_KIND_REPLACE:
+                export_mode = mat3.RENDER_REPLACE
+            elif kind == mat3.BLEND_KIND_TRANSLUCENT:
+                export_mode = mat3.RENDER_TRANSLUCENT
+            else:
+                export_mode = (mat3.RENDER_CUTOUT if compare_added
+                               else mat3.RENDER_OPAQUE)
+            mat3.apply_render_mode(d, export_mode, alpha_ref)
+            d["blend"] = blend
+            d["alphaComp"] = ac + [0xFF, 0xFF, 0xFF]
+            d["zMode"] = [1 if bl_mat.bmd.depth_test else 0,
+                          int(bl_mat.bmd.depth_func),
+                          1 if bl_mat.bmd.depth_write else 0, 0xFF]
+            d["zCompLoc"] = 1 if bl_mat.bmd.z_comp_loc else 0
+            d["dither"] = 1 if bl_mat.bmd.dither else 0
         return d, name
 
     def finish(self):
@@ -1337,14 +1374,3 @@ class _MaterialCollector:
             for t in mat3.required_uv_sets(d):
                 if mesh.loop_uvs[t] is None:
                     mesh.loop_uvs[t] = np.zeros((len(mesh.faces) * 3, 2), np.float32)
-        # keep the original material order (animations and game code address materials by index)
-        order = sorted(range(len(self.model.materials)), key=lambda i: (self.sort_keys.get(i, 1e9), i))
-        remap = {old: new for new, old in enumerate(order)}
-        self.model.materials[:] = [self.model.materials[i] for i in order]
-        self.model.material_names[:] = [self.model.material_names[i] for i in order]
-        # Placeholder/empty shapes are not in ``pending`` but their material
-        # indices also have to follow the reordered material table.
-        for mesh in self.model.meshes:
-            if 0 <= mesh.material < len(remap):
-                mesh.material = remap[mesh.material]
-        self.pending = [(m, remap[i]) for m, i in self.pending]

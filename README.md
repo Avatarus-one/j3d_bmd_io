@@ -1,15 +1,15 @@
-# J3D BMD / BCK / BLS / BLK / BTP / BPK / BRK Import & Export for Blender (Zelda: Twilight Princess / Dusklight)
+# J3D BMD / BLS / BCK / BLK / BTP / BPK / BRK / BTK / BTI / KCL Import & Export for Blender (Zelda: Twilight Princess / Dusklight)
 
-Imports and exports Nintendo J3D models (`.bmd`, `.bdl` read-only), joint animations (`.bck`), texture-pattern animations (`.btp`), material-color animations (`.bpk`),
-TEV color animations (`.brk`), collision (`.kcl`), shape keys (`.bls`) and shape-key animations (`.blk`).
+Imports and exports Nintendo J3D models (`.bmd`, `.bdl` read-only), shape keys (`.bls`), joint animations (`.bck`), shape-key animations (`.blk`), texture-pattern animations (`.btp`), material-color animations (`.bpk`),
+TEV color animations (`.brk`), texture matrix animations (`.btk`), textures (`.bti`) and collision (`.kcl`).
 
 ## Features
 
 * **Models**: BMD import/export and BDL import (read-only) with the original vertex, joint, material, shape and texture order.
-* **Textures**: GX formats (including C4, C8 and C14X2), external `texc` textures, BTI import/export and byte-identical HD texture packs.
-* **Materials**: TEV data in `bmd_material`, BTP texture, BPK color and BRK TEV color animation preview, and material creation tools.
-* **Shape keys**: BLS import/export and BLK animation import/export.
-* **Animations**: BCK, BLK, BTP, BPK and BRK import/export through one animation list.
+* **Textures**: GX formats, external `texc` textures, BTI import/export.
+* **Materials**: TEV data in `bmd_material`, BTP texture, BPK color and BRK TEV color animation preview.
+* **Shape keys**: BLS import/export.
+* **Animations**: BCK, BLK, BTP, BPK, BRK and BTK import/export.
 * **Collision**: KCL import/export.
 
 ## Installation (Blender 4.2 - 5.x)

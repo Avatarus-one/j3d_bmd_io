@@ -12,7 +12,8 @@ import os
 
 import bpy
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty,
-                       IntProperty, PointerProperty, StringProperty)
+                       IntProperty, IntVectorProperty, PointerProperty,
+                       StringProperty)
 from bpy.types import Menu, Operator, Panel, PropertyGroup, UIList
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
@@ -22,7 +23,25 @@ MATERIAL_TABS = (
     ("TEXTURES", "Textures", "Textures used by this material"),
     ("COLORS", "Colors", "Material Color and TEV Colors"),
     ("MATRICES", "Matrices", "Texture matrices: UV or Pos/Normal/Binormal/Tangent texGen"),
+    ("ANIMATION", "Animation", "Material animation tracks"),
 )
+
+MATRIX_VIEWS = (
+    ("TEXTURE", "Texture Matrix", "Location, rotation, scale and center"),
+    ("EFFECT", "Effect Matrix", "Projection/effect axes and offset"),
+)
+
+PRESET_ITEMS = tuple(bc.RENDER_ITEMS)
+PRESET_MODES = {item[0] for item in PRESET_ITEMS}
+
+
+def _shader_export_available(material):
+    """True when Export Shader applies to *material* (not a simple preview)."""
+    if material is None:
+        return False
+    if material.get("bmd_shader_active"):
+        return True
+    return "bmd_material" in material and not material.get("bmd_simple")
 
 
 class MATERIAL_PT_bmd(Panel):
@@ -51,9 +70,11 @@ class MATERIAL_PT_bmd(Panel):
             op.owner_name = owner.name if owner is not None else ""
             column = layout.column()
             column.enabled = owner is not None
-            column.operator_context = "INVOKE_DEFAULT"
-            column.operator("bmd.material_create_menu",
-                            text="Create BMD Material", icon="MATERIAL")
+            op = column.operator(BMD_OT_material_create.bl_idname,
+                                 text="Create BMD Material", icon="MATERIAL")
+            op.mode = "OPAQUE"
+            op.material_name = mat.name
+            op.owner_name = owner.name if owner is not None else ""
             return
 
         row = layout.row(align=True)
@@ -63,7 +84,7 @@ class MATERIAL_PT_bmd(Panel):
         op.material_name = mat.name
         op.owner_name = owner.name if owner is not None else ""
         export_row = row.row(align=True)
-        export_row.enabled = bool(shader_active or "bmd_material" in mat)
+        export_row.enabled = _shader_export_available(mat)
         op = export_row.operator(BMD_OT_material_shader_export.bl_idname,
                                  text="Export Shader", icon="EXPORT")
         op.material_name = mat.name
@@ -75,43 +96,105 @@ class MATERIAL_PT_bmd(Panel):
                                   icon="FILE_REFRESH")
         op.material_name = mat.name
 
-        layout.prop(mat.bmd, "render_mode")
-        if mat.bmd.render_mode in {"CUTOUT", "TRANSLUCENT"}:
-            layout.prop(mat.bmd, "alpha_ref")
-        layout.prop(mat, "use_backface_culling")
+        header, body = layout.panel("bmd_material_render_settings",
+                                    default_closed=False)
+        header.label(text="Render Settings")
+        header.menu("BMD_MT_material_preset", text="", icon="PRESET")
+        if body:
+            _draw_material_settings(body, mat)
 
+        tab = str(getattr(context.scene, "bmd_material_tab", "TEXTURES"))
+        if tab not in {item[0] for item in MATERIAL_TABS}:
+            tab = "TEXTURES"
         content = layout.box()
-        body = content
-        _draw_material_tabs(body, mat)
-        tab = str(getattr(mat, "bmd_material_tab", "TEXTURES"))
-        colors, matrices = _shader_tab_parameters(mat)
+        _draw_material_tabs(content, context.scene)
         if tab == "COLORS":
-            _draw_shader_params_content(body, mat, "COLORS",
-                                        colors, matrices)
+            _draw_colors_content(content, mat)
         elif tab == "MATRICES":
-            _draw_shader_params_content(body, mat, "MATRICES",
-                                        colors, matrices)
+            _draw_matrices_content(content, mat, owner=owner)
+        elif tab == "ANIMATION":
+            _draw_animation_content(content, mat, owner)
         else:
-            _draw_textures_content(body, mat, owner)
-
-        _draw_btp_box(layout, mat, owner)
+            _draw_textures_content(content, mat, owner)
 
 
-def _draw_material_tabs(layout, mat):
-    """Browser-style horizontal tabs for the material parameter groups."""
+def _draw_material_tabs(layout, scene):
+    """Browser-style tabs shared by every material in the scene."""
     row = layout.row(align=True)
-    for identifier, label, _description in MATERIAL_TABS:
-        row.prop_enum(mat, "bmd_material_tab", identifier, text=label)
+    row.prop(scene, "bmd_material_tab", expand=True)
 
 
-def _shader_tab_parameters(mat):
+def _draw_material_settings(layout, mat):
+    """Blend, alpha, depth, culling and misc settings for a BMD material."""
     from . import blender_mat as bm
 
-    colors = bm.shader_color_parameters(mat)
-    matrices = bm.shader_matrix_parameters(mat)
-    if colors or matrices:
-        bm.schedule_shader_parameter_sync(mat)
-    return colors, matrices
+    def settings_panel(idname):
+        # One indented row per panel: wrapping several panels in one column
+        # clips the headers after the first one.
+        row = layout.row()
+        spacer = row.column()
+        spacer.ui_units_x = 0.7
+        inner = row.column()
+        return inner.panel(idname, default_closed=False)
+
+    def settings_reset(header, kind):
+        if bm.shader_group_is_default(mat, kind):
+            header.operator(BMD_OT_noop.bl_idname, text="", icon="NONE",
+                            emboss=False)
+            cell = header.row(align=True)
+            cell.enabled = False
+            cell.label(text="", icon="LOOP_BACK")
+            return
+        cell = header.row(align=True)
+        op = cell.operator("bmd.shader_param_reset", text="",
+                           icon="LOOP_BACK")
+        op.material_name = mat.name
+        op.kind = kind
+        op.index = 0
+
+    header, body = settings_panel("bmd_material_blend")
+    header.label(text="Blend")
+    settings_reset(header, "blend")
+    if body:
+        _draw_settings_field(body, mat.bmd, "blend_mode", "Blend Mode")
+        _draw_settings_field(body, mat.bmd, "blend_src_factor",
+                             "Source Factor")
+        _draw_settings_field(body, mat.bmd, "blend_dst_factor",
+                             "Destination Factor")
+        _draw_settings_field(body, mat.bmd, "blend_logic_op",
+                             "Logic Operation")
+
+    header, body = settings_panel("bmd_material_alpha_compare")
+    header.label(text="Alpha Compare")
+    settings_reset(header, "alpha_compare")
+    if body:
+        _draw_settings_field(body, mat.bmd, "alpha_compare_0", "Compare 1")
+        _draw_settings_field(body, mat.bmd, "alpha_ref", "Alpha Ref 1")
+        _draw_settings_field(body, mat.bmd, "alpha_op", "Operation")
+        _draw_settings_field(body, mat.bmd, "alpha_compare_1", "Compare 2")
+        _draw_settings_field(body, mat.bmd, "alpha_ref2", "Alpha Ref 2")
+
+    header, body = settings_panel("bmd_material_depth")
+    header.label(text="Depth")
+    settings_reset(header, "depth")
+    if body:
+        _draw_settings_field(body, mat.bmd, "depth_test", "Depth Test")
+        _draw_settings_field(body, mat.bmd, "depth_func", "Depth Function")
+        _draw_settings_field(body, mat.bmd, "depth_write", "Depth Write")
+        _draw_settings_field(body, mat.bmd, "z_comp_loc", "Depth Compare")
+
+    header, body = settings_panel("bmd_material_culling")
+    header.label(text="Culling")
+    settings_reset(header, "culling")
+    if body:
+        _draw_settings_field(body, mat, "use_backface_culling", "Backface Culling")
+        _draw_settings_field(body, mat.bmd, "frontface_culling", "Frontface Culling")
+
+    header, body = settings_panel("bmd_material_misc")
+    header.label(text="Misc")
+    settings_reset(header, "dither")
+    if body:
+        _draw_settings_field(body, mat.bmd, "dither", "Dither")
 
 
 def _draw_textures_content(layout, mat, owner):
@@ -126,7 +209,7 @@ def _draw_textures_content(layout, mat, owner):
             # image from the user, so highlight the texture dropdown itself.
             missing = owner_slot.image is None
             index_cell = row.column()
-            index_cell.ui_units_x = 0.8
+            index_cell.ui_units_x = 0.4
             index_cell.alert = missing
             index_cell.label(text=f"[{slot}]")
             selector = row.row()
@@ -144,15 +227,16 @@ def _draw_textures_content(layout, mat, owner):
                                   text="", icon="X")
             op.slot = slot
     else:
-        if owner is not None and not items:
-            layout.label(text="Add textures in the J3D → Textures first",
-                         icon="INFO")
+        if owner is not None:
+            if not items:
+                layout.label(text="Add textures in the J3D → Textures first", icon="INFO")
+            elif not slots:
+                layout.label(text="No textures", icon="INFO")
     if owner is None:
         layout.label(text="No BMD texture list for this material", icon="INFO")
     elif items:
         if len(slots) < 8:
-            layout.menu("BMD_MT_material_add_texture", text="Add Texture",
-                        icon="ADD")
+            layout.menu("BMD_MT_material_add_texture", text="Add Texture", icon="ADD")
 
 
 def _shader_param_label(layout, text, used=True):
@@ -162,6 +246,14 @@ def _shader_param_label(layout, text, used=True):
     name.enabled = bool(used)
     name.label(text=text)
     return name
+
+
+def _draw_settings_field(layout, data, prop, label):
+    """One Settings field aligned like the Texture Matrix rows."""
+    row = layout.row(align=True)
+    split = row.split(factor=0.42)
+    _shader_param_label(split, label)
+    split.prop(data, prop, text="")
 
 
 def _shader_value_ops(layout, mat, kind, index, clipboard=""):
@@ -192,6 +284,13 @@ def _draw_shader_color_row(layout, mat, params, kind, index, label, prop,
     _shader_param_label(split, label, used)
     values = split.row(align=True)
     values.prop(params, prop, text="")
+    if kind == "tevColor":
+        raw_cell = values.row(align=True)
+        raw_op = raw_cell.operator(
+            "bmd.shader_color_edit_raw", text="", icon="OPTIONS")
+        raw_op.material_name = mat.name
+        raw_op.kind = kind
+        raw_op.index = int(index)
     _shader_value_ops(values, mat, kind, index, clipboard)
     reset_cell = values.row(align=True)
     reset_cell.enabled = not bm.shader_parameter_is_default(
@@ -213,17 +312,44 @@ def _draw_shader_xy_row(layout, group, prop, label):
     halves.prop(group, prop, index=1, text="Y")
 
 
-def _draw_shader_params_content(layout, mat, section=None,
-                                colors=None, matrices=None):
-    """Editable MAT3 colors and texture matrices used by the shader."""
+def _draw_shader_xyz_row(layout, group, prop, label):
+    row = layout.row(align=True)
+    split = row.split(factor=0.42)
+    _shader_param_label(split, label)
+    values = split.row(align=True)
+    thirds = values.split(factor=1.0 / 3.0)
+    thirds.prop(group, prop, index=0, text="X")
+    rest = thirds.split(factor=0.5)
+    rest.prop(group, prop, index=1, text="Y")
+    rest.prop(group, prop, index=2, text="Z")
+
+
+def _matrix_texture_image(material, owner, index):
+    """Image of the first texture stage driven by a texture matrix."""
     from . import blender_mat as bm
 
-    if colors is None:
-        colors = bm.shader_color_parameters(mat)
-    if matrices is None:
-        matrices = bm.shader_matrix_parameters(mat)
-    if colors or matrices:
-        bm.schedule_shader_parameter_sync(mat)
+    if owner is None:
+        return None
+    data = bm.material_data(material) or {}
+    try:
+        material_slots = bc.material_texture_slots(material, owner)
+    except Exception:
+        material_slots = []
+    for slot, _info in bm._matrix_slots(data, index):
+        if not (0 <= slot < len(material_slots)):
+            continue
+        owner_index = material_slots[slot]
+        if (owner_index is not None
+                and 0 <= owner_index < len(owner.bmd_texture_list)):
+            image = owner.bmd_texture_list[owner_index].image
+            if image is not None:
+                return image
+    return None
+
+
+def _shader_param_context(mat):
+    """Shared state for the Colors and Matrices tabs."""
+    from . import blender_mat as bm
 
     params = mat.bmd.shader_params
     data = bm.material_data(mat) or {}
@@ -232,57 +358,129 @@ def _draw_shader_params_content(layout, mat, section=None,
         clipboard = bpy.context.window_manager.clipboard or ""
     except Exception:
         clipboard = ""
+    return params, data, defaults, clipboard
 
-    if section in (None, "COLORS"):
-        if not colors:
-            layout.label(text="No shader colors", icon="INFO")
+
+def _draw_colors_content(layout, mat, colors=None):
+    """Editable MAT3 material and TEV colors used by the shader."""
+    from . import blender_mat as bm
+
+    if colors is None:
+        colors = bm.shader_color_parameters(mat)
+    if colors:
+        bm.schedule_shader_parameter_sync(mat)
+    if not colors:
+        layout.label(text="No shader colors", icon="INFO")
+        return
+
+    params, data, defaults, clipboard = _shader_param_context(mat)
+    mat_color = next((row for row in colors if row[0] == "matColor"), None)
+    if mat_color is not None:
+        _draw_shader_color_row(layout, mat, params, *mat_color,
+                               clipboard=clipboard, data=data,
+                               defaults=defaults)
+
+    split = layout.split(factor=0.5)
+    c_column = split.column(align=True)
+    k_column = split.column(align=True)
+    for row in colors:
+        kind, index, label, prop, used = row
+        if kind == "tevColor":
+            _draw_shader_color_row(c_column, mat, params, *row,
+                                   clipboard=clipboard, data=data,
+                                   defaults=defaults)
+        elif kind == "kColor":
+            _draw_shader_color_row(k_column, mat, params, *row,
+                                   clipboard=clipboard, data=data,
+                                   defaults=defaults)
+
+
+def _draw_matrices_content(layout, mat, matrices=None, owner=None):
+    """Editable MAT3 texture matrices used by the shader."""
+    from . import blender_mat as bm
+
+    if matrices is None:
+        matrices = bm.shader_matrix_parameters(mat)
+    if matrices:
+        bm.schedule_shader_parameter_sync(mat)
+    if not matrices:
+        layout.label(text="No texture matrices used", icon="INFO")
+        return
+
+    params, data, defaults, clipboard = _shader_param_context(mat)
+    scene = getattr(bpy.context, "scene", None)
+    view = str(getattr(scene, "bmd_matrix_view", "TEXTURE"))
+    if scene is not None:
+        mode_row = layout.row(align=True)
+        mode_row.prop(scene, "bmd_matrix_view", expand=True)
+        if view == "EFFECT":
+            layout.prop(scene, "bmd_matrix_show_all",
+                        text="Show All Values")
+    for index, label in matrices:
+        item = layout.box()
+        header = item.row(align=True)
+        image = _matrix_texture_image(mat, owner, index)
+        icon_value = _preview_icon(image) if image is not None else 0
+        if icon_value:
+            header.label(text="", icon_value=icon_value)
         else:
-            mat_color = next((row for row in colors if row[0] == "matColor"),
-                             None)
-            if mat_color is not None:
-                _draw_shader_color_row(layout, mat, params, *mat_color,
-                                       clipboard=clipboard, data=data,
-                                       defaults=defaults)
+            header.label(text="", icon="TEXTURE")
+        header.label(text=label)
+        _shader_value_ops(header, mat, "texMtx", index, clipboard)
+        reset_cell = header.row(align=True)
+        reset_cell.enabled = not bm.shader_parameter_is_default(
+            mat, "texMtx", index, data=data, defaults=defaults)
+        op = reset_cell.operator("bmd.shader_param_reset", text="",
+                                 icon="LOOP_BACK")
+        op.material_name = mat.name
+        op.kind = "texMtx"
+        op.index = index
 
-            split = layout.split(factor=0.5)
-            c_column = split.column(align=True)
-            k_column = split.column(align=True)
-            for row in colors:
-                kind, index, label, prop, used = row
-                if kind == "tevColor":
-                    _draw_shader_color_row(c_column, mat, params, *row,
-                                           clipboard=clipboard, data=data,
-                                           defaults=defaults)
-                elif kind == "kColor":
-                    _draw_shader_color_row(k_column, mat, params, *row,
-                                           clipboard=clipboard, data=data,
-                                           defaults=defaults)
-
-    if section in (None, "MATRICES"):
-        if not matrices:
-            layout.label(text="No texture matrices", icon="INFO")
-        for index, label in matrices:
-            item = layout.box()
-            header = item.row(align=True)
-            header.label(text=label)
-            _shader_value_ops(header, mat, "texMtx", index, clipboard)
-            reset_cell = header.row(align=True)
-            reset_cell.enabled = not bm.shader_parameter_is_default(
-                mat, "texMtx", index, data=data, defaults=defaults)
-            op = reset_cell.operator("bmd.shader_param_reset", text="",
-                                     icon="LOOP_BACK")
-            op.material_name = mat.name
-            op.kind = "texMtx"
-            op.index = index
-
-            group = getattr(params, f"tex{index}")
+        group = getattr(params, f"tex{index}")
+        if view == "EFFECT":
+            effect = int(group.effect)
+            used_rows = bc.tex_effect_used_rows(effect)
+            show_all = bool(getattr(scene, "bmd_matrix_show_all", False))
+            uses_matrix = bc.tex_effect_uses_matrix(effect)
+            effect_row = item.row(align=True)
+            effect_split = effect_row.split(factor=0.42)
+            _shader_param_label(effect_split, "Effect")
+            effect_split.prop(group, "effect", text="")
+            if not uses_matrix:
+                item.label(
+                    text="This Effect does not read the Effect Matrix",
+                    icon="INFO")
+            if not uses_matrix and not show_all:
+                continue
+            matrix = [float(value) for value in group.matrix]
+            scale = tuple(
+                (sum(matrix[row * 4 + column] ** 2
+                     for row in range(used_rows))) ** 0.5
+                for column in range(3))
+            axes = item.box()
+            for column, name in enumerate(("X Axis", "Y Axis", "Z Axis",
+                                           "Offset")):
+                line = axes.row(align=True)
+                split = line.split(factor=0.3)
+                _shader_param_label(split, name)
+                values = split.row(align=True)
+                count = 4 if show_all else used_rows
+                for row in range(count):
+                    values.prop(group, "matrix", index=row * 4 + column,
+                                text=("X", "Y", "Z", "W")[row])
+        else:
             _draw_shader_xy_row(item, group, "location", "Location")
             rotation = item.row(align=True)
             split = rotation.split(factor=0.42)
             _shader_param_label(split, "Rotation")
-            # Native ANGLE field: Blender draws the degree sign inside it.
+            # Native ANGLE field: Blender draws the degree sign inside.
             split.row(align=True).prop(group, "rotation", text="")
             _draw_shader_xy_row(item, group, "scale", "Scale")
+            _draw_shader_xyz_row(item, group, "center", "Center")
+            maya_row = item.row(align=True)
+            maya_split = maya_row.split(factor=0.42)
+            _shader_param_label(maya_split, "Maya SRT")
+            maya_split.prop(group, "maya", text="")
 
 
 def _texture_index_cell(row):
@@ -380,15 +578,18 @@ def _btp_menu(layout, menu_id, text, image, alert=False):
     return layout.menu(menu_id, text=text, icon="TEXTURE")
 
 
-def _track_key_op(layout, material, track_type, brk_no=0, tex_no=0):
+def _track_key_op(layout, material, track_type, brk_no=0, tex_no=0, btk_no=0):
     """Standard Animate Property diamond for one material track."""
-    from . import bpk_preview, btp_preview, brk_preview
+    from . import bpk_preview, btp_preview, brk_preview, btk_preview
 
     frame = int(bpy.context.scene.frame_current)
     if track_type == "BRK":
         table, index = bc.brk_track_item(brk_no)
         keyed = brk_preview.keyed_at(material, table, index, frame)
         has_keys = brk_preview.has_keys(material, table, index)
+    elif track_type == "BTK":
+        keyed = btk_preview.keyed_at(material, btk_no, frame)
+        has_keys = btk_preview.has_keys(material, btk_no)
     elif track_type == "BTP":
         keyed = btp_preview.keyed_at(material, tex_no, frame)
         has_keys = btp_preview.has_keys(material, tex_no)
@@ -408,9 +609,10 @@ def _track_key_op(layout, material, track_type, brk_no=0, tex_no=0):
     op.track_type = track_type
     op.brk_no = int(brk_no)
     op.tex_no = int(tex_no)
+    op.btk_no = int(btk_no)
 
 
-def _track_value_ops(layout, material, track_type, brk_no, payload):
+def _track_value_ops(layout, material, track_type, brk_no, payload, btk_no=0):
     """Copy / paste buttons for one material track value."""
     cell = layout.row(align=True)
     op = cell.operator("bmd.material_track_value_copy", text="",
@@ -418,6 +620,7 @@ def _track_value_ops(layout, material, track_type, brk_no, payload):
     op.material_name = material.name
     op.track_type = track_type
     op.brk_no = int(brk_no)
+    op.btk_no = int(btk_no)
     cell = layout.row(align=True)
     cell.enabled = payload is not None
     op = cell.operator("bmd.material_track_value_paste", text="",
@@ -425,21 +628,26 @@ def _track_value_ops(layout, material, track_type, brk_no, payload):
     op.material_name = material.name
     op.track_type = track_type
     op.brk_no = int(brk_no)
+    op.btk_no = int(btk_no)
 
 
-def _draw_btp_box(layout, mat, owner):
+def _draw_animation_content(layout, mat, owner):
     from . import animation_registry as anim
     from . import blender_mat as bm
 
-    box = layout.box()
-    box.label(text="Material Animation", icon="ANIM")
+    # The tab content already lives in the shared tab group; no extra box.
+    box = layout
     tracks = mat.bmd.tracks
-    owner_name = owner.name if owner is not None else ""
+    
+    if not tracks:
+        box.label(text="No animation tracks", icon="INFO")
+    
     try:
         clipboard = bpy.context.window_manager.clipboard
     except Exception:
         clipboard = ""
     clipboard_payload = bm.color_clipboard_data(clipboard)
+    matrix_payload = bm.matrix_clipboard_data(clipboard)
     usage = {(kind, index): is_used
              for kind, index, _label, _prop, is_used
              in bm.shader_color_parameters(mat)}
@@ -474,11 +682,44 @@ def _draw_btp_box(layout, mat, owner):
             row.prop(mat, "bmd_bpk_color", text="")
             _track_value_ops(row, mat, "BPK", 0, clipboard_payload)
         elif track.type == "BRK":
-            table, colour_index = bc.brk_track_item(track.brk_no)
+            table, _colour_index = bc.brk_track_item(track.brk_no)
             row.label(text=f"TEV Color {bc.brk_track_label(track.brk_no)}")
-            row.prop(mat, bc.brk_color_path(table, colour_index), text="")
+            # Spacer to compensate Raw Color button
+            if table == "c":
+                row.separator(factor=3.4)
+            row.prop(track, "color", text="")
+            if table == "c":
+                raw_cell = row.row(align=True)
+                raw_op = raw_cell.operator(
+                    "bmd.material_track_color_edit_raw", text="",
+                    icon="OPTIONS")
+                raw_op.material_name = mat.name
+                raw_op.brk_no = int(track.brk_no)
             _track_value_ops(row, mat, "BRK", int(track.brk_no),
                              clipboard_payload)
+        elif track.type == "BTK":
+            matrix_index = int(track.btk_no)
+            label_cell = row.row()
+            label_cell.ui_units_x = 5.6
+            label_cell.label(text=bm.texture_matrix_short_label(
+                bm.material_data(mat) or {}, matrix_index))
+            location_cell = row.row(align=True)
+            location_cell.ui_units_x = 4.6
+            location_cell.prop(track, "location", text="")
+            rotation_cell = row.row(align=True)
+            rotation_cell.ui_units_x = 2.3
+            rotation_cell.prop(track, "rotation", text="")
+            scale_cell = row.row(align=True)
+            scale_cell.ui_units_x = 4.6
+            scale_cell.prop(track, "scale", text="")
+            center_cell = row.row(align=True)
+            center_op = center_cell.operator(
+                "bmd.material_track_center_edit", text="",
+                icon="PIVOT_BOUNDBOX")
+            center_op.material_name = mat.name
+            center_op.btk_no = matrix_index
+            _track_value_ops(row, mat, "BTK", 0, matrix_payload,
+                             btk_no=matrix_index)
         else:
             row.label(text=track.type)
         op = row.operator("bmd.material_track_remove", text="", icon="X")
@@ -491,8 +732,9 @@ def _draw_btp_box(layout, mat, owner):
             _track_key_op(row, mat, "BPK")
         elif track.type == "BRK":
             _track_key_op(row, mat, "BRK", brk_no=int(track.brk_no))
-    # Keep Add Track visible even when the Texture Index limit is reached;
-    # other material animation types will be added here as well.
+        elif track.type == "BTK":
+            _track_key_op(row, mat, "BTK", btk_no=int(track.btk_no))
+    
     box.menu("BMD_MT_btp_add_track", text="Add Track", icon="ADD")
 
 
@@ -715,10 +957,6 @@ class BMD_PT_utility(Panel):
         column.operator(BMD_OT_set_30_fps.bl_idname, text="Set 30 FPS",
                         icon="TIME")
 
-        column.separator()
-
-        column.prop(context.scene, "bmd_dithered_translucency")
-
 
 class BMD_PT_animations(Panel):
     bl_idname = "BMD_PT_animations"
@@ -798,21 +1036,6 @@ class BMD_PT_animations(Panel):
             icon_name = anim.FORMAT_ICONS.get(track.format, "DOT")
             box.label(text=f"{track.format}: {track.target}",
                       icon=icon_name)
-
-
-def _texture_mesh(context, owner=None):
-    """Selected mesh, or the first mesh deformed by *owner*."""
-    obj = context.active_object
-    if obj is not None and obj.type == "MESH":
-        return obj
-    for selected in context.selected_objects:
-        if selected.type == "MESH":
-            return selected
-    if owner is not None:
-        for candidate in bpy.data.objects:
-            if candidate.type == "MESH" and bc.target_armature(candidate) == owner:
-                return candidate
-    return None
 
 
 _LAST_MODEL = None
@@ -915,14 +1138,6 @@ def _material_texture_slots(mat, owner=None):
     return out
 
 
-def _texture_label_for_key(owner, key):
-    if owner is not None:
-        for i, slot in enumerate(owner.bmd_texture_list):
-            if bc.texture_slot_key(slot) == key:
-                return f"{i}: {slot.name or key}"
-    return key
-
-
 def _set_material_texname(mat, slot, key):
     stored = mat.get("bmd_material")
     if not stored:
@@ -946,6 +1161,7 @@ def _set_material_texture(mat, slot, image, texture_index, owner=None):
     if image is None and node is not None:
         # Selecting an empty BMD texture slot must clear the old image.
         node.image = None
+        blender_mat.refresh_texture_wrap(node, mat)
     key = bc.texture_key(image) if image is not None else ""
 
     if owner is not None and 0 <= texture_index < len(owner.bmd_texture_list):
@@ -1517,7 +1733,7 @@ class BMD_PT_textures(Panel):
 def menu_import(self, context):
     self.layout.operator("import_scene.bmd", text="J3D Model (.bmd/.bdl)")
     self.layout.operator("import_image.bti", text="J3D Textures (.bti)")
-    self.layout.operator("import_anim.j3d", text="J3D Animations (.bck/.blk/.btp/.bpk/.brk)")
+    self.layout.operator("import_anim.j3d", text="J3D Animations (.bck/.blk/.btp/.bpk/.brk/.btk)")
     self.layout.operator("import_scene.kcl", text="TP Collision (.kcl)")
     self.layout.operator("bmd_shape_keys.import_files", text="J3D Shape Keys (.bls)")
     self.layout.operator("bmd_shape_keys.import_folder", text="J3D Shape Keys from Folder (.bls)")
@@ -1530,13 +1746,13 @@ def menu_image_import_bti(self, context):
 def menu_export(self, context):
     self.layout.operator("export_scene.bmd", text="J3D Model (.bmd)")
     self.layout.operator("export_scene.bti", text="J3D Textures (.bti)")
-    self.layout.operator("export_anim.j3d", text="J3D Animations (.bck/.blk/.btp/.bpk/.brk)")
+    self.layout.operator("export_anim.j3d", text="J3D Animations (.bck/.blk/.btp/.bpk/.brk/.btk)")
     self.layout.operator("export_scene.kcl", text="TP Collision (.kcl)")
     self.layout.operator("bmd_shape_keys.export_files", text="J3D Shape Keys (.bls)")
 
 
 CREATE_MODE_ITEMS = tuple(item for item in bc.RENDER_ITEMS
-                           if item[0] != "AUTO")
+                           if item[0] in ("OPAQUE", "CUTOUT", "TRANSLUCENT"))
 
 
 def _run_material_create(operator, context, mode):
@@ -1550,31 +1766,6 @@ def _run_material_create(operator, context, mode):
         return {"CANCELLED"}
     blender_mat.create_material(material, owner, mode)
     return {"FINISHED"}
-
-
-def _make_create_operator(mode, label, description):
-    """One operator per render mode so the menu item gets its own tooltip."""
-    class_name = f"BMD_OT_material_create_{mode.lower()}"
-
-    class _CreateOperator(Operator):
-        bl_idname = f"bmd.material_create_{mode.lower()}"
-        bl_label = label
-        bl_description = description
-        bl_options = {"REGISTER", "UNDO"}
-
-        material_name: StringProperty(options={"HIDDEN"})
-        owner_name: StringProperty(options={"HIDDEN"})
-
-        def execute(self, context):
-            return _run_material_create(self, context, mode)
-
-    _CreateOperator.__name__ = class_name
-    _CreateOperator.__qualname__ = class_name
-    return _CreateOperator
-
-
-CREATE_OPERATORS = tuple(_make_create_operator(*item)
-                         for item in CREATE_MODE_ITEMS)
 
 
 class BMD_OT_material_rebuild(Operator):
@@ -1595,6 +1786,43 @@ class BMD_OT_material_rebuild(Operator):
             self.report({"WARNING"}, "Could not rebuild this material")
             return {"CANCELLED"}
         return {"FINISHED"}
+
+
+class BMD_OT_material_preset(Operator):
+    bl_idname = "bmd.material_preset"
+    bl_label = "Apply Blend Preset"
+    bl_description = "Apply one of the standard blend presets to this material"
+    bl_options = {"REGISTER", "UNDO"}
+
+    material_name: StringProperty(options={"HIDDEN"})
+    mode: StringProperty()
+
+    def execute(self, context):
+        from . import blender_mat as bm
+
+        material = (bpy.data.materials.get(self.material_name)
+                    if self.material_name else context.material)
+        if material is None or not hasattr(material, "bmd"):
+            return {"CANCELLED"}
+        mode = str(self.mode or "")
+        if mode not in PRESET_MODES:
+            return {"CANCELLED"}
+        if not bm.apply_preset(material, mode):
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class BMD_MT_material_preset(Menu):
+    bl_idname = "BMD_MT_material_preset"
+    bl_label = "Blend Presets"
+
+    def draw(self, context):
+        layout = self.layout
+        material = context.material
+        for identifier, label, _description in PRESET_ITEMS:
+            op = layout.operator("bmd.material_preset", text=label)
+            op.material_name = material.name if material is not None else ""
+            op.mode = identifier
 
 
 class BMD_OT_material_create(Operator):
@@ -1839,35 +2067,19 @@ class BMD_OT_material_shader_export(Operator, ExportHelper):
         return {"FINISHED"}
 
 
-class BMD_OT_material_create_menu(Operator):
-    bl_idname = "bmd.material_create_menu"
-    bl_label = "Create BMD Material"
-    bl_description = "Create the BMD preview nodes for this material"
+class BMD_OT_noop(Operator):
+    bl_idname = "bmd.noop"
+    bl_label = "No Operation"
     bl_options = {"INTERNAL"}
 
-    def invoke(self, context, event):
-        material = context.material
-        owner = _texture_owner(context)
-        if material is None or owner is None:
-            self.report({"ERROR"}, "Select a BMD model first")
-            return {"CANCELLED"}
-
-        def draw(menu, _context):
-            for operator, (_mode, label, _description) in zip(
-                    CREATE_OPERATORS, CREATE_MODE_ITEMS):
-                item = menu.layout.operator(operator.bl_idname, text=label)
-                item.material_name = material.name
-                item.owner_name = owner.name
-
-        context.window_manager.popup_menu(
-            draw, title="Create BMD Material", icon="MATERIAL")
+    def execute(self, context):
         return {"FINISHED"}
 
 
 class BMD_OT_shader_param_reset(Operator):
     bl_idname = "bmd.shader_param_reset"
-    bl_label = "Reset Shader Parameter"
-    bl_description = "Reset this shader parameter to its original value"
+    bl_label = "Reset"
+    bl_description = "Reset to original value"
     bl_options = {"REGISTER", "UNDO"}
 
     material_name: StringProperty(options={"HIDDEN"})
@@ -1880,6 +2092,10 @@ class BMD_OT_shader_param_reset(Operator):
         material = (bpy.data.materials.get(self.material_name)
                     if self.material_name else context.material)
         if material is None:
+            return {"CANCELLED"}
+        if (self.kind in {"blend", "alpha_compare", "depth", "culling",
+                          "dither"}
+                and bm.shader_group_is_default(material, self.kind)):
             return {"CANCELLED"}
         if not bm.reset_shader_parameter(material, self.kind, int(self.index)):
             return {"CANCELLED"}
@@ -1912,6 +2128,189 @@ class BMD_OT_shader_value_copy(Operator):
         return {"FINISHED"}
 
 
+class BMD_OT_material_track_center_edit(Operator):
+    bl_idname = "bmd.material_track_center_edit"
+    bl_label = "Edit Matrix Center"
+    bl_description = "Edit the constant texture-space pivot of this matrix"
+    bl_options = {"REGISTER", "UNDO"}
+
+    material_name: StringProperty(options={"HIDDEN"})
+    btk_no: IntProperty(default=0, min=0, max=bc.BTK_MATRIX_COUNT - 1)
+
+    def _material(self, context):
+        return (bpy.data.materials.get(self.material_name)
+                if self.material_name else context.material)
+
+    def invoke(self, context, _event):
+        if self._material(context) is None:
+            return {"CANCELLED"}
+        return context.window_manager.invoke_popup(self, width=300)
+
+    def draw(self, context):
+        material = self._material(context)
+        layout = self.layout
+        if material is None:
+            layout.label(text="Material not found", icon="ERROR")
+            return
+        index = int(self.btk_no)
+        from . import blender_mat as bm
+        prefix = "Post Mtx" if bc.btk_is_post(index) else "Tex Matrix"
+        layout.label(text=f"{prefix} {bm._matrix_display_index(index)} · "
+                          f"Center", icon="PIVOT_BOUNDBOX")
+        box = layout.box()
+        track = next((item for item in material.bmd.tracks
+                      if item.type == "BTK" and int(item.btk_no) == index),
+                     None)
+        if track is None:
+            box.label(text="BTK track not found", icon="ERROR")
+            return
+        for axis, component in (("X", 0), ("Y", 1), ("Z", 2)):
+            row = box.row(align=True)
+            split = row.split(factor=0.25)
+            _shader_param_label(split, axis)
+            split.prop(track, "center", index=component, text="")
+
+    def execute(self, context):
+        return {"FINISHED"}
+
+
+class BMD_OT_material_track_color_edit(Operator):
+    bl_idname = "bmd.material_track_color_edit_raw"
+    bl_label = "Edit Raw TEV Color"
+    bl_description = ("Edit the raw components of this TEV color: signed s10 "
+                      "for C registers, 0..255 bytes for K registers")
+    bl_options = {"REGISTER", "UNDO"}
+
+    material_name: StringProperty(options={"HIDDEN"})
+    brk_no: IntProperty(default=0, min=0, max=bc.BRK_TRACK_COUNT - 1)
+    raw: IntVectorProperty(
+        name="Raw", size=4, min=-32768, max=32767, default=(0, 0, 0, 255),
+        options=set())
+
+    def _material(self, context):
+        return (bpy.data.materials.get(self.material_name)
+                if self.material_name else context.material)
+
+    def invoke(self, context, _event):
+        material = self._material(context)
+        if material is None:
+            return {"CANCELLED"}
+        from . import brk_preview
+
+        table, index = bc.brk_track_item(self.brk_no)
+        frame = int(context.scene.frame_current)
+        values = brk_preview.current_color(material, table, index, frame)
+        self.raw = tuple(max(-32768, min(32767, int(round(float(value)))))
+                         for value in values)
+        return context.window_manager.invoke_props_dialog(self, width=340)
+
+    def draw(self, context):
+        material = self._material(context)
+        layout = self.layout
+        if material is None:
+            layout.label(text="Material not found", icon="ERROR")
+            return
+        table, _index = bc.brk_track_item(self.brk_no)
+        label = bc.brk_track_label(self.brk_no)
+        layout.label(text=f"TEV Color {label} · Raw", icon="OPTIONS")
+        layout.label(
+            text=("C registers: signed s10, -1024..1023" if table == "c"
+                  else "K registers: GXColor bytes, 0..255"))
+        box = layout.box()
+        for channel, channel_label in enumerate(("R", "G", "B", "A")):
+            row = box.row(align=True)
+            split = row.split(factor=0.22)
+            split.alignment = "RIGHT"
+            split.label(text=channel_label)
+            split.prop(self, "raw", index=channel, text="")
+        if table == "k":
+            layout.label(text="Values outside 0..255 are clamped", icon="INFO")
+        else:
+            layout.label(text="Values outside s16 are clamped", icon="INFO")
+
+    def execute(self, context):
+        material = self._material(context)
+        if material is None:
+            return {"CANCELLED"}
+        from . import brk_preview
+
+        table, index = bc.brk_track_item(self.brk_no)
+        raw = tuple(max(-32768, min(32767, int(value)))
+                    for value in self.raw)
+        if table == "k":
+            raw = tuple(max(0, min(255, value)) for value in raw)
+        if bc.auto_key_enabled(context):
+            brk_preview.auto_key(
+                material, "kColor" if table == "k" else "tevColor",
+                index, raw, context)
+        else:
+            brk_preview.set_track_value(material, table, index, raw)
+        return {"FINISHED"}
+
+
+class BMD_OT_shader_color_edit_raw(Operator):
+    bl_idname = "bmd.shader_color_edit_raw"
+    bl_label = "Edit Raw Color"
+    bl_description = ("Edit the raw MAT3 components of this TEV color: signed "
+                      "s10 for C registers, 0..255 bytes for K registers")
+    bl_options = {"REGISTER", "UNDO"}
+
+    material_name: StringProperty(options={"HIDDEN"})
+    kind: StringProperty(default="tevColor", options={"HIDDEN"})
+    index: IntProperty(default=0, min=0, max=3)
+    raw: IntVectorProperty(
+        name="Raw", size=4, min=-32768, max=32767, default=(0, 0, 0, 255),
+        options=set())
+
+    def _material(self, context):
+        return (bpy.data.materials.get(self.material_name)
+                if self.material_name else context.material)
+
+    def invoke(self, context, _event):
+        material = self._material(context)
+        if material is None:
+            return {"CANCELLED"}
+        from . import blender_mat as bm
+
+        values = bm.get_shader_color_raw(material, self.kind, int(self.index))
+        self.raw = tuple(max(-32768, min(32767, int(round(float(value)))))
+                         for value in values)
+        return context.window_manager.invoke_props_dialog(self, width=340)
+
+    def draw(self, context):
+        material = self._material(context)
+        layout = self.layout
+        if material is None:
+            layout.label(text="Material not found", icon="ERROR")
+            return
+        table = "K" if self.kind == "kColor" else "C"
+        layout.label(text=f"{table}{int(self.index)} · Raw", icon="OPTIONS")
+        layout.label(
+            text=("C registers: signed s10, -1024..1023" if table == "C"
+                  else "K registers: GXColor bytes, 0..255"))
+        box = layout.box()
+        for channel, channel_label in enumerate(("R", "G", "B", "A")):
+            row = box.row(align=True)
+            split = row.split(factor=0.22)
+            split.alignment = "RIGHT"
+            split.label(text=channel_label)
+            split.prop(self, "raw", index=channel, text="")
+        if table == "K":
+            layout.label(text="Values outside 0..255 are clamped", icon="INFO")
+        else:
+            layout.label(text="Values outside s16 are clamped", icon="INFO")
+
+    def execute(self, context):
+        material = self._material(context)
+        if material is None:
+            return {"CANCELLED"}
+        from . import blender_mat as bm
+
+        bm.set_shader_color_raw(material, self.kind, int(self.index),
+                                self.raw)
+        return {"FINISHED"}
+
+
 class BMD_OT_material_track_value_copy(Operator):
     bl_idname = "bmd.material_track_value_copy"
     bl_label = "Copy Material Track Value"
@@ -1921,20 +2320,29 @@ class BMD_OT_material_track_value_copy(Operator):
     material_name: StringProperty(options={"HIDDEN"})
     track_type: StringProperty(default="BPK")
     brk_no: IntProperty(default=0, min=0, max=bc.BRK_TRACK_COUNT - 1)
+    btk_no: IntProperty(default=0, min=0, max=bc.BTK_MATRIX_COUNT - 1)
 
     def execute(self, context):
         from . import blender_mat as bm
+        from . import btk_preview
 
         material = (bpy.data.materials.get(self.material_name)
                     if self.material_name else context.material)
         if material is None:
             return {"CANCELLED"}
-        if self.track_type == "BRK":
+        if self.track_type == "BTK":
+            text = btk_preview.matrix_text(material, int(self.btk_no))
+            if not text:
+                return {"CANCELLED"}
+        elif self.track_type == "BRK":
+            from . import brk_preview
+
             table, index = bc.brk_track_item(self.brk_no)
-            raw_values = [int(round(float(value) * 255.0)) for value in getattr(
-                material, bc.brk_color_path(table, index))]
+            raw_values = [int(round(float(value))) for value in
+                          brk_preview.current_color(material, table, index)]
             text = bm.color_clipboard_text(
-                bm._bmd_rgba(raw_values, wrap=True), "BRK", raw_values)
+                bm._bmd_rgba(raw_values, wrap=True), "BRK", raw_values,
+                track_table=table)
         else:
             values = [float(value) for value in material.bmd_bpk_color]
             text = bm.color_clipboard_text(values, "BPK", values)
@@ -1949,21 +2357,45 @@ class BMD_OT_material_track_value_copy(Operator):
 class BMD_OT_material_track_value_paste(Operator):
     bl_idname = "bmd.material_track_value_paste"
     bl_label = "Paste Material Track Value"
-    bl_description = "Paste a color from the clipboard"
+    bl_description = "Paste a color or texture matrix from the clipboard"
     bl_options = {"REGISTER", "UNDO"}
 
     material_name: StringProperty(options={"HIDDEN"})
     track_type: StringProperty(default="BPK")
     brk_no: IntProperty(default=0, min=0, max=bc.BRK_TRACK_COUNT - 1)
+    btk_no: IntProperty(default=0, min=0, max=bc.BTK_MATRIX_COUNT - 1)
 
     def execute(self, context):
         from . import blender_mat as bm
-        from . import bpk_preview, brk_preview
+        from . import bpk_preview, brk_preview, btk_preview
 
         material = (bpy.data.materials.get(self.material_name)
                     if self.material_name else context.material)
         if material is None:
             return {"CANCELLED"}
+        if self.track_type == "BTK":
+            try:
+                text = context.window_manager.clipboard
+            except Exception:
+                text = ""
+            data = btk_preview.clipboard_values(text)
+            if data is None:
+                self.report(
+                    {"WARNING"},
+                    "Clipboard does not contain a compatible texture matrix")
+                return {"CANCELLED"}
+            location, rotation, scale, center = data
+            if center is None:
+                center = btk_preview.current_values(
+                    material, int(self.btk_no))[3]
+            values = (location, rotation, scale, center)
+            if bc.auto_key_enabled(context):
+                btk_preview.auto_key(material, int(self.btk_no), values,
+                                      context)
+            else:
+                btk_preview.set_track_value(material, int(self.btk_no),
+                                            values)
+            return {"FINISHED"}
         try:
             data = bm.color_clipboard_data(
                 context.window_manager.clipboard)
@@ -1975,7 +2407,7 @@ class BMD_OT_material_track_value_paste(Operator):
             return {"CANCELLED"}
         if self.track_type == "BRK":
             table, index = bc.brk_track_item(self.brk_no)
-            raw = bm.color_clipboard_raw(data)
+            raw = bm.color_clipboard_raw_for_table(data, table)
             if bc.auto_key_enabled(context):
                 brk_preview.auto_key(
                     material, "kColor" if table == "k" else "tevColor",
@@ -2001,6 +2433,7 @@ class BMD_OT_material_track_insert_key(Operator):
     material_name: StringProperty(options={"HIDDEN"})
     track_type: StringProperty(default="BPK")
     brk_no: IntProperty(default=0, min=0, max=bc.BRK_TRACK_COUNT - 1)
+    btk_no: IntProperty(default=0, min=0, max=bc.BTK_MATRIX_COUNT - 1)
     tex_no: IntProperty(default=0, min=0, max=7)
     mode: EnumProperty(
         name="Mode",
@@ -2010,7 +2443,7 @@ class BMD_OT_material_track_insert_key(Operator):
         default="TOGGLE", options={"HIDDEN"})
 
     def execute(self, context):
-        from . import bpk_preview, btp_preview, brk_preview
+        from . import bpk_preview, btp_preview, brk_preview, btk_preview
 
         material = (bpy.data.materials.get(self.material_name)
                     if self.material_name else context.material)
@@ -2019,12 +2452,22 @@ class BMD_OT_material_track_insert_key(Operator):
         scene = getattr(context, "scene", None)
         frame = int(scene.frame_current) if scene is not None else 0
 
-        if self.track_type == "BRK":
+        if self.track_type == "BTK":
+            index = int(self.btk_no)
+            values = btk_preview.held_values(material, index, frame)
+            if values is None:
+                values = btk_preview.current_values(material, index)
+            keyed = btk_preview.keyed_at(material, index, frame)
+            if self.mode == "REMOVE" and not keyed:
+                return {"FINISHED"}
+            if keyed and self.mode != "INSERT":
+                btk_preview.remove_key_at(material, index, frame)
+                btk_preview.set_track_value(material, index, values, frame)
+            else:
+                btk_preview.auto_key(material, index, values, context)
+        elif self.track_type == "BRK":
             table, index = bc.brk_track_item(self.brk_no)
-            raw = brk_preview.held_color(material, table, index, frame)
-            if raw is None:
-                raw = tuple(float(value) * 255.0 for value in getattr(
-                    material, bc.brk_color_path(table, index)))
+            raw = brk_preview.current_color(material, table, index, frame)
             keyed = brk_preview.keyed_at(material, table, index, frame)
             if self.mode == "REMOVE" and not keyed:
                 return {"FINISHED"}
@@ -2094,14 +2537,16 @@ class BMD_OT_shader_value_paste(Operator):
 
 
 def _run_material_track_add(operator, context, track_type):
-    from . import bpk_preview, btp_preview, brk_preview
+    from . import bpk_preview, btp_preview, brk_preview, btk_preview
     material = (bpy.data.materials.get(operator.material_name)
                 if operator.material_name else context.material)
     if material is None:
         return {"CANCELLED"}
     tex_no = int(getattr(operator, "tex_no", 0) or 0)
     brk_no = int(getattr(operator, "brk_no", 0) or 0)
-    bc.ensure_material_track(material, track_type, tex_no, brk_no=brk_no)
+    btk_no = int(getattr(operator, "btk_no", 0) or 0)
+    bc.ensure_material_track(material, track_type, tex_no, brk_no=brk_no,
+                             btk_no=btk_no)
     owner = (bpy.data.objects.get(operator.owner_name)
              if operator.owner_name else _texture_owner(context))
     if track_type == "BTP" and owner is not None:
@@ -2111,6 +2556,8 @@ def _run_material_track_add(operator, context, track_type):
         bpk_preview.prepare_material(material)
     elif track_type == "BRK":
         brk_preview.prepare_material(material)
+    elif track_type == "BTK":
+        btk_preview.initialize_track(material, btk_no)
     return {"FINISHED"}
 
 
@@ -2127,6 +2574,7 @@ def _make_track_operator(track_type, label, description):
         material_name: StringProperty(options={"HIDDEN"})
         owner_name: StringProperty(options={"HIDDEN"})
         tex_no: IntProperty(default=0, min=0, max=7)
+        btk_no: IntProperty(default=0, min=0, max=bc.BTK_MATRIX_COUNT - 1)
 
         def execute(self, context):
             return _run_material_track_add(self, context, track_type)
@@ -2208,48 +2656,161 @@ BRK_COLOR_ADD_OPERATORS = tuple(
     for number in range(bc.BRK_TRACK_COUNT))
 
 
+def _make_btk_matrix_add_operator(number):
+    class _AddMatrix(Operator):
+        bl_idname = f"bmd.material_track_add_btk_{number}"
+        bl_label = f"Texture Matrix {number}"
+        bl_description = f"BTK animation: Texture Matrix {number}"
+        bl_options = {"REGISTER", "UNDO"}
+        matrix_number = number
+
+        material_name: StringProperty(options={"HIDDEN"})
+        owner_name: StringProperty(options={"HIDDEN"})
+        btk_no: IntProperty(default=0, min=0,
+                            max=bc.BTK_MATRIX_COUNT - 1)
+
+        def execute(self, context):
+            self.btk_no = int(type(self).matrix_number)
+            return _run_material_track_add(self, context, "BTK")
+
+    _AddMatrix.__name__ = f"BMD_OT_material_track_add_btk_{number}"
+    _AddMatrix.__qualname__ = _AddMatrix.__name__
+    return _AddMatrix
+
+
+BTK_MATRIX_ADD_OPERATORS = tuple(
+    _make_btk_matrix_add_operator(number)
+    for number in range(bc.BTK_MATRIX_COUNT))
+
+
+def _btk_add_matrix_items(material, post):
+    """BTK matrix indices used by the current shader."""
+    from . import blender_mat as bm
+
+    data = bm.material_data(material) or {}
+    items = []
+    for index in range(bc.BTK_MATRIX_COUNT):
+        if bc.btk_is_post(index) != bool(post):
+            continue
+        if bm._matrix_slots(data, index):
+            items.append(index)
+    return data, items
+
+
+def _draw_btk_add_matrices(layout, context, post):
+    from . import animation_registry as anim
+    from . import blender_mat as bm
+
+    material = _active_material(context)
+    owner = _texture_owner(context)
+    if material is None:
+        layout.label(text="No material")
+        return
+    data, items = _btk_add_matrix_items(material, post)
+    if not items:
+        layout.label(
+            text=("No post texture matrices used" if post
+                  else "No texture matrices used"))
+        return
+    animated = {int(track.btk_no) for track in material.bmd.tracks
+                if track.type == "BTK"}
+    owner_name = owner.name if owner is not None else ""
+    icon_name = anim.FORMAT_ICONS.get("BTK")
+    for index in items:
+        row = layout.column()
+        row.enabled = index not in animated
+        operator_id = BTK_MATRIX_ADD_OPERATORS[index].bl_idname
+        label = bm.texture_matrix_label(data, index)
+        if icon_name:
+            op = row.operator(operator_id, text=label, icon=icon_name)
+        else:
+            op = row.operator(operator_id, text=label)
+        op.material_name = material.name
+        op.owner_name = owner_name
+        op.btk_no = index
+
+
+class BMD_MT_btk_add_matrices(Menu):
+    bl_label = "Texture Matrix"
+    bl_description = "BTK animation: texture matrix SRT"
+
+    def draw(self, context):
+        _draw_btk_add_matrices(self.layout, context, post=False)
+
+
+class BMD_MT_btk_add_post_matrices(Menu):
+    bl_label = "Post Texture Matrix"
+    bl_description = "BTK animation: post texture matrix SRT"
+
+    def draw(self, context):
+        _draw_btk_add_matrices(self.layout, context, post=True)
+
+
+def _brk_color_entries(material):
+    """Color rows used by the TEV shader, with added tracks flagged."""
+    from . import blender_mat as bm
+
+    usage = {(kind, index): is_used
+             for kind, index, _label, _prop, is_used
+             in bm.shader_color_parameters(material)}
+    tracks = material.bmd.tracks
+    brk_added = {int(track.brk_no) for track in tracks
+                 if track.type == "BRK"}
+    bpk_added = any(track.type == "BPK" for track in tracks)
+    entries = []
+    if usage.get(("matColor", 0), False):
+        entries.append(("bpk", None, "Material Color", bpk_added, "BPK"))
+    for number in range(bc.BRK_TRACK_COUNT):
+        table, index = bc.brk_track_item(number)
+        kind = "kColor" if table == "k" else "tevColor"
+        if not usage.get((kind, index), False):
+            continue
+        entries.append(("brk", number, bc.brk_track_label(number),
+                        number in brk_added, "BRK"))
+    return entries
+
+
 class BMD_MT_brk_add_colors(Menu):
-    bl_label = "TEV Colors"
+    bl_label = "Colors"
     bl_description = "BRK animation: TEV register or konst color"
 
     def draw(self, context):
         from . import animation_registry as anim
-        from . import blender_mat as bm
 
         material = _active_material(context)
         owner = _texture_owner(context)
         if material is None:
             self.layout.label(text="No material")
             return
-        animated = {int(track.brk_no) for track in material.bmd.tracks
-                    if track.type == "BRK"}
-        items = [number for number in range(bc.BRK_TRACK_COUNT)
-                 if number not in animated]
-        if not items:
-            self.layout.label(text="All TEV colors are already animated")
+        entries = _brk_color_entries(material)
+        if not entries:
+            self.layout.label(text="No colors used")
             return
-        # Shader Colors already works out which registers the TEV shader
-        # actually reads; show the same information here.
-        usage = {(kind, index): is_used
-                 for kind, index, _label, _prop, is_used
-                 in bm.shader_color_parameters(material)}
         owner_name = owner.name if owner is not None else ""
-        icon_name = anim.FORMAT_ICONS.get("BRK")
-        for number in items:
-            table, index = bc.brk_track_item(number)
-            kind = "kColor" if table == "k" else "tevColor"
-            label = bc.brk_track_label(number)
-            if not usage.get((kind, index), True):
-                label += " (unused)"
-            operator_id = BRK_COLOR_ADD_OPERATORS[number].bl_idname
-            if icon_name:
-                op = self.layout.operator(operator_id, text=label,
-                                          icon=icon_name)
+        for kind, number, label, added, fmt in entries:
+            row = self.layout.column()
+            row.enabled = not added
+            icon_name = anim.FORMAT_ICONS.get(fmt)
+            if kind == "bpk":
+                if icon_name:
+                    op = row.operator("bmd.material_track_add_bpk",
+                                      text=label, icon=icon_name)
+                else:
+                    op = row.operator("bmd.material_track_add_bpk",
+                                      text=label)
+                op.material_name = material.name
+                op.owner_name = owner_name
+                self.layout.separator()
             else:
-                op = self.layout.operator(operator_id, text=label)
-            op.material_name = material.name
-            op.owner_name = owner_name
-            op.brk_no = number
+                operator_id = BRK_COLOR_ADD_OPERATORS[number].bl_idname
+                if icon_name:
+                    op = row.operator(operator_id, text=label,
+                                      icon=icon_name)
+                else:
+                    op = row.operator(operator_id, text=label)
+                op.material_name = material.name
+                op.owner_name = owner_name
+                op.brk_no = number
 
 
 class BMD_MT_btp_add_slots(Menu):
@@ -2264,16 +2825,17 @@ class BMD_MT_btp_add_slots(Menu):
             return
         used = {int(track.tex_no) for track in material.bmd.tracks
                 if track.type == "BTP"}
-        items = [slot for slot in _btp_available_slots(material, owner)
-                 if slot not in used]
+        items = _btp_available_slots(material, owner)
         if not items:
             self.layout.label(text="No textures to animate")
             return
         owner_name = owner.name if owner is not None else ""
         for slot in items:
+            row = self.layout.column()
+            row.enabled = slot not in used
             _slot_index, image = _btp_slot_texture(material, owner, slot)
             _btp_texture_operator(
-                self.layout, BTP_SLOT_ADD_OPERATORS[slot].bl_idname,
+                row, BTP_SLOT_ADD_OPERATORS[slot].bl_idname,
                 _btp_slot_label(material, owner, slot), image,
                 tex_no=slot, material_name=material.name,
                 owner_name=owner_name)
@@ -2284,23 +2846,20 @@ class BMD_MT_btp_add_track(Menu):
 
     def draw(self, context):
         from . import animation_registry as anim
-        from . import blender_mat as bm
 
         material = _active_material(context)
         owner = _texture_owner(context)
         if material is None:
             self.layout.label(text="No material")
             return
-        usage = {(kind, index): is_used
-                 for kind, index, _label, _prop, is_used
-                 in bm.shader_color_parameters(material)}
-        mat_color_used = usage.get(("matColor", 0), True)
         used = {int(track.tex_no) for track in material.bmd.tracks
                 if track.type == "BTP"}
         owner_name = owner.name if owner is not None else ""
         added = False
         for track_type, label, _description in bc.MATERIAL_TRACK_ITEMS:
             icon_name = anim.FORMAT_ICONS.get(track_type)
+            if track_type == "BRK":
+                label = "Colors"
             if track_type == "BTP":
                 available = _btp_available_slots(material, owner)
                 can_add = (len(used) < bc.BTP_SLOT_COUNT
@@ -2317,32 +2876,43 @@ class BMD_MT_btp_add_track(Menu):
                 added = True
                 continue
             if track_type == "BPK":
-                can_add = not any(track.type == "BPK"
-                                  for track in material.bmd.tracks)
-                item_label = label if mat_color_used else label + " (unused)"
-                column = self.layout.column()
-                column.enabled = can_add
-                if icon_name:
-                    op = column.operator("bmd.material_track_add_bpk",
-                                         text=item_label, icon=icon_name)
-                else:
-                    op = column.operator("bmd.material_track_add_bpk",
-                                         text=item_label)
-                op.material_name = material.name
-                op.owner_name = owner_name
-                added = True
+                # Material Color now lives at the top of the TEV Colors list.
                 continue
             if track_type == "BRK":
-                used_brk = {int(track.brk_no) for track in material.bmd.tracks
-                            if track.type == "BRK"}
-                can_add = len(used_brk) < bc.BRK_TRACK_COUNT
+                color_entries = _brk_color_entries(material)
                 column = self.layout.column()
-                column.enabled = can_add
+                column.enabled = any(not added for _k, _n, _l, added, _f
+                                     in color_entries)
                 if icon_name:
                     column.menu("BMD_MT_brk_add_colors", text=label,
                                 icon=icon_name)
                 else:
                     column.menu("BMD_MT_brk_add_colors", text=label)
+                added = True
+                continue
+            if track_type == "BTK":
+                animated_btk = {int(track.btk_no) for track in material.bmd.tracks
+                                if track.type == "BTK"}
+                _data, normal_items = _btk_add_matrix_items(material, False)
+                _data, post_items = _btk_add_matrix_items(material, True)
+                column = self.layout.column()
+                column.enabled = any(index not in animated_btk
+                                     for index in normal_items)
+                if icon_name:
+                    column.menu("BMD_MT_btk_add_matrices", text=label,
+                                icon=icon_name)
+                else:
+                    column.menu("BMD_MT_btk_add_matrices", text=label)
+                post_column = self.layout.column()
+                post_column.enabled = any(index not in animated_btk
+                                          for index in post_items)
+                if icon_name:
+                    post_column.menu("BMD_MT_btk_add_post_matrices",
+                                     text="Post Texture Matrix",
+                                     icon=icon_name)
+                else:
+                    post_column.menu("BMD_MT_btk_add_post_matrices",
+                                     text="Post Texture Matrix")
                 added = True
                 continue
             operator_id = f"bmd.material_track_add_{track_type.lower()}"
@@ -2555,6 +3125,7 @@ class BMD_OT_material_track_remove(Operator):
         track_type = track.type
         tex_no = int(track.tex_no) if track_type == "BTP" else 0
         brk_no = int(track.brk_no) if track_type == "BRK" else 0
+        btk_no = int(track.btk_no) if track_type == "BTK" else 0
         # Remove the field first so the frame handler cannot put the BTP
         # texture back while the keys are being deleted.
         tracks.remove(self.index)
@@ -2571,9 +3142,8 @@ class BMD_OT_material_track_remove(Operator):
                 _restore_material_action(owner, registry, material)
             if not any(track.type == "BTP" for track in tracks):
                 # Nothing left to preview: stop the frame handler from touching
-                # this material's texture nodes.
-                material.pop(btp_preview.SLOT_PROP, None)
-                material.pop(btp_preview.OWNER_PROP, None)
+                # this material's texture nodes and drop its BTP metadata.
+                btp_preview.clear_preview_metadata(material)
         elif track_type == "BPK":
             from . import bpk_preview
             owner = bpk_preview.owner_for_material(material, context)
@@ -2592,6 +3162,20 @@ class BMD_OT_material_track_remove(Operator):
                 # No TEV color track is left: the material keeps no BRK data,
                 # so drop the remaining constant keys as well.
                 brk_preview.remove_keys(material)
+            registry = (animation_registry.registry_for(owner)
+                        if owner is not None else None)
+            if registry is not None:
+                for entry in registry.animations:
+                    animation_registry._prune_tracks(entry, registry, owner)
+                _restore_material_action(owner, registry, material)
+        elif track_type == "BTK":
+            from . import btk_preview
+            owner = btk_preview.owner_for_material(material, context)
+            btk_preview.remove_matrix_keys(material, btk_no)
+            btk_preview.reset_matrix(material, btk_no)
+            if not any(track.type == "BTK" for track in tracks):
+                btk_preview.reset_material(material)
+            btk_preview.remove_matrix_values(material, btk_no)
             registry = (animation_registry.registry_for(owner)
                         if owner is not None else None)
             if registry is not None:
@@ -2767,28 +3351,35 @@ CLASSES = (
     BMD_OT_initialize_kcl,
     BMD_OT_set_30_fps,
     BMD_OT_material_create,
-    BMD_OT_material_create_menu,
     BMD_OT_material_shader_import,
     BMD_OT_material_shader_apply,
     BMD_OT_material_shader_export,
     BMD_OT_material_rebuild,
+    BMD_OT_material_preset,
+    BMD_MT_material_preset,
+    BMD_OT_noop,
     BMD_OT_shader_param_reset,
     BMD_OT_shader_value_copy,
     BMD_OT_shader_value_paste,
-    *CREATE_OPERATORS,
     BMD_MT_btp_add_track,
     BMD_MT_btp_add_slots,
     BMD_MT_brk_add_colors,
+    BMD_MT_btk_add_matrices,
+    BMD_MT_btk_add_post_matrices,
     *BTP_SLOT_MENUS,
     *BTP_TEXTURE_MENUS,
     BMD_OT_material_track_add,
     *TRACK_ADD_OPERATORS,
     *BTP_SLOT_ADD_OPERATORS,
     *BRK_COLOR_ADD_OPERATORS,
+    *BTK_MATRIX_ADD_OPERATORS,
     BMD_OT_btp_track_set_slot,
     *BTP_SLOT_MOVE_OPERATORS,
     BMD_OT_btp_set_index,
     BMD_OT_material_track_remove,
+    BMD_OT_material_track_center_edit,
+    BMD_OT_material_track_color_edit,
+    BMD_OT_shader_color_edit_raw,
     BMD_OT_material_track_value_copy,
     BMD_OT_material_track_value_paste,
     BMD_OT_material_track_insert_key,
@@ -2877,12 +3468,29 @@ def register():
             import traceback
             traceback.print_exc()
 
-    if not hasattr(bpy.types.Material, "bmd_material_tab"):
-        bpy.types.Material.bmd_material_tab = EnumProperty(
+    if not hasattr(bpy.types.Scene, "bmd_material_tab"):
+        bpy.types.Scene.bmd_material_tab = EnumProperty(
             name="Material Tab",
             items=[(identifier, label, description)
                    for identifier, label, description in MATERIAL_TABS],
             default="TEXTURES")
+    if not hasattr(bpy.types.Scene, "bmd_matrix_view"):
+        bpy.types.Scene.bmd_matrix_view = EnumProperty(
+            name="Matrix View",
+            items=[(identifier, label, description)
+                   for identifier, label, description in MATRIX_VIEWS],
+            default="TEXTURE")
+    if not hasattr(bpy.types.Scene, "bmd_matrix_show_all"):
+        bpy.types.Scene.bmd_matrix_show_all = BoolProperty(
+            name="Show All Values", default=False,
+            description="Show matrices and rows the selected Effect does not read",
+            options=set())
+    # Older versions stored the tab per material; the panel is shared now.
+    if hasattr(bpy.types.Material, "bmd_material_tab"):
+        try:
+            del bpy.types.Material.bmd_material_tab
+        except Exception:
+            pass
 
     for owner, menu in (
             (bpy.types.TOPBAR_MT_file_import, menu_import),
@@ -2926,10 +3534,14 @@ def unregister():
         except Exception:
             pass
 
-    if hasattr(bpy.types.Material, "bmd_material_tab"):
-        try:
-            del bpy.types.Material.bmd_material_tab
-        except Exception:
-            pass
+    for owner, name in ((bpy.types.Scene, "bmd_material_tab"),
+                        (bpy.types.Scene, "bmd_matrix_view"),
+                        (bpy.types.Scene, "bmd_matrix_show_all"),
+                        (bpy.types.Material, "bmd_material_tab")):
+        if hasattr(owner, name):
+            try:
+                delattr(owner, name)
+            except Exception:
+                pass
 
     _tag_redraw()

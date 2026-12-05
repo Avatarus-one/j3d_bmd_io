@@ -70,10 +70,6 @@ def set_track_value(material, value, tex_no=0):
     show_index(material, value, tex_no)
 
 
-def default_index(material, tex_no=0):
-    return slot_base(material, tex_no)
-
-
 def slot_base(material, tex_no=0):
     """Texture index the slot shows outside the BTP animation."""
     if material is None:
@@ -107,25 +103,6 @@ def _owner_meshes(owner):
         return [obj for obj in bpy.data.objects
                 if obj.type == "MESH" and bc.target_armature(obj) is owner]
     return []
-
-
-def _material_slot(material, owner):
-    slots = bc.material_texture_slots(material, owner) if owner else [None] * 8
-    for slot, index in enumerate(slots[:8]):
-        if index is not None:
-            return slot, int(index)
-    tree = material.node_tree
-    if tree is not None:
-        for node in tree.nodes:
-            if (node.type == "TEX_IMAGE" and node.name.startswith("bmd_tex")
-                    and node.name[7:].isdigit()):
-                return int(node.name[7:]), None
-        node = _main_node(tree, None)
-        if node is not None and node.image is not None and owner is not None:
-            for index, slot in enumerate(owner.bmd_texture_list):
-                if slot.image is node.image:
-                    return None, index
-    return None, None
 
 
 def _main_node(tree, slot):
@@ -173,15 +150,12 @@ def _take_over_links(tree, node):
         if (link.from_node != node
                 and link.from_node.type == "TEX_IMAGE"
                 and link.from_socket.name in {"Color", "Alpha"}):
+            socket_name = link.from_socket.name
             to_socket = link.to_socket
             tree.links.remove(link)
-            tree.links.new(node.outputs[link.from_socket.name], to_socket)
+            tree.links.new(node.outputs[socket_name], to_socket)
             moved = True
     return moved
-
-
-def has_texture_node(material):
-    return texture_node(material) is not None
 
 
 def _image_mapping(owner):
@@ -298,11 +272,6 @@ def prepare_preview(material, owner, frames=None, tex_no=0):
         set_field(material, base, tex_no)
 
     return node
-
-
-def ensure_preview(material, owner, tex_no=0):
-    """Ensure the material's ``bmd_tex<N>`` node exists for BTP."""
-    return prepare_preview(material, owner, None, tex_no)
 
 
 def show_index(material, index, tex_no=0):
@@ -1057,12 +1026,19 @@ def strip_animation(material):
         material.animation_data_clear()
     for tex_no in slots:
         restore_slot_visual(material, tex_no)
+    clear_preview_metadata(material)
+    return had
+
+
+def clear_preview_metadata(material):
+    """Drop BTP preview properties after the last BTP track is removed."""
+    if material is None:
+        return
     for key in (SLOT_PROP, OWNER_PROP, IMAGES_PROP, BASE_PROP):
         material.pop(key, None)
     for key in [key for key in material.keys()
-                if key.startswith(BASE_PROP + "_")]:
+                if str(key).startswith(BASE_PROP + "_")]:
         material.pop(key, None)
-    return had
 
 
 def remove_slot_keys(material, tex_no):

@@ -35,12 +35,14 @@ FORMAT_BLK = "BLK"
 FORMAT_BTP = "BTP"
 FORMAT_BPK = "BPK"
 FORMAT_BRK = "BRK"
+FORMAT_BTK = "BTK"
 FORMAT_ICONS = {
     FORMAT_BCK: "ARMATURE_DATA",
     FORMAT_BLK: "SHAPEKEY_DATA",
     FORMAT_BTP: "RENDERLAYERS",
     FORMAT_BPK: "BRUSH_DATA",
     FORMAT_BRK: "COLOR",
+    FORMAT_BTK: "ORIENTATION_VIEW",
 }
 FORMAT_META_KEYS = {
     FORMAT_BCK: "j3d_owner",
@@ -48,6 +50,7 @@ FORMAT_META_KEYS = {
     FORMAT_BTP: "j3d_material",
     FORMAT_BPK: "j3d_material",
     FORMAT_BRK: "j3d_material",
+    FORMAT_BTK: "j3d_material",
 }
 
 # Cached (entry signature -> column widths) for the animation list.
@@ -55,7 +58,7 @@ _COLUMN_WIDTHS = {}
 
 # Formats that animate material properties and therefore share one action per
 # material and clip.  New material formats are added here.
-MATERIAL_FORMATS = {FORMAT_BTP, FORMAT_BPK, FORMAT_BRK}
+MATERIAL_FORMATS = {FORMAT_BTP, FORMAT_BPK, FORMAT_BRK, FORMAT_BTK}
 
 # Blender ID names are limited to 63 bytes. Uniqueness is inserted before the
 # type suffix so it always stays last.
@@ -520,6 +523,16 @@ def _has_brk_action(action):
         return False
 
 
+def _has_btk_action(action):
+    if action is None:
+        return False
+    try:
+        return any(bc.material_curve_format(curve.data_path) == FORMAT_BTK
+                   for curve in action.fcurves)
+    except Exception:
+        return False
+
+
 def entry_has_format(entry, fmt):
     if entry is None:
         return False
@@ -603,14 +616,15 @@ def _format_owners(owner):
                 continue
             animation_data = material.animation_data
             action = animation_data.action if animation_data is not None else None
-            # ``bmd_btp_images`` marks every imported material for the BTP
-            # preview mapping; it is not evidence of a BTP animation.  Only the
-            # action's curves decide which material formats are active, or a
-            # BPK-only action would be mistaken for BTP and its track pruned.
+            # BTP preview metadata is created only when a BTP track is set up;
+            # it is not evidence of an animation on its own.  Only the action's
+            # curves decide which material formats are active, or a BPK-only
+            # action would be mistaken for BTP and its track pruned.
             btp = _has_btp_action(action)
             bpk = _has_bpk_action(action)
             brk = _has_brk_action(action)
-            if not (btp or bpk or brk):
+            btk = _has_btk_action(action)
+            if not (btp or bpk or brk or btk):
                 continue
             seen_materials.add(material.name)
             if btp:
@@ -619,6 +633,8 @@ def _format_owners(owner):
                 yield FORMAT_BPK, material.name, material
             if brk:
                 yield FORMAT_BRK, material.name, material
+            if btk:
+                yield FORMAT_BTK, material.name, material
 
 
 def _format_targets(owner):
@@ -655,6 +671,9 @@ def _preview_has_hold(fmt, material):
         if fmt == FORMAT_BRK:
             from . import brk_preview
             return brk_preview.has_hold(material)
+        if fmt == FORMAT_BTK:
+            from . import btk_preview
+            return btk_preview.has_hold(material)
     except Exception:
         pass
     return False
@@ -692,6 +711,12 @@ def _clear_track(owner, track, reset_preview=True, keep_action=False):
         try:
             from . import brk_preview
             brk_preview.reset_material(action_owner)
+        except Exception:
+            pass
+    elif track.format == FORMAT_BTK:
+        try:
+            from . import btk_preview
+            btk_preview.reset_material(action_owner)
         except Exception:
             pass
 
@@ -1048,6 +1073,9 @@ def reset_to_rest(context, owner):
             elif fmt == FORMAT_BRK:
                 from . import brk_preview
                 brk_preview.reset_material(action_owner)
+            elif fmt == FORMAT_BTK:
+                from . import btk_preview
+                btk_preview.reset_material(action_owner)
             else:
                 from . import bpk_preview
                 bpk_preview.reset_material(action_owner)
@@ -1106,16 +1134,25 @@ def activate_animation(context, owner, entry):
                     brk_preview.prepare_material(material)
             except Exception:
                 pass
+        elif track.format == FORMAT_BTK:
+            try:
+                from . import btk_preview
+                material = bpy.data.materials.get(track.target)
+                if material is not None:
+                    btk_preview.prepare_material(material)
+            except Exception:
+                pass
 
     # The material track list mirrors every format animated by its actions.
     try:
-        from . import btp_preview, bpk_preview, brk_preview
+        from . import btp_preview, bpk_preview, brk_preview, btk_preview
         for mesh in _owner_meshes(owner):
             for slot in mesh.material_slots:
                 if slot.material is not None:
                     btp_preview.sync_material_track_fields(slot.material)
                     bpk_preview.sync_material_track_fields(slot.material)
                     brk_preview.sync_material_track_fields(slot.material)
+                    btk_preview.sync_material_track_fields(slot.material)
     except Exception:
         pass
 
@@ -1303,6 +1340,12 @@ def register_material_action(owner, material, action, name, fmt=FORMAT_BTP,
         try:
             from . import brk_preview
             brk_preview.prepare_material(material)
+        except Exception:
+            pass
+    elif fmt == FORMAT_BTK:
+        try:
+            from . import btk_preview
+            btk_preview.prepare_material(material)
         except Exception:
             pass
 
@@ -1959,6 +2002,11 @@ def scan_actions(context, owner, select=True):
                 if material is not None:
                     brk_preview.prepare_material(material)
                     brk_preview.sync_material_track_fields(material)
+            elif fmt == FORMAT_BTK:
+                from . import btk_preview
+                if material is not None:
+                    btk_preview.prepare_material(material)
+                    btk_preview.sync_material_track_fields(material)
             else:
                 from . import bpk_preview
                 if material is not None:
@@ -2211,6 +2259,14 @@ def _attach_active_actions(entry, owner, registry):
                     if action_owner is not None:
                         brk_preview.prepare_material(action_owner)
                         brk_preview.sync_material_track_fields(action_owner)
+                except Exception:
+                    pass
+            elif fmt == FORMAT_BTK:
+                try:
+                    from . import btk_preview
+                    if action_owner is not None:
+                        btk_preview.prepare_material(action_owner)
+                        btk_preview.sync_material_track_fields(action_owner)
                 except Exception:
                     pass
 

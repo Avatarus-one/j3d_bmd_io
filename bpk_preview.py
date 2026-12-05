@@ -532,8 +532,67 @@ def sync_material_track_fields(material):
     return []
 
 
+_UNDO_BUSY = False
+_UNDO_TIMER = False
+
+
+def _finish_undo():
+    """Resume the preview from a timer after undo/redo finished restoring."""
+    global _UNDO_BUSY, _UNDO_TIMER
+    _UNDO_TIMER = False
+    _UNDO_BUSY = False
+    try:
+        frame = int(bpy.context.scene.frame_current)
+        materials = list(_active_materials())
+    except Exception:
+        return None
+    for material in materials:
+        try:
+            update_material(material, frame)
+        except Exception:
+            pass
+    return None
+
+
+def _cancel_undo_timer():
+    global _UNDO_TIMER
+    try:
+        if bpy.app.timers.is_registered(_finish_undo):
+            bpy.app.timers.unregister(_finish_undo)
+    except Exception:
+        pass
+    _UNDO_TIMER = False
+
+
+@bpy.app.handlers.persistent
+def _undo_busy_pre(*_args):
+    """Stop writing material-colour fields/nodes during undo/redo."""
+    global _UNDO_BUSY, _INDEX_READY
+    _cancel_undo_timer()
+    _UNDO_BUSY = True
+    _HOLD.clear()
+    _ACTIVE_INDEX.clear()
+    _INDEX_READY = False
+
+
+@bpy.app.handlers.persistent
+def _undo_finished(*_args):
+    global _UNDO_TIMER
+    if _UNDO_TIMER:
+        return
+    _UNDO_TIMER = True
+    try:
+        bpy.app.timers.register(_finish_undo, first_interval=0.3)
+    except Exception:
+        global _UNDO_BUSY
+        _UNDO_BUSY = False
+        _UNDO_TIMER = False
+
+
 @bpy.app.handlers.persistent
 def _frame_change(scene, _depsgraph=None):
+    if _UNDO_BUSY:
+        return
     if scene is None:
         scene = bpy.context.scene
     frame = int(scene.frame_current)
@@ -543,20 +602,29 @@ def _frame_change(scene, _depsgraph=None):
 
 @bpy.app.handlers.persistent
 def _depsgraph_update(scene, _depsgraph=None):
-    if updates_suppressed():
+    if _UNDO_BUSY or updates_suppressed():
         return
     if bc.animation_playing():
-        # The frame handler updates the preview once per played frame.
         return
     if scene is None:
         scene = bpy.context.scene
     frame = int(scene.frame_current)
     for material in _active_materials():
-        update_material(material, frame)
+        pointer = material.as_pointer()
+        held = _HOLD.get(pointer)
+        if held is None:
+            continue
+        if int(held[0]) == frame:
+            _restore_held_color(material, held[1])
+        else:
+            _HOLD.pop(pointer, None)
 
 
 def install():
     global _HANDLER, _DEPSGRAPH_HANDLER, _INDEX_READY
+    global _UNDO_BUSY, _UNDO_TIMER
+    _UNDO_BUSY = False
+    _UNDO_TIMER = False
     _ACTIVE_INDEX.clear()
     _HOLD.clear()
     _INDEX_READY = False
@@ -572,15 +640,30 @@ def install():
         depsgraph_handlers.append(_DEPSGRAPH_HANDLER)
     if _reset_index not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_reset_index)
+    for handlers in (bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        if _undo_busy_pre not in handlers:
+            handlers.append(_undo_busy_pre)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if _undo_finished not in handlers:
+            handlers.append(_undo_finished)
 
 
 def uninstall():
-    global _INDEX_READY
+    global _INDEX_READY, _UNDO_BUSY, _UNDO_TIMER
+    _UNDO_BUSY = False
+    _UNDO_TIMER = False
+    _cancel_undo_timer()
     _ACTIVE_INDEX.clear()
     _HOLD.clear()
     _INDEX_READY = False
     if _reset_index in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_reset_index)
+    for handlers in (bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        if _undo_busy_pre in handlers:
+            handlers.remove(_undo_busy_pre)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if _undo_finished in handlers:
+            handlers.remove(_undo_finished)
     handlers = bpy.app.handlers.frame_change_post
     if _HANDLER in handlers:
         handlers.remove(_HANDLER)

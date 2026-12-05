@@ -154,7 +154,7 @@ def import_brk(context, owner, animation, filepath, report=None, name=None):
 
         for table, entries in tables.items():
             for index, item in entries.items():
-                path = bc.brk_color_path(table, index)
+                path = bc.brk_curve_path(table, index)
                 for channel, name in enumerate(brk_data.CHANNELS):
                     _write_curve(action, path, channel,
                                  item.components[name])

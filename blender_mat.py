@@ -40,17 +40,32 @@ from . import blender_common as bc
 from .j3d import material as mat3
 
 ROLE_PROP = "bmd_node_role"
+ALPHA_REF_PROP = "bmd_alpha_compare_ref"
 ROLE_VC = "vc"
 ROLE_VC_MIX = "vc_mix"
 ROLE_ALPHA_MUL = "alpha_mul"
 ROLE_ALPHA_CUTOUT = "alpha_cutout"
 ROLE_BLEND_ADD = "blend_add"
 ROLE_BLEND_MULT = "blend_mult"
+ROLE_BLEND_SUB = "blend_sub"
+ROLE_BLEND_MIX = "blend_mix"
 ROLES = {ROLE_VC, ROLE_VC_MIX, ROLE_ALPHA_MUL, ROLE_ALPHA_CUTOUT,
-         ROLE_BLEND_ADD, ROLE_BLEND_MULT}
+         ROLE_BLEND_ADD, ROLE_BLEND_MULT, ROLE_BLEND_SUB, ROLE_BLEND_MIX}
 
 READY_MODES = {mat3.RENDER_OPAQUE, mat3.RENDER_CUTOUT,
-               mat3.RENDER_TRANSLUCENT}
+               mat3.RENDER_TRANSLUCENT, mat3.RENDER_ADDITIVE,
+               mat3.RENDER_SUBTRACT, mat3.RENDER_REPLACE}
+# Preview-only blend kinds returned by blend_preview_kind().
+PREVIEW_ADDITIVE = "additive"
+PREVIEW_REPLACE = "replace"
+PREVIEW_SUBTRACT = "subtract"
+PREVIEW_BLEND = "blend"
+SIMPLE_DATA_PROP = "bmd_simple_data"
+PANEL_SYNC_PROP = "bmd_panel_synced"
+PANEL_SYNC_BLEND = 1
+PANEL_SYNC_ALPHA = 2
+PANEL_SYNC_DEPTH = 4
+PANEL_SYNC_DITHER = 8
 WRAP_EXT = {0: "EXTEND", 1: "REPEAT", 2: "MIRROR"}
 
 _SUPPRESS = 0
@@ -71,6 +86,28 @@ def sync_suppressed():
     return _SUPPRESS > 0
 
 
+def _panel_synced(material, bit):
+    """True when one Settings group already came from the MAT3 data."""
+    if material is None:
+        return False
+    try:
+        mask = int(material.get(PANEL_SYNC_PROP, 0) or 0)
+    except (TypeError, ValueError):
+        mask = 0
+    return bool(mask & bit)
+
+
+def _mark_panel_synced(material, bit):
+    """Record one synced Settings group in the bitmask."""
+    if material is None:
+        return
+    try:
+        mask = int(material.get(PANEL_SYNC_PROP, 0) or 0)
+    except (TypeError, ValueError):
+        mask = 0
+    material[PANEL_SYNC_PROP] = mask | bit
+
+
 # ---------------------------------------------------------------------------
 # small helpers
 # ---------------------------------------------------------------------------
@@ -88,6 +125,30 @@ def tree_of(material):
 
 def _node(tree, node_type):
     return next((node for node in tree.nodes if node.type == node_type), None)
+
+
+def _new_rgba_mix(tree):
+    """Mix node in Color mode, with the standard preview height."""
+    node = tree.nodes.new("ShaderNodeMix")
+    node.data_type = "RGBA"
+    node.height = 220.0
+    return node
+
+
+def _hide_unconnected_sockets(node):
+    """Match the node editor's Hide Unconnected Sockets option."""
+    for socket in node.inputs:
+        if not socket.is_linked:
+            try:
+                socket.hide = True
+            except Exception:
+                pass
+    for socket in node.outputs:
+        if not socket.is_linked:
+            try:
+                socket.hide = True
+            except Exception:
+                pass
 
 
 def _ensure_output(tree):
@@ -110,12 +171,12 @@ _NODE_WIDTHS = {
 }
 _NODE_HEIGHTS = {
     "VALUE": 60.0, "RGB": 160.0, "VERTEX_COLOR": 100.0,
-    "TEX_IMAGE": 300.0, "NEW_GEOMETRY": 240.0, "MAPPING": 380.0,
+    "TEX_IMAGE": 300.0, "NEW_GEOMETRY": 60.0, "MAPPING": 100.0,
     "SEPARATE_XYZ": 120.0, "COMBINE_XYZ": 120.0,
     "VECT_TRANSFORM": 140.0, "SEPARATE_COLOR": 140.0,
-    "COMBINE_COLOR": 140.0, "MATH": 140.0,
+    "COMBINE_COLOR": 140.0, "MATH": 140.0, "INVERT": 80.0,
     "BSDF_PRINCIPLED": 540.0, "BSDF_TRANSPARENT": 80.0,
-    "OUTPUT_MATERIAL": 160.0,
+    "EMISSION": 100.0, "OUTPUT_MATERIAL": 160.0,
 }
 NODE_WIDTH = 140.0
 NODE_HEIGHT = 140.0
@@ -138,21 +199,37 @@ def _node_extent(node):
         sockets = max(len(node.inputs), len(node.outputs))
         height = max(height, 30.0 + 22.0 * sockets)
     if node.type == "GROUP":
-        # A group node draws as tall as its interface needs.  Use the height
-        # Blender reports, snapped up to the node-editor grid (20), so a node
-        # below the group is not pushed down by a stale fixed estimate.
+        # A group node draws as tall as its interface needs.  Keep the
+        # pin-count estimate as a lower bound and let the height Blender
+        # reports grow it further.
         width = max(width, float(getattr(node, "width", 0.0) or 0.0))
+        sockets = len(node.inputs) + len(node.outputs)
+        pin_height = 20.0 * math.ceil((30.0 + 22.0 * sockets) / 20.0)
         real_height = float(getattr(node, "height", 0.0) or 0.0)
-        if real_height > 0.0:
-            height = 20.0 * math.ceil(real_height / 20.0)
-        else:
-            sockets = len(node.inputs) + len(node.outputs)
-            height = 20.0 * math.ceil((30.0 + 22.0 * sockets) / 20.0)
+        height = max(pin_height, 20.0 * math.ceil(real_height / 20.0))
     if node.type == "VECT_MATH":
         # A vector math using a single input is the tall "one argument" shape.
         linked = sum(1 for socket in node.inputs if socket.is_linked)
         height = 200.0 if linked <= 1 else 120.0
+    if node.type == "MIX" and getattr(node, "data_type", "") == "RGBA":
+        height = 220.0
     return width, height
+
+
+def _collapse_node(node, height):
+    """Keep a helper node open and hide only its unconnected sockets."""
+    if node is None:
+        return
+    try:
+        node.hide = False
+        node.height = float(height)
+    except Exception:
+        pass
+    for socket in list(node.inputs) + list(node.outputs):
+        try:
+            socket.hide = not socket.is_linked
+        except Exception:
+            pass
 
 
 def _is_tev_texture(node):
@@ -522,6 +599,14 @@ def _place_output_chain(nodes, order, incoming, outgoing, topological,
     downstream_set = set(downstream)
     for node in downstream:
         node.location.x = 0.0
+    # A constant blend factor (ZERO / INVDSTALPHA) detaches the source chain
+    # from the TEV stages.  Start such roots after the stage row instead of
+    # leaving them at x = 0.
+    base_x = (max((node.location.x + width[node] for node in stage_set),
+                  default=0.0) + H_GAP)
+    for node in downstream:
+        if not incoming[node]:
+            node.location.x = base_x
     for node in topological:
         for target in outgoing[node]:
             if target not in downstream_set:
@@ -535,8 +620,10 @@ def _place_output_chain(nodes, order, incoming, outgoing, topological,
         targets = [target for target in outgoing[node]
                    if target in downstream_set]
         if targets:
-            node.location.x = (min(item.location.x for item in targets)
-                               - width[node] - H_GAP)
+            node.location.x = max(
+                base_x,
+                min(item.location.x for item in targets)
+                - width[node] - H_GAP)
 
     _layout_downstream_rows(nodes, order, incoming, outgoing, stage_set,
                             upstream, height)
@@ -875,11 +962,18 @@ def _wrap_modes(node):
     return 1, 1
 
 
+def _surface_dither_enabled(material):
+    bmd = getattr(material, "bmd", None)
+    return bool(bmd.dither) if bmd is not None else True
+
+
 def _set_surface_method(material, mode):
     try:
-        if mode in (mat3.RENDER_TRANSLUCENT, mat3.RENDER_ADDITIVE):
-            method = ("DITHERED" if mode == mat3.RENDER_TRANSLUCENT
-                      and dithered_translucency_enabled() else "BLENDED")
+        if mode == mat3.RENDER_TRANSLUCENT:
+            method = ("DITHERED" if _surface_dither_enabled(material)
+                      else "BLENDED")
+        elif mode in (mat3.RENDER_ADDITIVE, PREVIEW_SUBTRACT):
+            method = "BLENDED"
         else:
             method = "DITHERED"
         material.surface_render_method = method
@@ -887,41 +981,35 @@ def _set_surface_method(material, mode):
         pass
 
 
-def dithered_translucency_enabled():
-    """Whether the Utility switch renders translucent materials as Dithered."""
-    try:
-        return bool(bpy.context.scene.bmd_dithered_translucency)
-    except Exception:
-        return False
-
-
-def material_is_translucent(material):
-    """True when the material's shader or Render Mode makes it Translucent."""
-    bmd = getattr(material, "bmd", None)
-    if bmd is None or getattr(material, "node_tree", None) is None:
-        return False
-    mode = bmd.render_mode
-    if mode == mat3.RENDER_TRANSLUCENT:
+def _preview_uses_translucent_surface(material, data):
+    """True when the current preview is the Dithered/Blended surface class."""
+    kind = blend_preview_kind(material, data)
+    if kind in (PREVIEW_REPLACE, PREVIEW_BLEND):
         return True
-    if mode != "AUTO":
+    if kind in (PREVIEW_ADDITIVE, PREVIEW_SUBTRACT):
         return False
-    data = material_data(material) or {}
-    kind, _ = mat3.classify_alpha(data)
-    if kind != mat3.RENDER_TRANSLUCENT:
+    alpha_kind, _ = mat3.classify_alpha(data)
+    if alpha_kind != mat3.RENDER_TRANSLUCENT:
         return False
-    # A TEV material whose blend equation uses no alpha is previewed opaque.
     return not has_tev_graph(material) or mat3.blend_uses_alpha(data)
 
 
-def apply_dithered_translucency(enabled):
-    """Switch every Translucent material between Dithered and Blended."""
-    for material in bpy.data.materials:
-        if not material_is_translucent(material):
-            continue
-        try:
-            material.surface_render_method = "DITHERED" if enabled else "BLENDED"
-        except Exception:
-            pass
+def apply_material_dither(material):
+    """Switch one blended preview between Dithered and Blended."""
+    if material is None:
+        return
+    data = material_data(material) or {}
+    blend = _material_blend(material)
+    if blend is not None:
+        data = dict(data)
+        data["blend"] = list(blend)
+    if not _preview_uses_translucent_surface(material, data):
+        return
+    try:
+        material.surface_render_method = (
+            "DITHERED" if _surface_dither_enabled(material) else "BLENDED")
+    except Exception:
+        pass
 
 
 def main_texture_node(material):
@@ -966,21 +1054,58 @@ def material_for_node(node):
     return None
 
 
-def _set_wrap_math(node, mode):
+def _mixed_wrap_extension(wrap_s, wrap_t):
+    """Image Texture extension for mixed S/T wrap modes."""
+    if wrap_s == 1 or wrap_t == 1:
+        return "REPEAT"
+    if wrap_s == 2 or wrap_t == 2:
+        return "MIRROR"
+    return "EXTEND"
+
+
+def _set_wrap_math(node, mode, extension):
+    """Configure one axis of the mixed-wrap coordinate group."""
     if mode == 1:
-        node.operation = "FRACT"
+        # The sampler's REPEAT extension already wraps this axis.  Keep the
+        # coordinate untouched so filtering and mip derivatives stay correct;
+        # pre-fracturing it here was what produced seams at tile edges.
+        node.operation = "ADD"
+        node.inputs[1].default_value = 0.0
         node.use_clamp = False
-    elif mode == 2:
+    elif mode == 2 and extension != "MIRROR":
         node.operation = "PINGPONG"
         node.inputs[1].default_value = 1.0
         node.use_clamp = False
     else:
+        # Clamp and mirror-with-MIRROR are identity here; the Clamp node
+        # below handles the edge inset without rescaling the interior.
         node.operation = "ADD"
         node.inputs[1].default_value = 0.0
-        node.use_clamp = True
+        node.use_clamp = False
 
 
-def _ensure_wrap_group(material, slot, wrap_s, wrap_t):
+def _set_wrap_clamp(group, axis, component, mode, extension, inset):
+    """Clamp a wrapped axis to [inset, 1-inset] on both ends."""
+    wrap_node = group.nodes.get(f"Wrap {axis}")
+    combine = group.nodes.get("Combine UV")
+    if wrap_node is None or combine is None:
+        return
+    clamp_node = group.nodes.get(f"Clamp {axis}")
+    if clamp_node is None:
+        clamp_node = group.nodes.new("ShaderNodeClamp")
+        clamp_node.name = f"Clamp {axis}"
+    apply_clamp = mode == 0 or (mode == 2 and extension != "MIRROR")
+    if apply_clamp:
+        clamp_node.inputs["Min"].default_value = inset
+        clamp_node.inputs["Max"].default_value = max(inset, 1.0 - inset)
+        group.links.new(wrap_node.outputs[0], clamp_node.inputs["Value"])
+        group.links.new(clamp_node.outputs[0], combine.inputs[component])
+    else:
+        # Repeat/mirror-sampler axes must keep their raw coordinate.
+        group.links.new(wrap_node.outputs[0], combine.inputs[component])
+
+
+def _ensure_wrap_group(material, slot, wrap_s, wrap_t, image=None):
     """Group holding the per-axis GX wrap maths for one texture."""
     if material is None:
         return None
@@ -1004,25 +1129,59 @@ def _ensure_wrap_group(material, slot, wrap_s, wrap_t):
         node_out = group.nodes.new("NodeGroupOutput")
         separate = group.nodes.new("ShaderNodeSeparateXYZ")
         separate.name = "Separate UV"
-        wrap_s_node = group.nodes.new("ShaderNodeMath")
-        wrap_s_node.name = "Wrap S"
-        wrap_t_node = group.nodes.new("ShaderNodeMath")
-        wrap_t_node.name = "Wrap T"
         combine = group.nodes.new("ShaderNodeCombineXYZ")
         combine.name = "Combine UV"
         group.links.new(node_in.outputs["UV"], separate.inputs["Vector"])
-        group.links.new(separate.outputs["X"], wrap_s_node.inputs[0])
-        group.links.new(separate.outputs["Y"], wrap_t_node.inputs[0])
-        group.links.new(wrap_s_node.outputs[0], combine.inputs["X"])
-        group.links.new(wrap_t_node.outputs[0], combine.inputs["Y"])
+        for axis, component in (("S", "X"), ("T", "Y")):
+            wrap_node = group.nodes.new("ShaderNodeMath")
+            wrap_node.name = f"Wrap {axis}"
+            clamp_node = group.nodes.new("ShaderNodeClamp")
+            clamp_node.name = f"Clamp {axis}"
+            group.links.new(separate.outputs[component], wrap_node.inputs[0])
+            group.links.new(wrap_node.outputs[0], clamp_node.inputs["Value"])
+            group.links.new(clamp_node.outputs[0], combine.inputs[component])
         combine.inputs["Z"].default_value = 0.0
         group.links.new(combine.outputs["Vector"], node_out.inputs["UV"])
         _layout_tree(group)
+    else:
+        # Migrate groups created by older versions: they had Math "Inset S/T"
+        # nodes or no edge limit at all.
+        combine = group.nodes.get("Combine UV")
+        separate = group.nodes.get("Separate UV")
+        if combine is not None and separate is not None:
+            for axis, component in (("S", "X"), ("T", "Y")):
+                wrap_node = group.nodes.get(f"Wrap {axis}")
+                if wrap_node is None:
+                    wrap_node = group.nodes.new("ShaderNodeMath")
+                    wrap_node.name = f"Wrap {axis}"
+                    group.links.new(separate.outputs[component],
+                                    wrap_node.inputs[0])
+                old_inset = group.nodes.get(f"Inset {axis}")
+                if old_inset is not None:
+                    group.nodes.remove(old_inset)
+                if group.nodes.get(f"Clamp {axis}") is None:
+                    clamp_node = group.nodes.new("ShaderNodeClamp")
+                    clamp_node.name = f"Clamp {axis}"
+                    group.links.new(wrap_node.outputs[0],
+                                    clamp_node.inputs["Value"])
+            _layout_tree(group)
 
-    for axis, mode in (("Wrap S", wrap_s), ("Wrap T", wrap_t)):
-        node = group.nodes.get(axis)
+    extension = _mixed_wrap_extension(wrap_s, wrap_t)
+    width = height = 0
+    try:
+        if image is not None:
+            width, height = image.size
+    except Exception:
+        width = height = 0
+    inset_s = 0.5 / width if width else 0.0005
+    inset_t = 0.5 / height if height else 0.0005
+    for axis, component, mode, inset in (
+            ("S", "X", wrap_s, inset_s),
+            ("T", "Y", wrap_t, inset_t)):
+        node = group.nodes.get(f"Wrap {axis}")
         if node is not None:
-            _set_wrap_math(node, mode)
+            _set_wrap_math(node, mode, extension)
+        _set_wrap_clamp(group, axis, component, mode, extension, inset)
     return group
 
 
@@ -1063,13 +1222,47 @@ def _upstream_chain(node):
     return found
 
 
+def _uv_chain_entry(texture_node):
+    """Leftmost node in the texture's Vector chain (before the texture)."""
+    node = texture_node
+    seen = set()
+    while node is not None and node not in seen:
+        seen.add(node)
+        link = None
+        for socket in node.inputs:
+            if socket.name in {"Vector", "UV", "Color"} and socket.is_linked:
+                link = socket.links[0]
+                break
+        if link is None:
+            break
+        previous = link.from_node
+        if previous.type == "UVMAP":
+            break
+        node = previous
+    return node
+
+
+def _uv_entry_socket(node):
+    """Input socket that should receive the UV node."""
+    if node is None:
+        return None
+    for name in ("UV", "Vector"):
+        socket = node.inputs.get(name)
+        if socket is not None:
+            return socket
+    for socket in node.inputs:
+        if socket.type == "VECTOR":
+            return socket
+    return None
+
+
 def _place_uv_node(uv, texture_node):
-    """Put a UV Map node on the texture's row, one gap to the left."""
-    frame = texture_node.parent
-    if frame is not None:
-        uv.parent = frame
-    uv.location = (texture_node.location.x - _node_extent(uv)[0] - H_GAP,
-                   texture_node.location.y)
+    """Put a UV Map node left of the texture's current Vector chain."""
+    consumer = _uv_chain_entry(texture_node) or texture_node
+    frame = consumer.parent
+    uv.parent = frame
+    uv.location = (consumer.location.x - _node_extent(uv)[0] - H_GAP,
+                   consumer.location.y)
 
 
 def _align_wrap_chain(texture_node, wrap_node, source):
@@ -1119,7 +1312,7 @@ def apply_wrap_to_node(node, wrap_s, wrap_t, material=None):
         uv = _uv_node(tree, material, 0, slot)
         _place_uv_node(uv, node)
         source = uv.outputs["UV"]
-    group = _ensure_wrap_group(material, slot, wrap_s, wrap_t)
+    group = _ensure_wrap_group(material, slot, wrap_s, wrap_t, node.image)
     if group is None:
         return
     if wrap_node is None:
@@ -1138,7 +1331,25 @@ def apply_wrap_to_node(node, wrap_s, wrap_t, material=None):
     _link(tree, wrap_node.inputs["UV"], source)
     _link(tree, node.inputs["Vector"], wrap_node.outputs["UV"])
     _align_wrap_chain(node, wrap_node, source)
-    node.extension = "EXTEND"
+    # The sampler must keep REPEAT/MIRROR for the repeat/mirror axis; the
+    # clamp axis is limited to the first/last texel centres by a Clamp node.
+    node.extension = _mixed_wrap_extension(wrap_s, wrap_t)
+
+
+def refresh_texture_wrap(node, material=None):
+    """Re-apply the cached wrap modes after a texture node's image changes.
+
+    The clamp margins are half a texel, so they depend on the new image size.
+    """
+    if node is None or getattr(node, "type", None) != "TEX_IMAGE":
+        return
+    if material is None:
+        material = material_for_node(node)
+    try:
+        wrap_s, wrap_t = _wrap_modes(node)
+    except Exception:
+        return
+    apply_wrap_to_node(node, wrap_s, wrap_t, material)
 
 
 
@@ -1151,13 +1362,6 @@ def texture_node_location(tree, slot):
     y = bsdf.location.y if bsdf is not None else 0.0
 
     return (x - 900.0, y - 320.0 * int(slot))
-
-
-def uv_node_location(texture_node):
-    """Node position the BMD importer gives the UV Map node of a texture."""
-    x, y = texture_node.location
-
-    return (x - 200.0, y)
 
 
 # ---------------------------------------------------------------------------
@@ -1217,9 +1421,10 @@ def ensure_output_bsdf(tree):
 def _is_simple_preview(material):
     if material is None:
         return False
-    if material.get("bmd_material") or material.get("bmd_shader_active"):
-        return False
-    return bool(material.get("bmd_simple") or material.get("bmd_simple_textures"))
+    # Simple materials now keep their MAT3 block in ``bmd_material`` too, so
+    # the presence of that property cannot distinguish them from a shader.
+    # ``bmd_simple`` is the explicit preview marker.
+    return bool(material.get("bmd_simple"))
 
 
 def _mark_simple_textures(material):
@@ -1295,12 +1500,17 @@ def ensure_texture_node(material, slot, image=None, uv_index=None,
                 uv = tree.nodes.new("ShaderNodeUVMap")
                 uv.name = f"bmd_uv_tex{slot}"
                 uv["bmd_tex_slot"] = slot
-                uv.location = uv_node_location(node)
+                _place_uv_node(uv, node)
         uv.uv_map = bc.uv_layer_name(material, uv_index or 0)
-        source = (node.inputs["Vector"].links[0].from_node
-                  if node.inputs["Vector"].is_linked else None)
-        if source is None or (source.type == "UVMAP" and source != uv):
-            tree.links.new(uv.outputs["UV"], node.inputs["Vector"])
+        if not uv.outputs["UV"].is_linked:
+            entry = _uv_chain_entry(node)
+            socket = _uv_entry_socket(entry)
+            if socket is not None and not socket.is_linked:
+                tree.links.new(uv.outputs["UV"], socket)
+            elif (entry is node and node.inputs["Vector"].is_linked
+                  and node.inputs["Vector"].links[0].from_node.type == "UVMAP"
+                  and node.inputs["Vector"].links[0].from_node is not uv):
+                _link(tree, node.inputs["Vector"], uv.outputs["UV"])
         set_node_sampler(node, wrap_s, wrap_t, mag_filter=mag)
         apply_wrap_to_node(node, wrap_s, wrap_t, material)
     else:
@@ -1340,9 +1550,8 @@ def add_vertex_color(tree, bsdf, layer_name=""):
 def apply_color(tree, bsdf, color_source, vc=None):
     """Link Base Color, multiplying by the vertex colour when *vc* is given."""
     if vc is not None and color_source is not None:
-        mix = tree.nodes.new("ShaderNodeMix")
+        mix = _new_rgba_mix(tree)
         mix[ROLE_PROP] = ROLE_VC_MIX
-        mix.data_type = "RGBA"
         mix.blend_type = "MULTIPLY"
         mix.inputs[0].default_value = 1.0
         mix.location = (bsdf.location.x - 200.0, bsdf.location.y)
@@ -1370,18 +1579,295 @@ def alpha_multiply(tree, bsdf, first, second):
     return node.outputs[0]
 
 
-def alpha_cutout(tree, bsdf, source, alpha_ref):
-    node = tree.nodes.new("ShaderNodeMath")
-    node[ROLE_PROP] = ROLE_ALPHA_CUTOUT
-    node.operation = "GREATER_THAN"
-    node.inputs[1].default_value = max(0.0,
-                                       (float(alpha_ref) - 0.5) / 255.0)
-    node.location = (bsdf.location.x - 200.0, bsdf.location.y - 240.0)
-    tree.links.new(source, node.inputs[0])
+def _alpha_compare_socket(tree, alpha, comp, ref, base, role, name,
+                          ref_index=None):
+    """One GX compare as a 0/1 socket, or a bool when it is constant."""
+    constant = mat3.alpha_compare_constant(comp, ref)
+    if constant is not None:
+        return constant
+
+    # GX compares 8-bit alpha.  The half-step thresholds turn the strict
+    # Blender Math nodes into the matching inclusive GX operator:
+    #   GREATER / LEQUAL  -> (ref + 0.5) / 255
+    #   GEQUAL / LESS     -> (ref - 0.5) / 255
+    lower = (float(ref) - 0.5) / 255.0
+    upper = (float(ref) + 0.5) / 255.0
+    ref_node = None
+    if comp == mat3.COMPARE_GREATER:
+        node = _new_math(tree, "GREATER_THAN", alpha, upper, base)
+        ref_node = node
+    elif comp == mat3.COMPARE_GEQUAL:
+        node = _new_math(tree, "GREATER_THAN", alpha, lower, base)
+        ref_node = node
+    elif comp == mat3.COMPARE_LESS:
+        node = _new_math(tree, "LESS_THAN", alpha, lower, base)
+        ref_node = node
+    elif comp == mat3.COMPARE_LEQUAL:
+        node = _new_math(tree, "LESS_THAN", alpha, upper, base)
+        ref_node = node
+    elif comp == mat3.COMPARE_EQUAL:
+        node = _new_math(tree, "COMPARE", alpha, float(ref) / 255.0, base)
+        node.inputs[2].default_value = 0.5 / 255.0
+        ref_node = node
+    elif comp == mat3.COMPARE_NEQUAL:
+        equal = _new_math(tree, "COMPARE", alpha, float(ref) / 255.0, base)
+        equal.inputs[2].default_value = 0.5 / 255.0
+        equal[ROLE_PROP] = role
+        ref_node = equal
+        node = _new_math(tree, "SUBTRACT", 1.0, equal.outputs[0],
+                         (base[0] + 80.0, base[1]))
+    else:
+        return True
+    node.name = name
+    node[ROLE_PROP] = role
+    if ref_node is not None and ref_index is not None:
+        ref_node[ALPHA_REF_PROP] = int(ref_index)
     return node.outputs[0]
 
 
-def apply_alpha(material, tree, bsdf, sources, mode, alpha_ref=128):
+def _alpha_not(tree, value, role, base, name):
+    """Boolean NOT for a 0/1 socket or constant."""
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, (int, float)):
+        return 1.0 - float(value)
+    node = _new_math(tree, "SUBTRACT", 1.0, value, base)
+    node.name = name
+    node[ROLE_PROP] = role
+    return node.outputs[0]
+
+
+def _alpha_combine(tree, a, b, op, base, role, name):
+    """Combine two 0/1 comparison results with the GX alpha operation."""
+    if op == mat3.ALPHA_OP_AND:
+        if a is False or b is False:
+            return False
+        if a is True:
+            return b
+        if b is True:
+            return a
+        node = _new_math(tree, "MULTIPLY", a, b, base)
+    elif op == mat3.ALPHA_OP_OR:
+        if a is True or b is True:
+            return True
+        if a is False:
+            return b
+        if b is False:
+            return a
+        node = _new_math(tree, "MAXIMUM", a, b, base)
+    elif op == mat3.ALPHA_OP_XOR:
+        if isinstance(a, bool) and isinstance(b, bool):
+            return a != b
+        if a is True:
+            return _alpha_not(tree, b, role, base, name + "_not")
+        if b is True:
+            return _alpha_not(tree, a, role, base, name + "_not")
+        if a is False:
+            return b
+        if b is False:
+            return a
+        diff = _new_math(tree, "SUBTRACT", a, b,
+                         (base[0] - 80.0, base[1]))
+        diff.name = name + "_xor"
+        diff[ROLE_PROP] = role
+        node = _new_math(tree, "ABSOLUTE", diff.outputs[0], 0.0, base)
+    elif op == mat3.ALPHA_OP_XNOR:
+        if isinstance(a, bool) and isinstance(b, bool):
+            return a == b
+        if a is True:
+            return b
+        if b is True:
+            return a
+        if a is False:
+            return _alpha_not(tree, b, role, base, name + "_not")
+        if b is False:
+            return _alpha_not(tree, a, role, base, name + "_not")
+        node = _new_math(tree, "COMPARE", a, b, base)
+        node.inputs[2].default_value = 0.5
+    else:
+        return True
+    node.name = name
+    node[ROLE_PROP] = role
+    return node.outputs[0]
+
+
+def _alpha_test_socket(tree, alpha, compare, base, role, name):
+    """Build the full GX alpha compare as a 0/1 socket or a bool.
+
+    ``compare`` is the tuple from :func:`j3d.material.alpha_compare`.
+    Constant results are simplified so no Math nodes are added.
+    """
+    if alpha is None or compare is None:
+        return True
+    comp0, ref0, op, comp1, ref1 = compare
+    first = _alpha_compare_socket(
+        tree, alpha, comp0, ref0,
+        (base[0] - 220.0, base[1] + 60.0), role, name + "_a", ref_index=0)
+    second = _alpha_compare_socket(
+        tree, alpha, comp1, ref1,
+        (base[0] - 220.0, base[1] - 80.0), role, name + "_b", ref_index=1)
+    result = _alpha_combine(
+        tree, first, second, op,
+        (base[0] - 60.0, base[1]), role, name)
+    if isinstance(result, bool):
+        return result
+    node = getattr(result, "node", None)
+    if node is not None:
+        node.name = name
+    return result
+
+
+def alpha_cutout(tree, bsdf, source, compare, base=None):
+    """Return the cutout alpha socket (or 0.0 when the compare always fails)."""
+    if base is None:
+        base = (bsdf.location.x - 320.0, bsdf.location.y - 240.0)
+    result = _alpha_test_socket(tree, source, compare, base,
+                                ROLE_ALPHA_CUTOUT, "bmd_alpha_cutout")
+    if result is True:
+        return source
+    if result is False:
+        return 0.0
+    return result
+
+
+def _alpha_compare_props(material):
+    """Alpha compare currently shown in the panel."""
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return None
+    try:
+        return (int(bmd.alpha_compare_0), int(bmd.alpha_ref),
+                int(bmd.alpha_op), int(bmd.alpha_compare_1),
+                int(bmd.alpha_ref2))
+    except (TypeError, ValueError):
+        return None
+
+
+def _set_alpha_compare_props(material, compare):
+    """Set the panel fields without triggering a preview refresh."""
+    bmd = getattr(material, "bmd", None)
+    if bmd is None or compare is None:
+        return
+    comp0, ref0, op, comp1, ref1 = compare
+    begin_sync()
+    try:
+        bmd.alpha_compare_0 = str(int(comp0))
+        bmd.alpha_ref = max(0, min(255, int(ref0)))
+        bmd.alpha_op = str(int(op))
+        bmd.alpha_compare_1 = str(int(comp1))
+        bmd.alpha_ref2 = max(0, min(255, int(ref1)))
+    finally:
+        end_sync()
+
+
+def sync_alpha_compare_properties(material, data=None):
+    """Populate the Alpha Compare fields from MAT3 ``alphaComp``."""
+    if data is None:
+        data = material_data(material)
+        if data is None and material.get("bmd_simple"):
+            data = _stored_simple_data(material)
+        data = data or {}
+    compare = mat3.alpha_compare(data) if data else None
+    if compare is None:
+        compare = (mat3.COMPARE_ALWAYS, 128, mat3.ALPHA_OP_AND,
+                   mat3.COMPARE_ALWAYS, 0)
+    _set_alpha_compare_props(material, compare)
+    _mark_panel_synced(material, PANEL_SYNC_ALPHA)
+
+
+def _material_alpha_compare(material):
+    """Panel compare, migrating the fields on materials saved by older builds."""
+    if not _panel_synced(material, PANEL_SYNC_ALPHA):
+        sync_alpha_compare_properties(material)
+    compare = _alpha_compare_props(material)
+    if compare is not None:
+        return compare
+    return mat3.alpha_compare(material_data(material) or {})
+
+
+def write_alpha_compare_props(material):
+    """Write the panel Alpha Compare back into MAT3 ``alphaComp``."""
+    if sync_suppressed():
+        return False
+    compare = _alpha_compare_props(material)
+    data = material_data(material)
+    if compare is None or not data:
+        return False
+    _shader_defaults(material, data)
+    ac = list(data.get("alphaComp") or [0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF])
+    while len(ac) < 8:
+        ac.append(0xFF)
+    ac[0], ac[1], ac[2], ac[3], ac[4] = compare
+    data["alphaComp"] = ac
+    _write_shader_data(material, data)
+    _mark_panel_synced(material, PANEL_SYNC_ALPHA)
+    return True
+
+
+def _alpha_ref_threshold(comp, ref):
+    """Math operation and second-input value for one GX compare reference."""
+    lower = (float(ref) - 0.5) / 255.0
+    upper = (float(ref) + 0.5) / 255.0
+    if comp == mat3.COMPARE_GREATER:
+        return "GREATER_THAN", upper
+    if comp == mat3.COMPARE_GEQUAL:
+        return "GREATER_THAN", lower
+    if comp == mat3.COMPARE_LESS:
+        return "LESS_THAN", lower
+    if comp == mat3.COMPARE_LEQUAL:
+        return "LESS_THAN", upper
+    if comp in (mat3.COMPARE_EQUAL, mat3.COMPARE_NEQUAL):
+        return "COMPARE", float(ref) / 255.0
+    return None, None
+
+
+def update_alpha_compare_ref(material, index):
+    """Update only the existing compare node's threshold for one reference.
+
+    Returns True when the value was updated, or when the comparison is
+    Always/Never (its reference is unused).  Returns False when a real
+    comparison node is missing; the caller then rebuilds the preview.
+    """
+    compare = _alpha_compare_props(material)
+    tree = getattr(material, "node_tree", None)
+    if compare is None or tree is None:
+        return False
+    comp = compare[0] if index == 0 else compare[3]
+    ref = compare[1] if index == 0 else compare[4]
+    if comp in (mat3.COMPARE_ALWAYS, mat3.COMPARE_NEVER):
+        return True
+    operation, value = _alpha_ref_threshold(comp, ref)
+    if operation is None:
+        return False
+    updated = False
+    for node in tree.nodes:
+        if (node.type != "MATH"
+                or node.get(ALPHA_REF_PROP) != index
+                or node.operation != operation
+                or len(node.inputs) < 2):
+            continue
+        node.inputs[1].default_value = float(value)
+        updated = True
+    if updated:
+        try:
+            tree.update_tag()
+        except Exception:
+            pass
+        return True
+    return False
+
+
+def _alpha_compare_for(material, mode, alpha_ref):
+    """Alpha compare stored on the material (panel fields or MAT3 data)."""
+    compare = _material_alpha_compare(material)
+    if compare is None and mode in (mat3.RENDER_CUTOUT,
+                                    mat3.RENDER_TRANSLUCENT):
+        compare = mat3.render_mode_alpha_compare(mode, alpha_ref)
+    return compare
+
+
+def apply_alpha(material, tree, bsdf, sources, mode, alpha_ref=128,
+                compare=None):
     """Build the alpha chain from *sources* for *mode* and link BSDF Alpha."""
     if mode == mat3.RENDER_OPAQUE or not sources:
         _unlink(tree, bsdf.inputs["Alpha"])
@@ -1391,45 +1877,32 @@ def apply_alpha(material, tree, bsdf, sources, mode, alpha_ref=128):
     alpha = sources[0]
     for extra in sources[1:]:
         alpha = alpha_multiply(tree, bsdf, alpha, extra)
+    if compare is None:
+        compare = _alpha_compare_for(material, mode, alpha_ref)
+
     if mode == mat3.RENDER_CUTOUT:
-        cutout = alpha_cutout(tree, bsdf, alpha, alpha_ref)
-        if material.get("bmd_material") and hasattr(alpha, "node"):
-            source = alpha.node
-            cutout.node.location = (
-                (source.location.x + bsdf.location.x) / 2.0,
-                source.location.y - 120.0)
-        alpha = cutout
+        alpha = alpha_cutout(tree, bsdf, alpha, compare)
     elif mode == mat3.RENDER_TRANSLUCENT:
         # The game compares the final alpha even for a blended material and
         # discards the fragment before blending; without the test a clamped
         # transparent texel still tints the surface instead of hiding it.
-        test_ref = _translucent_alpha_test(material, alpha_ref)
-        if test_ref is not None:
-            test = alpha_cutout(tree, bsdf, alpha, test_ref)
-            if material.get("bmd_material") and hasattr(alpha, "node"):
-                source = alpha.node
-                test.node.location = (
-                    (source.location.x + bsdf.location.x) / 2.0,
-                    source.location.y - 120.0)
+        test = _alpha_test_socket(
+            tree, alpha, compare,
+            (bsdf.location.x - 320.0, bsdf.location.y - 240.0),
+            ROLE_ALPHA_CUTOUT, "bmd_alpha_cutout")
+        if test is False:
+            alpha = 0.0
+        elif test is not True:
             alpha = alpha_multiply(tree, bsdf, alpha, test)
-    _link(tree, bsdf.inputs["Alpha"], alpha)
+
+    if isinstance(alpha, bool):
+        alpha = 0.0 if not alpha else 1.0
+    if isinstance(alpha, (int, float)):
+        _unlink(tree, bsdf.inputs["Alpha"])
+        bsdf.inputs["Alpha"].default_value = float(alpha)
+    else:
+        _link(tree, bsdf.inputs["Alpha"], alpha)
     _set_surface_method(material, mode)
-
-
-def _translucent_alpha_test(material, alpha_ref):
-    """Alpha compare reference for a Translucent preview, if any.
-
-    An imported ``AUTO`` material follows the stored GX alpha compare; an
-    explicit Translucent mode uses the Alpha Reference field like Cutout.
-    """
-    bmd = getattr(material, "bmd", None)
-    if bmd is None:
-        return None
-    if bmd.render_mode == "AUTO":
-        return mat3.alpha_test_reference(material_data(material) or {})
-    if bmd.render_mode == mat3.RENDER_TRANSLUCENT:
-        return int(alpha_ref)
-    return None
 
 
 def _link_bsdf_output(material, tree):
@@ -1442,34 +1915,46 @@ def _link_bsdf_output(material, tree):
 
 
 def blend_preview_kind(material, data):
-    """Which special output a material needs: 'additive', 'replace' or None.
+    """Which special output a material needs.
 
-    ``AUTO`` follows the material's GX blend equation; an explicit Opaque /
-    Cutout / Translucent mode keeps the ordinary Principled path.
+    Returns ``PREVIEW_ADDITIVE``, ``PREVIEW_REPLACE``, ``PREVIEW_SUBTRACT``,
+    ``PREVIEW_BLEND`` or ``None``.  The classification always follows the
+    current GX blend equation, so manual Blend edits and presets both work;
+    Opaque / Cutout / standard Translucent keep the ordinary Principled path.
 
-    GX blends divide into three cases by the *destination* factor:
-    ``dst = ONE``  -> the source is added (additive),
-    ``dst = ZERO`` -> the source replaces the framebuffer (opaque),
-    anything else  -> the usual alpha blend through the Principled alpha.
+    ``PREVIEW_BLEND`` covers Translucent equations whose factors are not the
+    standard ``SRCALPHA / INVSRCALPHA`` pair (premultiplied, per-channel,
+    DSTALPHA, ...).  Those are built as ``src*srcFactor + dst*dstFactor``
+    instead of a scalar Alpha.
     """
-    mode = material.bmd.render_mode if getattr(material, "bmd", None) else "AUTO"
-    if mode != "AUTO":
-        return None
-    if mat3.blend_is_additive(data):
-        return "additive"
-    if mat3.blend_is_source_squared(data):
-        return "replace"
+    kind = mat3.blend_kind(data)
+    if kind == mat3.BLEND_KIND_SUBTRACT:
+        return PREVIEW_SUBTRACT
+    if kind == mat3.BLEND_KIND_ADDITIVE:
+        return PREVIEW_ADDITIVE
+    if kind == mat3.BLEND_KIND_REPLACE:
+        return PREVIEW_REPLACE
+    if kind == mat3.BLEND_KIND_TRANSLUCENT:
+        _op, source, destination = mat3.blend_equation(data)
+        if (source, destination) != (mat3.FACTOR_SRCALPHA,
+                                     mat3.FACTOR_INVSRCALPHA):
+            return PREVIEW_BLEND
     return None
 
 
-def _additive_terms(tree, color, alpha, source, base=(1240.0, -240.0)):
+def _additive_terms(tree, color, alpha, source, base=(1240.0, -240.0),
+                    dst_alpha=None):
     """``(emission colour, strength)`` for ``src * srcFactor``.
 
     GX multiplies the source colour by the source factor per channel, so
     ``SRCCOLOR`` gives ``colour²`` and ``INVSRCCOLOR`` gives
     ``colour·(1 − colour)``; the alpha factors scale every channel equally.
-    The helper nodes are placed relative to *base* (the Emission node), so the
-    whole block travels with a Render Mode switch.
+
+    ``DSTALPHA``/``INVDSTALPHA`` need the framebuffer alpha, which a surface
+    shader cannot read.  *dst_alpha* supplies an approximation (the source
+    alpha for Additive); without it DSTALPHA behaves as opaque and
+    INVDSTALPHA as zero.  The helper nodes are placed relative to *base* (the
+    Emission node), so the whole block travels with a Render Mode switch.
     """
     def at(dx, dy):
         return (base[0] + dx, base[1] + dy)
@@ -1499,6 +1984,14 @@ def _additive_terms(tree, color, alpha, source, base=(1240.0, -240.0)):
         return scaled, 1.0
     if source == 0:                          # ZERO
         return (0.0, 0.0, 0.0), 1.0
+    if source == 6:                          # DSTALPHA
+        return color, 1.0 if dst_alpha is None else dst_alpha
+    if source == 7:                          # INVDSTALPHA
+        if dst_alpha is None:
+            return (0.0, 0.0, 0.0), 1.0
+        inv = _new_math(tree, "SUBTRACT", 1.0, dst_alpha, at(-240.0, -180.0))
+        inv[ROLE_PROP] = ROLE_BLEND_ADD
+        return color, inv.outputs[0]
     return color, 1.0
 
 
@@ -1522,15 +2015,17 @@ def _build_additive_output(material, tree, color, alpha, data, anchor=None):
 
     The scene behind the surface stays visible and only the TEV colour scaled by
     the stored source factor is added.  The source factor is applied straight to
-    the alpha (``SRCALPHA`` is by far the common case); an alpha test is not
-    emulated here - the additive pass keeps the soft edge instead of adding a
-    second comparison chain for the few texels below the reference.
+    the alpha (``SRCALPHA`` is by far the common case).  An alpha compare masks
+    the Emission Strength, so failed texels add nothing like the GX pre-blend
+    test.  ``DSTALPHA``/``INVDSTALPHA`` use the source alpha as an approximation
+    for the unavailable framebuffer alpha.
     """
     output = _node(tree, "OUTPUT_MATERIAL")
     if output is None:
         return False
     transparent = tree.nodes.new("ShaderNodeBsdfTransparent")
     emission = tree.nodes.new("ShaderNodeEmission")
+    emission.height = 100.0
     add = tree.nodes.new("ShaderNodeAddShader")
     for node in (transparent, emission, add):
         node[ROLE_PROP] = ROLE_BLEND_ADD
@@ -1541,20 +2036,56 @@ def _build_additive_output(material, tree, color, alpha, data, anchor=None):
     transparent.location = (add.location.x - 200.0, add.location.y)
     emission.location = (add.location.x - 200.0, add.location.y - 120.0)
 
-    kind, source, _destination = mat3.blend_equation(data)
-    emission_color, strength = _additive_terms(
-        tree, color, alpha, source,
-        (emission.location.x, emission.location.y))
-    if emission_color is not None:
-        if hasattr(emission_color, "is_linked"):
-            _link(tree, emission.inputs["Color"], emission_color)
-        else:
-            emission.inputs["Color"].default_value = _as_rgb(emission_color)
-
-    if hasattr(strength, "is_linked"):
-        _link(tree, emission.inputs["Strength"], strength)
+    _kind, source, _destination = mat3.blend_equation(data)
+    # A ZERO source contributes nothing, so its alpha test would be dead code.
+    if source == mat3.FACTOR_ZERO:
+        test = True
     else:
-        emission.inputs["Strength"].default_value = float(strength)
+        test = _alpha_test_socket(
+            tree, alpha, _material_alpha_compare(material),
+            (emission.location.x - 200.0, emission.location.y),
+            ROLE_BLEND_ADD, "bmd_additive_alpha_test")
+
+    if test is False:
+        # The compare rejects every fragment: only the transparent background
+        # remains.  A black colour (instead of Strength = 0) keeps the
+        # optional frontface-culling multiply harmless.
+        emission.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+        emission.inputs["Strength"].default_value = 1.0
+    else:
+        emission_color, strength = _additive_terms(
+            tree, color, alpha, source,
+            (emission.location.x, emission.location.y), dst_alpha=alpha)
+        if emission_color is not None:
+            if hasattr(emission_color, "is_linked"):
+                _link(tree, emission.inputs["Color"], emission_color)
+            else:
+                emission.inputs["Color"].default_value = _as_rgb(emission_color)
+
+        strength_value = (None if hasattr(strength, "is_linked")
+                          else float(strength))
+        if test is True:
+            test = None
+        if test is None:
+            if strength_value is None:
+                _link(tree, emission.inputs["Strength"], strength)
+            else:
+                emission.inputs["Strength"].default_value = strength_value
+        elif strength_value == 1.0:
+            # The source factor is already one; the compare is the only mask.
+            _link(tree, emission.inputs["Strength"], test)
+        else:
+            scale = tree.nodes.new("ShaderNodeMath")
+            scale.name = "bmd_additive_strength"
+            scale.operation = "MULTIPLY"
+            scale[ROLE_PROP] = ROLE_BLEND_ADD
+            scale.location = (emission.location.x - 40.0, emission.location.y)
+            if strength_value is None:
+                _link(tree, scale.inputs[0], strength)
+            else:
+                scale.inputs[0].default_value = strength_value
+            _link(tree, scale.inputs[1], test)
+            _link(tree, emission.inputs["Strength"], scale.outputs[0])
 
     tree.links.new(transparent.outputs[0], add.inputs[0])
     tree.links.new(emission.outputs[0], add.inputs[1])
@@ -1564,12 +2095,44 @@ def _build_additive_output(material, tree, color, alpha, data, anchor=None):
     return True
 
 
-def _build_replace_output(material, tree, color, data, anchor=None):
+def _scale_color_socket(tree, color, scale, location):
+    """Multiply a colour socket by a scalar socket (or constant)."""
+    if scale is None:
+        return color
+    if isinstance(scale, (int, float)):
+        return _vscale(tree, color, float(scale), location)
+    node = tree.nodes.new("ShaderNodeVectorMath")
+    node.operation = "SCALE"
+    node[ROLE_PROP] = ROLE_BLEND_MULT
+    node.location = location
+    if hasattr(color, "is_linked"):
+        if color.is_linked:
+            _link(tree, node.inputs[0], color)
+        else:
+            try:
+                node.inputs[0].default_value = tuple(
+                    float(value) for value in color.default_value)[:3]
+            except Exception:
+                pass
+    else:
+        node.inputs[0].default_value = _as_rgb(color)[:3]
+    _link(tree, node.inputs["Scale"], scale)
+    return node.outputs["Vector"]
+
+
+def _build_replace_output(material, tree, color, data, alpha=None, anchor=None,
+                          encoded=True):
     """Preview a GX blend with ``dstFactor = ZERO``: the framebuffer is replaced.
 
     The stage output becomes ``src * srcFactor`` (``SRCCOLOR`` therefore gives
-    ``src²``), so the surface is **opaque** — no transparency is invented here.
-    It keeps the TEV colour unlit, like every other TEV material.
+    ``src²``, ``SRCALPHA`` gives ``src * alpha``).  Without an alpha test the
+    surface stays opaque; when a test is present a Transparent BSDF and one Mix
+    Shader are added so failed texels discard the fragment (the background
+    shows through) instead of drawing black.
+
+    *encoded* is True for TEV colours (raw framebuffer values, converted to
+    linear after the factor).  Simple previews pass a linear texture colour
+    and ``encoded=False`` so no extra sRGB conversion pair is added.
     """
     if color is None:
         return False
@@ -1577,32 +2140,370 @@ def _build_replace_output(material, tree, color, data, anchor=None):
     if output is None:
         return False
     origin = _blend_origin(tree, output, anchor)
+    _op, source, _destination = mat3.blend_equation(data)
+
+    # A black source already contributes nothing, so its test would be dead
+    # code.  Otherwise build the alpha compare before deciding the surface.
+    if source in (mat3.FACTOR_ZERO, mat3.FACTOR_INVDSTALPHA):
+        test = True
+    else:
+        test = _alpha_test_socket(
+            tree, alpha, _material_alpha_compare(material),
+            (origin[0] - 320.0, origin[1] - 240.0),
+            ROLE_BLEND_MULT, "bmd_replace_alpha_test")
+
+    if test is False:
+        # Every fragment is discarded: a white Transparent BSDF leaves the
+        # background untouched and no colour/factor nodes are needed.
+        transparent = tree.nodes.new("ShaderNodeBsdfTransparent")
+        transparent[ROLE_PROP] = ROLE_BLEND_MULT
+        transparent.location = (origin[0] + 170.0, origin[1])
+        transparent.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+        _unlink(tree, output.inputs["Surface"])
+        tree.links.new(transparent.outputs[0], output.inputs["Surface"])
+        _set_surface_method(material, mat3.RENDER_TRANSLUCENT)
+        return True
+
     emission = tree.nodes.new("ShaderNodeEmission")
+    emission.height = 100.0
     emission[ROLE_PROP] = ROLE_BLEND_MULT
     emission.location = (origin[0] + 170.0, origin[1])
 
-    kind, source, _destination = mat3.blend_equation(data)
-    scaled = color
-    if source == 2:                          # SRCCOLOR -> src²
-        scaled = _new_vmath(tree, "MULTIPLY", color, color,
-                            (emission.location.x - 400.0, emission.location.y))
-        scaled[ROLE_PROP] = ROLE_BLEND_MULT
-        scaled = scaled.outputs["Vector"]
-    elif source == 0:                        # ZERO
-        scaled = (0.0, 0.0, 0.0)
-    # The conversion goes between the multiply (or stage colour) and the
-    # emission.  It is the same "TEV to linear" node the normal preview uses,
-    # so switching back to Auto never leaves a second copy behind.
-    linear = _srgb_to_linear_node(tree, scaled)
-    tree.nodes["bmd_tev_linear"][ROLE_PROP] = ROLE_BLEND_MULT
-    _link(tree, emission.inputs["Color"], linear)
-    emission.inputs["Strength"].default_value = 1.0
-    _unlink(tree, output.inputs["Surface"])
-    tree.links.new(emission.outputs[0], output.inputs["Surface"])
+    if source in (mat3.FACTOR_ZERO, mat3.FACTOR_INVDSTALPHA):
+        # ZERO and the approximated INVDSTALPHA write black; no factor or
+        # sRGB conversion node is needed for that.
+        emission.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+        emission.inputs["Strength"].default_value = 1.0
+    else:
+        emission_color, strength = _additive_terms(
+            tree, color, alpha, source,
+            (emission.location.x - 200.0, emission.location.y))
+        if (encoded and source in (mat3.FACTOR_SRCALPHA,
+                                   mat3.FACTOR_INVSRCALPHA)):
+            # GX applies SRCALPHA in the framebuffer's encoded space.  Fold it
+            # into the raw colour before the sRGB conversion instead of using
+            # Emission Strength, which would multiply the linear colour.
+            emission_color = _scale_color_socket(
+                tree, emission_color, strength,
+                (emission.location.x - 120.0, emission.location.y))
+            strength = 1.0
+        if encoded:
+            # The conversion goes between the factor nodes (or stage colour)
+            # and the emission.  It is the same "TEV to linear" node the normal
+            # preview uses, so switching back to Auto never leaves a second
+            # copy behind.
+            emission_color = _srgb_to_linear_node(
+                tree, emission_color,
+                location=(emission.location.x - 170.0, emission.location.y))
+            tree.nodes["bmd_tev_linear"][ROLE_PROP] = ROLE_BLEND_MULT
+        if hasattr(emission_color, "is_linked"):
+            _link(tree, emission.inputs["Color"], emission_color)
+        else:
+            emission.inputs["Color"].default_value = _as_rgb(emission_color)
+
+        strength_value = (None if hasattr(strength, "is_linked")
+                          else float(strength))
+        if test is True:
+            if strength_value is None:
+                _link(tree, emission.inputs["Strength"], strength)
+            else:
+                emission.inputs["Strength"].default_value = strength_value
+        elif strength_value == 1.0:
+            # The source factor is already one; the compare is the only mask.
+            _link(tree, emission.inputs["Strength"], test)
+        else:
+            scale = tree.nodes.new("ShaderNodeMath")
+            scale.name = "bmd_replace_alpha_strength"
+            scale.operation = "MULTIPLY"
+            scale[ROLE_PROP] = ROLE_BLEND_MULT
+            scale.location = (emission.location.x - 40.0, emission.location.y)
+            if strength_value is None:
+                _link(tree, scale.inputs[0], strength)
+            else:
+                scale.inputs[0].default_value = strength_value
+            _link(tree, scale.inputs[1], test)
+            _link(tree, emission.inputs["Strength"], scale.outputs[0])
+
+    if test is True:
+        _unlink(tree, output.inputs["Surface"])
+        tree.links.new(emission.outputs[0], output.inputs["Surface"])
+    else:
+        transparent = tree.nodes.new("ShaderNodeBsdfTransparent")
+        transparent[ROLE_PROP] = ROLE_BLEND_MULT
+        transparent.location = (origin[0] + 170.0, origin[1] - 160.0)
+        mix = tree.nodes.new("ShaderNodeMixShader")
+        mix.name = "bmd_replace_mix"
+        mix[ROLE_PROP] = ROLE_BLEND_MULT
+        mix.location = (origin[0] + 340.0, origin[1] - 80.0)
+        _link(tree, mix.inputs[0], test)
+        _link(tree, mix.inputs[1], transparent.outputs[0])
+        _link(tree, mix.inputs[2], emission.outputs[0])
+        _unlink(tree, output.inputs["Surface"])
+        tree.links.new(mix.outputs[0], output.inputs["Surface"])
     # GX draws this material with `zMode update = 0`, so it must not write depth:
     # the transparent surfaces that follow it in the material order (the pond
     # bottom) then blend over it, exactly like the game's water pass.
     _set_surface_method(material, mat3.RENDER_TRANSLUCENT)
+    return True
+
+
+def _blend_scalar_factor(value):
+    """A scalar blend factor.
+
+    Color sockets accept a Float link directly and treat it as grayscale, so
+    no Combine XYZ node is needed.
+    """
+    if value is None:
+        return 1.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    return value
+
+
+def _blend_destination_tint(tree, color, alpha, factor, base):
+    """``dstFactor`` as a Transparent BSDF colour.
+
+    Colour factors are encoded TEV values, so they are converted to linear
+    after the factor is applied (the same order as the subtract preview).
+    Alpha factors are coverage values and stay linear.
+    """
+    def at(dx, dy):
+        return (base[0] + dx, base[1] + dy)
+
+    if factor == mat3.FACTOR_ZERO or factor == mat3.FACTOR_INVDSTALPHA:
+        return (0.0, 0.0, 0.0, 1.0)
+    if factor == mat3.FACTOR_ONE or factor == mat3.FACTOR_DSTALPHA:
+        return (1.0, 1.0, 1.0, 1.0)
+    if factor in (mat3.FACTOR_SRCALPHA, mat3.FACTOR_INVSRCALPHA):
+        if factor == mat3.FACTOR_SRCALPHA:
+            value = alpha if alpha is not None else 1.0
+        elif alpha is None:
+            value = 0.0
+        else:
+            value = _new_math(tree, "SUBTRACT", 1.0, alpha, at(-240.0, -120.0))
+            value[ROLE_PROP] = ROLE_BLEND_MIX
+            value = value.outputs[0]
+        return _blend_scalar_factor(value)
+
+    if color is None:
+        return (1.0, 1.0, 1.0, 1.0)
+    if factor == mat3.FACTOR_SRCCOLOR:
+        raw = color
+    elif factor == mat3.FACTOR_INVSRCCOLOR:
+        raw = _vsub(tree, (1.0, 1.0, 1.0, 1.0), color, at(-240.0, -180.0))
+        node = getattr(raw, "node", None)
+        if node is not None:
+            node[ROLE_PROP] = ROLE_BLEND_MIX
+    else:
+        return (1.0, 1.0, 1.0, 1.0)
+
+    linear = _srgb_to_linear_node(
+        tree, raw, name="bmd_blend_dst_linear",
+        location=(base[0] + 320.0, base[1]))
+    node = getattr(linear, "node", None)
+    if node is not None:
+        node[ROLE_PROP] = ROLE_BLEND_MIX
+    return linear
+
+
+def _build_blend_output(material, tree, color, alpha, data, anchor=None):
+    """Universal GX blend preview: ``src*srcFactor + dst*dstFactor``.
+
+    The destination factor becomes the Transparent BSDF colour (per-channel
+    filter for the scene behind the surface) and the source factor scales the
+    unlit Emission.  This covers premultiplied ``ONE/INVSRCALPHA``,
+    ``SRCCOLOR/INVSRCCOLOR`` and the other non-standard Translucent equations.
+
+    The alpha test is the only visibility mask built here.  Frontface culling
+    is added by :func:`sync_frontface_culling` only while it is enabled, so a
+    normal preview has no Multiply-by-one or Combine XYZ nodes.
+    """
+    if color is None:
+        return False
+    output = _node(tree, "OUTPUT_MATERIAL")
+    if output is None:
+        return False
+    origin = _blend_origin(tree, output, anchor)
+
+    emission = tree.nodes.new("ShaderNodeEmission")
+    emission.height = 100.0
+    emission[ROLE_PROP] = ROLE_BLEND_MIX
+    emission.location = (origin[0] + 340.0, origin[1])
+    transparent = tree.nodes.new("ShaderNodeBsdfTransparent")
+    transparent[ROLE_PROP] = ROLE_BLEND_MIX
+    transparent.location = (origin[0] + 340.0, origin[1] - 160.0)
+    add = tree.nodes.new("ShaderNodeAddShader")
+    add[ROLE_PROP] = ROLE_BLEND_MIX
+    add.location = (origin[0] + 520.0, origin[1])
+
+    test = _alpha_test_socket(
+        tree, alpha, _material_alpha_compare(material),
+        (origin[0] - 220.0, origin[1]),
+        ROLE_BLEND_MIX, "bmd_blend_alpha_test")
+    if test is False:
+        # The compare rejects every fragment: the background stays untouched
+        # and the source adds nothing.  A black colour (instead of Strength =
+        # 0) keeps the optional frontface-culling multiply harmless.
+        emission.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+        emission.inputs["Strength"].default_value = 1.0
+        transparent.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+    else:
+        _op, source, destination = mat3.blend_equation(data)
+        src_color, src_strength = _additive_terms(
+            tree, color, alpha, source,
+            (emission.location.x - 200.0, emission.location.y))
+        linear_src = _srgb_to_linear_node(
+            tree, src_color,
+            location=(emission.location.x - 200.0, emission.location.y))
+        node = getattr(linear_src, "node", None)
+        if node is not None:
+            node[ROLE_PROP] = ROLE_BLEND_MIX
+        _link(tree, emission.inputs["Color"], linear_src)
+
+        if test is True:
+            test = None
+        if test is None:
+            if hasattr(src_strength, "is_linked"):
+                _link(tree, emission.inputs["Strength"], src_strength)
+            else:
+                emission.inputs["Strength"].default_value = float(src_strength)
+        elif (not hasattr(src_strength, "is_linked")
+              and float(src_strength) == 1.0):
+            _link(tree, emission.inputs["Strength"], test)
+        else:
+            strength = tree.nodes.new("ShaderNodeMath")
+            strength.operation = "MULTIPLY"
+            strength[ROLE_PROP] = ROLE_BLEND_MIX
+            strength.location = (origin[0] + 170.0, origin[1])
+            if hasattr(src_strength, "is_linked"):
+                _link(tree, strength.inputs[0], src_strength)
+            else:
+                strength.inputs[0].default_value = float(src_strength)
+            _link(tree, strength.inputs[1], test)
+            _link(tree, emission.inputs["Strength"], strength.outputs[0])
+
+        tint = _blend_destination_tint(
+            tree, color, alpha, destination,
+            (origin[0] - 220.0, origin[1] - 160.0))
+        if test is None:
+            _put(tree, transparent.inputs["Color"], tint)
+        else:
+            mix = _new_rgba_mix(tree)
+            mix[ROLE_PROP] = ROLE_BLEND_MIX
+            mix.blend_type = "MIX"
+            mix.inputs[6].default_value = (1.0, 1.0, 1.0, 1.0)
+            mix.location = (origin[0] + 170.0, origin[1] - 160.0)
+            _put(tree, mix.inputs[7], tint)
+            _link(tree, mix.inputs[0], test)
+            _link(tree, transparent.inputs["Color"], mix.outputs[2])
+
+    _link(tree, add.inputs[0], transparent.outputs[0])
+    _link(tree, add.inputs[1], emission.outputs[0])
+    _unlink(tree, output.inputs["Surface"])
+    tree.links.new(add.outputs[0], output.inputs["Surface"])
+    _set_surface_method(material, mat3.RENDER_TRANSLUCENT)
+    return True
+
+
+def _simple_encoded_color(tree, color):
+    """Encode a linear simple-preview colour before the subtract inversion.
+
+    Simple previews sample sRGB textures through Blender, so their sockets are
+    linear.  The data textures (Non-Color) already carry the raw value and are
+    left alone.
+    """
+    if color is None:
+        return None
+    if not hasattr(color, "is_linked"):
+        # A constant Base Color has no node to convert.
+        return color
+    source = getattr(color, "node", None)
+    image = getattr(source, "image", None)
+    if image is not None:
+        try:
+            if image.colorspace_settings.name != "sRGB":
+                return color
+        except Exception:
+            pass
+    encoded = tree.nodes.new("ShaderNodeGroup")
+    encoded.node_tree = _linear_to_srgb_group()
+    encoded.name = "bmd_blend_subtract_srgb"
+    encoded.label = "Linear → sRGB"
+    encoded[ROLE_PROP] = ROLE_BLEND_SUB
+    _link(tree, encoded.inputs["Color"], color)
+    return encoded.outputs["Color"]
+
+
+def _build_subtract_output(material, tree, color, alpha=None, anchor=None):
+    """Approximate GX ``SUBTRACT`` (``dst - src``) with inverted transparency.
+
+    Blender only composites source-over, so an exact framebuffer subtract is
+    impossible in a surface shader.  A Transparent BSDF tinted with ``1 - src``
+    multiplies the background by the inverse source colour per channel:
+    ``dst * (1 - src)``.  A black source leaves the background untouched and a
+    white source removes it, matching subtract at both ends; midtones are
+    attenuated less than the real ``dst - src`` on a dark background.
+
+    *color* is the raw GX/TEV colour.  GX subtracts in the framebuffer's
+    encoded space, so the inverse is taken there first and the result is then
+    converted to linear for the Transparent BSDF.  Inverting after the
+    conversion would subtract far too little in the midtones.
+
+    A failing alpha compare uses a white transparent tint, which leaves the
+    background untouched.  Frontface culling wraps the tint in one more Mix
+    only while it is enabled (see :func:`_apply_frontface_to_subtract`).
+    """
+    output = _node(tree, "OUTPUT_MATERIAL")
+    if output is None:
+        return False
+    origin = _blend_origin(tree, output, anchor)
+    test = _alpha_test_socket(
+        tree, alpha, _material_alpha_compare(material),
+        (origin[0] - 320.0, origin[1] - 240.0),
+        ROLE_BLEND_SUB, "bmd_subtract_alpha_test")
+    if test is False:
+        # Every fragment is discarded: a white Transparent BSDF leaves the
+        # background untouched and no Invert/sRGB nodes are needed.
+        translucent = tree.nodes.new("ShaderNodeBsdfTransparent")
+        translucent[ROLE_PROP] = ROLE_BLEND_SUB
+        translucent.location = (origin[0] + 170.0, origin[1])
+        translucent.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+        _unlink(tree, output.inputs["Surface"])
+        tree.links.new(translucent.outputs[0], output.inputs["Surface"])
+        _set_surface_method(material, PREVIEW_SUBTRACT)
+        return True
+
+    translucent = tree.nodes.new("ShaderNodeBsdfTransparent")
+    translucent[ROLE_PROP] = ROLE_BLEND_SUB
+    translucent.location = (origin[0] + 170.0, origin[1])
+
+    invert = tree.nodes.new("ShaderNodeInvert")
+    invert[ROLE_PROP] = ROLE_BLEND_SUB
+    invert.height = 80.0
+    invert.inputs["Fac"].default_value = 1.0
+    invert.location = (origin[0], origin[1])
+    if color is not None:
+        _put(tree, invert.inputs["Color"], color)
+
+    result = _srgb_to_linear_node(tree, invert.outputs["Color"])
+    linear_node = getattr(result, "node", None)
+    if linear_node is not None:
+        linear_node[ROLE_PROP] = ROLE_BLEND_SUB
+    _hide_unconnected_sockets(invert)
+    if test is not True:
+        mix = _new_rgba_mix(tree)
+        mix.name = "bmd_subtract_alpha_test_mix"
+        mix[ROLE_PROP] = ROLE_BLEND_SUB
+        mix.blend_type = "MIX"
+        mix.inputs[6].default_value = (1.0, 1.0, 1.0, 1.0)
+        mix.location = (origin[0] + 80.0, origin[1])
+        _link(tree, mix.inputs[0], test)
+        _link(tree, mix.inputs[7], result)
+        result = mix.outputs[2]
+    _link(tree, translucent.inputs["Color"], result)
+    _unlink(tree, output.inputs["Surface"])
+    tree.links.new(translucent.outputs[0], output.inputs["Surface"])
+    _set_surface_method(material, PREVIEW_SUBTRACT)
     return True
 
 
@@ -1656,13 +2557,6 @@ def _bmd_rgba(values, wrap=True):
     """Raw BMD colour values (0..1), as used by the TEV combiner."""
     values = list(values or []) + [255] * 4
     return tuple(_bmd_component(values[index], wrap) for index in range(4))
-
-
-def _alpha_byte(value):
-    try:
-        return max(0.0, min(1.0, float(value) / 255.0))
-    except (TypeError, ValueError):
-        return 1.0
 
 
 def _put(tree, socket, value):
@@ -1956,7 +2850,9 @@ def _used_stages(data):
 
 
 SHADER_DEFAULTS_PROP = "bmd_param_defaults"
-SHADER_DEFAULT_KEYS = ("matColor", "tevColor", "kColor", "texMtx")
+SHADER_DEFAULT_KEYS = ("matColor", "tevColor", "kColor", "texMtx",
+                       "postTexMtx", "alphaComp", "cull", "blend",
+                       "flags", "zMode", "zCompLoc", "dither")
 _SHADER_SYNCING = False
 _SHADER_SYNC_PENDING = set()
 
@@ -1974,6 +2870,14 @@ def _shader_matrix_value(data, index):
             float(rotation), float(scale[0]), float(scale[1]))
 
 
+def _shader_matrix_center(data, index):
+    """Constant texture-space pivot of one MAT3 matrix."""
+    entry = _shader_matrix_entry(data, index) or _IDENTITY_TEXMTX
+    center = list(entry.get("center") or [0.5, 0.5, 0.5])
+    center += [0.5] * (3 - len(center))
+    return tuple(float(value) for value in center[:3])
+
+
 def _shader_param_value(params, path):
     if "." in path:
         group_name, attr = path.split(".", 1)
@@ -1981,6 +2885,8 @@ def _shader_param_value(params, path):
         value = getattr(group, attr)
     else:
         value = getattr(params, path)
+    if isinstance(value, (bool, int, str)):
+        return (value,)
     if isinstance(value, float):
         return (float(value),)
     return tuple(float(item) for item in value)
@@ -1996,6 +2902,10 @@ def _shader_param_assign(params, path, values):
             pass
         if attr == "rotation":
             group.rotation = float(values[0])
+        elif attr in {"projection", "effect"}:
+            setattr(group, attr, str(values[0]))
+        elif attr == "maya":
+            group.maya = bool(values[0])
         else:
             setattr(group, attr, values)
     else:
@@ -2015,11 +2925,21 @@ def _shader_parameter_updates(material):
     for index in range(4):
         updates[f"c{index}"] = _shader_color_value(data, "tevColor", index)
         updates[f"k{index}"] = _shader_color_value(data, "kColor", index)
-    for index in range(10):
+    for index in range(bc.BTK_MATRIX_COUNT):
         value = _shader_matrix_value(data, index)
         updates[f"tex{index}.location"] = (value[0], value[1])
         updates[f"tex{index}.rotation"] = (value[2],)
         updates[f"tex{index}.scale"] = (value[3], value[4])
+        updates[f"tex{index}.center"] = _shader_matrix_center(data, index)
+        entry = _shader_matrix_entry(data, index) or _IDENTITY_TEXMTX
+        attributes = int(entry.get("type", 0) or 0)
+        updates[f"tex{index}.projection"] = (
+            str(int(entry.get("projection", 1) or 0)),)
+        updates[f"tex{index}.effect"] = (str(attributes & 0x3F),)
+        updates[f"tex{index}.maya"] = (bool(attributes & 0x80),)
+        matrix = list(entry.get("matrix") or _IDENTITY_TEXMTX["matrix"])
+        matrix += [0.0] * (16 - len(matrix))
+        updates[f"tex{index}.matrix"] = tuple(float(v) for v in matrix[:16])
     return params, updates
 
 
@@ -2028,6 +2948,14 @@ def _shader_parameter_differs(params, updates):
         current = _shader_param_value(params, prop)
         if len(current) != len(values):
             return True
+        if prop.endswith(".projection") or prop.endswith(".effect"):
+            if str(current[0]) != str(values[0]):
+                return True
+            continue
+        if prop.endswith(".maya"):
+            if bool(current[0]) != bool(values[0]):
+                return True
+            continue
         if prop.endswith(".rotation"):
             # Angle properties are stored in radians.
             tolerance = 1e-4
@@ -2043,6 +2971,8 @@ def sync_shader_parameters(material, force=False):
     """Mirror the active MAT3 values into the panel properties."""
     global _SHADER_SYNCING
 
+    if _UNDO_BUSY:
+        return False
     params, updates = _shader_parameter_updates(material)
     if params is None:
         return False
@@ -2080,11 +3010,19 @@ def schedule_shader_parameter_sync(material):
     if key in _SHADER_SYNC_PENDING:
         return False
     _SHADER_SYNC_PENDING.add(key)
+    name = material.name
 
     def run():
         _SHADER_SYNC_PENDING.discard(key)
         try:
-            sync_shader_parameters(material, force=True)
+            if _UNDO_BUSY:
+                return None
+            # Undo may have freed or replaced the material; never dereference
+            # the struct captured in this timer's closure.
+            target = bpy.data.materials.get(name)
+            if target is None or target.as_pointer() != key:
+                return None
+            sync_shader_parameters(target, force=True)
             _tag_redraw_all()
         except Exception:
             pass
@@ -2108,18 +3046,27 @@ def _stored_shader_defaults(material):
 
 
 def _shader_defaults(material, data):
-    """Static values of the shader parameters, captured before the first edit."""
+    """Static values of the shader parameters, captured before the first edit.
+
+    A snapshot saved by an older build may lack the keys added later (blend,
+    cull, flags, zMode, zCompLoc).  Fill only those missing keys from *data*,
+    which is still unedited when the writers call this helper.
+    """
     raw = material.get(SHADER_DEFAULTS_PROP) if material is not None else None
+    changed = not raw
+    defaults = {}
     if raw:
         try:
-            return json.loads(raw)
+            value = json.loads(raw)
         except Exception:
-            pass
-    defaults = {}
+            value = None
+        if isinstance(value, dict):
+            defaults = value
     for key in SHADER_DEFAULT_KEYS:
-        if key in data:
+        if key not in defaults and key in data:
             defaults[key] = copy.deepcopy(data.get(key))
-    if material is not None:
+            changed = True
+    if material is not None and changed:
         try:
             material[SHADER_DEFAULTS_PROP] = json.dumps(
                 defaults, separators=(",", ":"))
@@ -2159,101 +3106,113 @@ def _shader_color_values(data, kind, index):
     return values
 
 
-def get_shader_color(material, kind, index):
-    data = material_data(material) or {}
-    values = _shader_color_values(data, kind, index)
-    return tuple(_bmd_component(value, wrap=True) for value in values)
+def write_shader_color_local(material, kind, index, value):
+    """Store a colour-field edit inside the component's local raw band.
 
-
-def write_shader_color(material, kind, index, value):
-    """Store a colour edit from the panel property in the active MAT3 JSON."""
-    global _SHADER_SYNCING
-
-    if _SHADER_SYNCING:
-        return
+    The colour widget works in 0..1, but C registers can store signed s16
+    values.  The widget delta is added to the raw component instead of
+    replacing it with ``widget * 255``: ``-130`` previews as ``126/255`` and
+    moving the widget to ``0.6`` produces ``-103``, not ``153``.
+    """
     data = material_data(material)
     if data is None:
         return
+    old_values = _shader_color_values(data, kind, index)
+    display = _shader_color_value(data, kind, index)
+    incoming = [float(component) for component in list(value)[:4]]
+    while len(incoming) < 4:
+        channel = len(incoming)
+        incoming.append(float(display[channel])
+                        if channel < len(display) else 1.0)
+    values = []
+    for channel in range(4):
+        old = (float(old_values[channel])
+               if channel < len(old_values) else 255.0)
+        shown = float(display[channel]) if channel < len(display) else 1.0
+        try:
+            new = float(incoming[channel])
+        except (TypeError, ValueError):
+            new = shown
+        # Shift the raw value by the same delta as the widget inside its local
+        # preview range, so a signed C component keeps its band.
+        values.append(int(round(old + (new - shown) * 255.0)))
     _shader_defaults(material, data)
-    values = [max(0, min(255, int(round(float(v) * 255.0))))
-              for v in list(value)[:4]]
-    values += [255] * (4 - len(values))
     if kind == "matColor":
+        index = 0
+        values = [max(0, min(255, value)) for value in values]
         entries = data.setdefault("matColor", [])
         if not entries:
             entries.append([255, 255, 255, 255])
-        entries[0] = values
     elif kind == "kColor":
+        values = [max(0, min(255, value)) for value in values]
         entries = data.setdefault("kColor", [])
         while len(entries) <= index:
             entries.append([255, 255, 255, 255])
-        entries[index] = values
     elif kind == "tevColor":
+        values = [max(-32768, min(32767, value)) for value in values]
         entries = data.setdefault("tevColor", [])
         while len(entries) <= index:
             entries.append([0, 0, 0, 255])
-        entries[index] = values
     else:
         return
+    entries[index] = values
     _write_shader_data(material, data)
     _update_shader_parameter_nodes(material, kind, index, data)
-    if kind in {"tevColor", "kColor"}:
-        try:
-            from . import brk_preview
-            screen = getattr(bpy.context, "screen", None)
-            if (brk_preview.updates_suppressed()
-                    or getattr(screen, "is_animation_playing", False)):
-                return
-            if bc.auto_key_enabled(bpy.context):
-                brk_preview.auto_key(material, kind, index, values,
-                                     bpy.context)
-            else:
-                table = "k" if kind == "kColor" else "c"
-                number = bc.brk_track_number(table, index)
-                if any(track.type == "BRK"
-                       and int(track.brk_no) == number
-                       for track in material.bmd.tracks):
-                    brk_preview.set_track_value(material, table, index,
-                                                values)
-        except Exception:
-            pass
 
 
-def set_shader_color(material, kind, index, value):
-    """Programmatic colour update; also refreshes the panel properties."""
-    write_shader_color(material, kind, index, value)
-    sync_shader_parameters(material, force=True)
-
-
-def get_shader_register(material, index):
+def get_shader_color_raw(material, kind, index):
+    """Unclamped stored TEV/Konst color components (s16 / 0..255 bytes)."""
     data = material_data(material) or {}
-    entries = data.get("tevColor") or []
-    raw = (entries[index] if 0 <= index < len(entries) and entries[index]
-           else [0, 0, 0, 255])
-    values = [int(value) for value in list(raw)[:4]]
-    values += [0] * (4 - len(values))
-    return values
+    return tuple(float(value)
+                 for value in _shader_color_values(data, kind, index))
 
 
-def set_shader_register(material, index, value):
+def set_shader_color_raw(material, kind, index, value):
+    """Store exact raw TEV/Konst components without normalising them to 0..1."""
     data = material_data(material)
     if data is None:
         return
     _shader_defaults(material, data)
-    values = [max(-32768, min(32767, int(round(float(v)))))
-              for v in list(value)[:4]]
-    values += [0] * (4 - len(values))
-    entries = data.setdefault("tevColor", [])
-    while len(entries) <= index:
-        entries.append([0, 0, 0, 255])
+    values = [int(round(float(v))) for v in list(value)[:4]]
+    values += [255] * (4 - len(values))
+    index = max(0, min(3, int(index)))
+    if kind == "kColor":
+        values = [max(0, min(255, v)) for v in values]
+        entries = data.setdefault("kColor", [])
+        while len(entries) <= index:
+            entries.append([255, 255, 255, 255])
+    elif kind == "tevColor":
+        values = [max(-32768, min(32767, v)) for v in values]
+        entries = data.setdefault("tevColor", [])
+        while len(entries) <= index:
+            entries.append([0, 0, 0, 255])
+    else:
+        return
     entries[index] = values
     _write_shader_data(material, data)
-    _update_shader_parameter_nodes(material, "tevColor", index, data)
+    _update_shader_parameter_nodes(material, kind, index, data)
+    sync_shader_parameters(material, force=True)
+
+
+def _shader_matrix_table(index):
+    """``(table name, slot)`` for a BTK track index (normal or post)."""
+    try:
+        index = int(index)
+    except (TypeError, ValueError):
+        return None, None
+    if 0 <= index < bc.BTK_NORMAL_MATRIX_COUNT:
+        return "texMtx", index
+    if bc.BTK_NORMAL_MATRIX_COUNT <= index < bc.BTK_MATRIX_COUNT:
+        return "postTexMtx", index - bc.BTK_NORMAL_MATRIX_COUNT
+    return None, None
 
 
 def _shader_matrix_entry(data, index):
-    entries = data.get("texMtx") or []
-    entry = entries[index] if 0 <= index < len(entries) else None
+    table, slot = _shader_matrix_table(index)
+    if table is None:
+        return None
+    entries = data.get(table) or []
+    entry = entries[slot] if 0 <= slot < len(entries) else None
     return entry if isinstance(entry, dict) else None
 
 
@@ -2265,10 +3224,12 @@ def get_shader_matrix(material, index):
             float(rotation), float(scale[0]), float(scale[1]))
 
 
-def write_shader_matrix(material, index, value):
+def write_shader_matrix(material, index, value, center=None):
     """Store a Mapping-node edit in the active MAT3 texture matrix.
 
     The rotation component is in radians, matching the panel's ANGLE property.
+    *center* is the constant texture-space pivot; when omitted the existing
+    MAT3 center is kept.
     """
     global _SHADER_SYNCING
 
@@ -2278,17 +3239,24 @@ def write_shader_matrix(material, index, value):
     if data is None:
         return
     _shader_defaults(material, data)
-    entries = data.setdefault("texMtx", [])
-    while len(entries) <= index:
+    table, slot = _shader_matrix_table(index)
+    if table is None:
+        return
+    entries = data.setdefault(table, [])
+    while len(entries) <= slot:
         entries.append(None)
-    entry = entries[index]
+    entry = entries[slot]
     if not isinstance(entry, dict):
         entry = copy.deepcopy(_IDENTITY_TEXMTX)
-        entries[index] = entry
+        entries[slot] = entry
 
     values = list(value)[:5]
     values += [0.0] * (5 - len(values))
     location_x, location_y, rotation_rad, scale_x, scale_y = values
+    if center is not None:
+        new_center = [float(value) for value in list(center)[:3]]
+        new_center += [0.5] * (3 - len(new_center))
+        entry["center"] = new_center
     center = list(entry.get("center") or [0.5, 0.5, 0.5])
     center += [0.5] * (3 - len(center))
     ox = float(center[0])
@@ -2312,7 +3280,7 @@ def write_shader_matrix(material, index, value):
 
 
 def write_shader_matrix_part(material, index, part, value):
-    """Update one Location/Rotation/Scale component of a texture matrix."""
+    """Update one Location/Rotation/Scale/Center component of a matrix."""
     data = material_data(material)
     if data is None:
         return
@@ -2325,15 +3293,42 @@ def write_shader_matrix_part(material, index, part, value):
     elif part == "scale":
         values[3] = float(value[0])
         values[4] = float(value[1])
+    elif part == "center":
+        write_shader_matrix(material, index, values, center=value)
+        return
+    elif part in {"projection", "effect", "maya", "matrix"}:
+        table, slot = _shader_matrix_table(index)
+        if table is None:
+            return
+        entries = data.setdefault(table, [])
+        while len(entries) <= slot:
+            entries.append(None)
+        entry = entries[slot]
+        if not isinstance(entry, dict):
+            entry = copy.deepcopy(_IDENTITY_TEXMTX)
+            entries[slot] = entry
+        if part == "projection":
+            entry["projection"] = int(value)
+        elif part == "effect":
+            current = int(entry.get("type", 0) or 0)
+            effect = int(value) & 0x3F
+            entry["type"] = (current & ~0x3F) | effect
+            # The stored tex-matrix type is derived from the effect: projection
+            # effects read three rows, ordinary UV/EnvMap effects only two.
+            entry["projection"] = 0 if bc.tex_effect_used_rows(effect) == 3 else 1
+        elif part == "maya":
+            current = int(entry.get("type", 0) or 0)
+            entry["type"] = (current & ~0x80) | (0x80 if value else 0)
+        elif part == "matrix":
+            matrix = [float(item) for item in list(value)[:16]]
+            matrix += [0.0] * (16 - len(matrix))
+            entry["matrix"] = matrix
+        _write_shader_data(material, data)
+        _update_shader_parameter_nodes(material, "texMtx", index, data)
+        return
     else:
         return
     write_shader_matrix(material, index, values)
-
-
-def set_shader_matrix(material, index, value):
-    """Programmatic matrix update; also refreshes the panel properties."""
-    write_shader_matrix(material, index, value)
-    sync_shader_parameters(material, force=True)
 
 
 def _write_shader_data(material, data):
@@ -2387,22 +3382,19 @@ def refresh_material_preview(material):
         return result
     if material.get("bmd_simple"):
         # Simple materials (Create BMD Material / Import Shaders off) have no
-        # TEV graph; rebuild them through the simple preview path.
+        # TEV graph; rebuild them through the simple preview path.  Their MAT3
+        # data lives in ``bmd_material`` like an imported shader, so switching
+        # a Blend preset can rebuild the texture graph without a TEV graph.
         if owner is None:
             return False
-        if data:
-            images, samplers, _names = _owner_texture_maps(owner)
-            try:
-                build_simple_import_material(material, data, images,
-                                             samplers=samplers)
-            except Exception:
-                return False
-            return finish(True)
+        simple_data = data or _simple_rebuild_data(material, owner)
+        images, samplers, _names = _owner_texture_maps(owner)
         try:
-            return finish(bool(create_material(material, owner,
-                                               material.bmd.render_mode)))
+            build_simple_import_material(material, simple_data, images,
+                                         samplers=samplers)
         except Exception:
             return False
+        return finish(True)
     if data is None or owner is None:
         return False
     images, samplers, _names = _owner_texture_maps(owner)
@@ -2420,6 +3412,80 @@ def refresh_material_preview(material):
     return finish(True)
 
 
+def btk_srt_from_mapping(location, rotation, scale, center):
+    """Recover GX texture-matrix center/SRT from Mapping node values.
+
+    Returns ``(center, scale, rotation_gx, translation)``.
+    """
+    center = tuple(float(value) for value in
+                   (center or (0.5, 0.5, 0.5)))[:3]
+    ox = center[0]
+    oy = 1.0 - center[1]
+    sx, sy = float(scale[0]), float(scale[1])
+    gx_rotation = -float(rotation)
+    c, s = math.cos(gx_rotation), math.sin(gx_rotation)
+    px = c * sx * ox + s * sy * oy
+    py = -s * sx * ox + c * sy * oy
+    tx = float(location[0]) - ox + px
+    ty = oy - py - float(location[1])
+    return (center, (sx, sy), gx_rotation * 32768.0 / math.pi, (tx, ty))
+
+
+def apply_btk_values(material, index, values):
+    """Apply ``(location, rotation, scale, center)`` to a matrix preview."""
+    if material is None or material.node_tree is None:
+        return
+    location, rotation, scale, center = values
+    data = material_data(material) or {}
+    want_post = bc.btk_is_post(index)
+    want_slot = bc.btk_matrix_slot(index)
+    _center, gx_scale, gx_rotation, translation = btk_srt_from_mapping(
+        location, rotation, scale, center)
+    for node in material.node_tree.nodes:
+        if node.get(ANIM_PROP) != ANIM_BTK:
+            continue
+        try:
+            if bool(int(node.get("bmd_btk_post", 0) or 0)) != want_post:
+                continue
+            if int(node.get("bmd_btk_matrix", -1)) != int(want_slot):
+                continue
+            slot = int(node.get("bmd_btk_slot", -1))
+        except (TypeError, ValueError):
+            continue
+        if node.type == "MAPPING":
+            _set_mapping_values(node, (location, rotation, scale))
+            continue
+        info = _slot_info(data, slot, index)
+        if info is None:
+            continue
+        matrix = copy.deepcopy(info.get("matrix") or _IDENTITY_TEXMTX)
+        matrix["center"] = list(center)
+        matrix["scale"] = list(gx_scale)
+        matrix["translation"] = list(translation)
+        matrix["rotation"] = gx_rotation
+        final = _texgen_matrix(matrix)
+        if final is not None:
+            _update_texgen_group(node.node_tree, final, info)
+    # Identity matrices normally have no Mapping node; the first non-identity
+    # edit creates one in place so the preview follows the animation.
+    for slot, info in _matrix_slots(data, index):
+        if info.get("source") in (0, 1, 2, 3):
+            continue
+        source = info.get("matrix")
+        if source is None:
+            continue
+        matrix = copy.deepcopy(source)
+        matrix["center"] = list(center)
+        matrix["scale"] = list(gx_scale)
+        matrix["translation"] = list(translation)
+        matrix["rotation"] = gx_rotation
+        if _matrix_is_identity(matrix):
+            continue
+        copy_info = dict(info)
+        copy_info["matrix"] = matrix
+        _ensure_btk_node(material, slot, copy_info)
+
+
 def _update_shader_parameter_nodes(material, kind, index, data):
     tree = getattr(material, "node_tree", None)
     if tree is None:
@@ -2427,16 +3493,18 @@ def _update_shader_parameter_nodes(material, kind, index, data):
 
     if kind == "texMtx":
         created = False
+        want_post = bc.btk_is_post(index)
+        want_slot = bc.btk_matrix_slot(index)
         for node in tree.nodes:
             if node.get(ANIM_PROP) != ANIM_BTK:
                 continue
-            if int(node.get("bmd_btk_post", 0) or 0):
-                continue
             try:
+                if bool(int(node.get("bmd_btk_post", 0) or 0)) != want_post:
+                    continue
                 node_index = int(node.get("bmd_btk_matrix", -1))
             except (TypeError, ValueError):
                 continue
-            if node_index != index:
+            if node_index != want_slot:
                 continue
             slot = int(node.get("bmd_btk_slot", -1))
             info = _slot_info(data, slot, index)
@@ -2694,8 +3762,11 @@ def _shader_usage(data):
         if not entry or len(entry) < 3:
             continue
         post, slot = _tex_matrix_slot(entry[2])
-        if slot is not None and not post and 0 <= slot < 10:
-            used_matrices.add(slot)
+        if slot is not None:
+            if post and 0 <= slot < bc.BTK_POST_MATRIX_COUNT:
+                used_matrices.add(bc.BTK_NORMAL_MATRIX_COUNT + slot)
+            elif not post and 0 <= slot < bc.BTK_NORMAL_MATRIX_COUNT:
+                used_matrices.add(slot)
 
     return uses_material_color, used_c, used_k, used_matrices
 
@@ -2733,6 +3804,28 @@ def _matrix_usage(data, index):
     return usages
 
 
+def _matrix_display_index(index):
+    index = int(index)
+    if bc.btk_is_post(index):
+        return index - bc.BTK_NORMAL_MATRIX_COUNT
+    return index
+
+
+def texture_matrix_label(data, index):
+    """Display label for one texture matrix: ``Texture Matrix 1 · UV``."""
+    kinds = ", ".join(sorted(_matrix_usage(data, index)))
+    prefix = "Post Texture Matrix" if bc.btk_is_post(index) else "Texture Matrix"
+    return f"{prefix} {_matrix_display_index(index)} \u00b7 {kinds or '(unused)'}"
+
+
+def texture_matrix_short_label(data, index):
+    """Compact track label: ``Tex Mtx 1 · Normal``."""
+    kinds = ", ".join(sorted(usage.replace(" texGen", "")
+                              for usage in _matrix_usage(data, index)))
+    prefix = "Post Mtx" if bc.btk_is_post(index) else "Tex Mtx"
+    return f"{prefix} {_matrix_display_index(index)} \u00b7 {kinds or '(unused)'}"
+
+
 def shader_matrix_parameters(material):
     """Texture matrices used by the shader, in display order."""
     if not has_tev_graph(material):
@@ -2743,41 +3836,550 @@ def shader_matrix_parameters(material):
     _mat, _c, _k, used_matrices = _shader_usage(data)
     rows = []
     for index in sorted(used_matrices):
-        kinds = ", ".join(sorted(_matrix_usage(data, index)))
-        rows.append((index, f"texMtx {index} · {kinds or 'unused'}"))
+        rows.append((index, texture_matrix_label(data, index)))
     return rows
 
 
-def shader_parameters(material):
-    """Parameters the material's TEV shader actually uses, in display order."""
-    rows = []
-    for kind, index, label, prop, used in shader_color_parameters(material):
-        if used:
-            rows.append((kind, index, label, prop))
-    for index, label in shader_matrix_parameters(material):
-        rows.append(("texMtx", index, label, f"tex{index}"))
-    return rows
+def _blend_props(material):
+    """Blend equation shown in the panel."""
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return None
+    try:
+        return (int(bmd.blend_mode), int(bmd.blend_src_factor),
+                int(bmd.blend_dst_factor), int(bmd.blend_logic_op))
+    except (TypeError, ValueError):
+        return None
+
+
+def _set_blend_props(material, blend):
+    """Set the Blend group without triggering per-field preview rebuilds."""
+    bmd = getattr(material, "bmd", None)
+    if bmd is None or blend is None or len(blend) < 4:
+        return
+    begin_sync()
+    try:
+        bmd.blend_mode = str(max(0, min(5, int(blend[0]))))
+        bmd.blend_src_factor = str(max(0, min(7, int(blend[1]))))
+        bmd.blend_dst_factor = str(max(0, min(7, int(blend[2]))))
+        bmd.blend_logic_op = str(max(0, min(14, int(blend[3]))))
+    finally:
+        end_sync()
+
+
+def sync_blend_properties(material, data=None):
+    """Populate the Blend group from MAT3 ``blend``."""
+    if data is None:
+        data = material_data(material)
+        if data is None and material.get("bmd_simple"):
+            data = _stored_simple_data(material)
+        data = data or {}
+    blend = data.get("blend") if isinstance(data, dict) else None
+    if not blend or len(blend) < 4:
+        blend = [0, 1, 0, 3]
+    _set_blend_props(material, blend)
+    _mark_panel_synced(material, PANEL_SYNC_BLEND)
+
+
+def _material_blend(material):
+    """Blend group values, migrating old materials from their MAT3 data."""
+    if not _panel_synced(material, PANEL_SYNC_BLEND):
+        sync_blend_properties(material)
+    blend = _blend_props(material)
+    if blend is not None:
+        return blend
+    data = material_data(material) or {}
+    blend = data.get("blend") or [0, 1, 0, 3]
+    return tuple(int(v) for v in (list(blend) + [0, 1, 0, 3])[:4])
+
+
+def write_blend_props(material):
+    """Write the panel Blend group back into MAT3 ``blend``."""
+    if sync_suppressed():
+        return False
+    blend = _blend_props(material)
+    data = material_data(material)
+    if blend is None or not data:
+        return False
+    _shader_defaults(material, data)
+    data["blend"] = list(blend)
+    _write_shader_data(material, data)
+    _mark_panel_synced(material, PANEL_SYNC_BLEND)
+    return True
+
+
+def _stored_simple_data(material):
+    """MAT3 data of a simple-preview material.
+
+    New materials keep their data in ``bmd_material`` like every imported
+    material.  ``bmd_simple_data`` is only read for scenes saved by older
+    builds, which stored a subset there.
+    """
+    value = material_data(material)
+    if isinstance(value, dict):
+        return value
+    raw = material.get(SIMPLE_DATA_PROP)
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _material_defaults(material):
+    """Imported shader values, falling back to the simple-preview snapshot."""
+    defaults = _stored_shader_defaults(material)
+    if isinstance(defaults, dict):
+        return defaults
+    data = _stored_simple_data(material)
+    return data if isinstance(data, dict) else {}
+
+
+def _property_data(material, data=None):
+    """Data backing the material groups, including the simple-preview subset."""
+    if data is not None:
+        return data
+    data = material_data(material)
+    if data is None and material.get("bmd_simple"):
+        data = _stored_simple_data(material)
+    return data or {}
+
+
+def _normalized_depth(data):
+    """(test, function, write, zCompLoc) from MAT3 zMode/zCompLoc."""
+    z = list(data.get("zMode") or [1, 3, 1, 0xFF])
+    while len(z) < 4:
+        z.append(0xFF)
+    try:
+        test = bool(int(z[0]))
+        function = max(0, min(7, int(z[1])))
+        write = bool(int(z[2]))
+        comp_loc = bool(int(data.get("zCompLoc", 1)))
+    except (TypeError, ValueError):
+        return (True, 3, True, True)
+    return (test, function, write, comp_loc)
+
+
+def _depth_props(material):
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return None
+    try:
+        return (bool(bmd.depth_test), int(bmd.depth_func),
+                bool(bmd.depth_write), bool(bmd.z_comp_loc))
+    except (TypeError, ValueError):
+        return None
+
+
+def _set_depth_props(material, value):
+    bmd = getattr(material, "bmd", None)
+    if bmd is None or value is None or len(value) < 4:
+        return
+    begin_sync()
+    try:
+        bmd.depth_test = bool(value[0])
+        bmd.depth_func = str(max(0, min(7, int(value[1]))))
+        bmd.depth_write = bool(value[2])
+        bmd.z_comp_loc = bool(value[3])
+    finally:
+        end_sync()
+
+
+def sync_depth_properties(material, data=None):
+    """Populate the Depth fields from MAT3 zMode/zCompLoc."""
+    data = _property_data(material, data)
+    _set_depth_props(material, _normalized_depth(data))
+    _mark_panel_synced(material, PANEL_SYNC_DEPTH)
+
+
+def write_depth_props(material):
+    """Write the Depth fields back into MAT3 zMode/zCompLoc."""
+    if sync_suppressed():
+        return False
+    bmd = getattr(material, "bmd", None)
+    data = material_data(material)
+    value = _depth_props(material)
+    if bmd is None or data is None or value is None:
+        return False
+    _shader_defaults(material, data)
+    z = list(data.get("zMode") or [1, 3, 1, 0xFF])
+    while len(z) < 4:
+        z.append(0xFF)
+    z[0] = 1 if value[0] else 0
+    z[1] = max(0, min(7, int(value[1])))
+    z[2] = 1 if value[2] else 0
+    data["zMode"] = z
+    data["zCompLoc"] = 1 if value[3] else 0
+    _write_shader_data(material, data)
+    _mark_panel_synced(material, PANEL_SYNC_DEPTH)
+    return True
+
+
+def _default_depth(material):
+    return _normalized_depth(_material_defaults(material))
+
+
+def reset_depth(material):
+    """Reset the Depth group to the imported zMode/zCompLoc values."""
+    _set_depth_props(material, _default_depth(material))
+    write_depth_props(material)
+    return True
+
+
+def _normalized_dither(data):
+    try:
+        return bool(int(data.get("dither", 1)))
+    except (TypeError, ValueError):
+        return True
+
+
+def sync_dither_properties(material, data=None):
+    """Populate the per-material Dither flag from MAT3 ``dither``."""
+    value = _normalized_dither(_property_data(material, data))
+    bmd = getattr(material, "bmd", None)
+    if bmd is not None:
+        begin_sync()
+        try:
+            bmd.dither = value
+        finally:
+            end_sync()
+    _mark_panel_synced(material, PANEL_SYNC_DITHER)
+
+
+def write_dither_props(material):
+    """Write the Dither flag back into MAT3 ``dither``."""
+    if sync_suppressed():
+        return False
+    bmd = getattr(material, "bmd", None)
+    data = material_data(material)
+    if bmd is None or data is None:
+        return False
+    _shader_defaults(material, data)
+    data["dither"] = 1 if bmd.dither else 0
+    _write_shader_data(material, data)
+    _mark_panel_synced(material, PANEL_SYNC_DITHER)
+    return True
+
+
+def _default_dither(material):
+    return _normalized_dither(_material_defaults(material))
+
+
+def reset_dither(material):
+    """Reset Dither to the imported MAT3 value."""
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return False
+    begin_sync()
+    try:
+        bmd.dither = _default_dither(material)
+    finally:
+        end_sync()
+    write_dither_props(material)
+    apply_material_dither(material)
+    return True
+
+
+def _simple_rebuild_data(material, owner=None):
+    """MAT3 subset needed to rebuild a material without stored shader data."""
+    data = dict(_stored_simple_data(material) or {})
+    names = [None] * 8
+    has_slots = bool(material.get("bmd_texture_slots"))
+    if owner is None:
+        owner = _material_preview_owner(material)
+    if owner is not None and (has_slots or not data.get("texNames")):
+        try:
+            textures = bc.ensure_texture_list(owner)
+            slots = bc.material_texture_slots(material, owner)
+        except Exception:
+            textures, slots = (), ()
+        for slot, index in enumerate(list(slots)[:8]):
+            if index is None or not (0 <= index < len(textures)):
+                continue
+            texture = textures[index]
+            names[slot] = (str(texture.key or "")
+                           or bc.texture_slot_key(texture) or None)
+    if not any(names) and not has_slots and data.get("texNames"):
+        names = list(data.get("texNames"))[:8]
+    if not any(names) and not has_slots and owner is not None:
+        # Created materials have a generated bmd_tex<N> node but no slot map.
+        # Recover the texture keys from those nodes before rebuilding.
+        try:
+            textures = bc.ensure_texture_list(owner)
+            image_keys = {}
+            for texture in textures:
+                key = (str(texture.key or "")
+                       or bc.texture_slot_key(texture) or None)
+                if key and texture.image is not None:
+                    image_keys[texture.image.as_pointer()] = key
+            tree = getattr(material, "node_tree", None)
+            if tree is not None:
+                for node in tree.nodes:
+                    if (node.type == "TEX_IMAGE" and node.image is not None
+                            and node.name.startswith("bmd_tex")):
+                        slot = _tex_slot(node)
+                        key = image_keys.get(node.image.as_pointer())
+                        if slot is not None and key:
+                            names[slot] = key
+        except Exception:
+            pass
+    if not any(names) and not has_slots:
+        raw_names = material.get("bmd_simple_textures")
+        if raw_names:
+            try:
+                names = [str(name) if name else None
+                         for name in (json.loads(raw_names) or [])][:8]
+            except (TypeError, ValueError):
+                names = []
+    data["texNames"] = (list(names)[:8] + [None] * 8)[:8]
+    data.setdefault("colorChan", [])
+    data.setdefault("colorChanCount", 0)
+    data.setdefault("tevOrder", [])
+    data.setdefault("texCoord", [None] * 8)
+    blend = _material_blend(material)
+    if blend is not None:
+        data["blend"] = list(blend)
+    compare = _alpha_compare_props(material)
+    if compare is not None:
+        ac = list(data.get("alphaComp") or [0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF])
+        while len(ac) < 8:
+            ac.append(0xFF)
+        ac[0:5] = list(compare)
+        data["alphaComp"] = ac
+    bmd = getattr(material, "bmd", None)
+    depth = _depth_props(material)
+    if depth is not None:
+        data["zMode"] = [1 if depth[0] else 0, depth[1],
+                         1 if depth[2] else 0, 0xFF]
+        data["zCompLoc"] = 1 if depth[3] else 0
+    if bmd is not None:
+        data["dither"] = 1 if bmd.dither else 0
+    data["cull"] = ((2 if getattr(material, "use_backface_culling", False) else 0)
+                    | (1 if bmd is not None and bmd.frontface_culling else 0))
+    return data
+
+
+def _simple_has_blend_nodes(tree):
+    return any(node.get(ROLE_PROP) in (ROLE_BLEND_ADD, ROLE_BLEND_MULT,
+                                       ROLE_BLEND_SUB, ROLE_BLEND_MIX)
+               for node in tree.nodes)
+
+
+def apply_preset(material, mode):
+    """Apply one explicit Blend preset to the material data."""
+    if sync_suppressed() or not mode:
+        return False
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return False
+    raw_data = material_data(material)
+    has_data = raw_data is not None
+    data = raw_data if has_data else {}
+    alpha_ref = bmd.alpha_ref
+    # Opaque / Cutout / Translucent define the alpha behaviour, so they write
+    # their canonical compare.  Additive / Subtract / Replace only change how
+    # the colour reaches the framebuffer, so an existing alpha test is kept.
+    stored_compare = None
+    if mode in (mat3.RENDER_ADDITIVE, mat3.RENDER_SUBTRACT,
+                mat3.RENDER_REPLACE):
+        stored_compare = _material_alpha_compare(material)
+    if (mode in (mat3.RENDER_CUTOUT, mat3.RENDER_TRANSLUCENT)
+            and alpha_ref == 0
+            and mat3.alpha_compare_always(_material_alpha_compare(material))):
+        # An imported Always compare has no meaningful reference; use the
+        # standard threshold so the Cutout/Translucent preset actually cuts.
+        alpha_ref = 128
+    try:
+        mat3.apply_render_mode(data, mode, alpha_ref)
+    except ValueError:
+        return False
+    if stored_compare is not None:
+        ac = list(data.get("alphaComp") or [0, 0, 0, 0, 0])
+        while len(ac) < 8:
+            ac.append(0xFF)
+        ac[0:5] = list(stored_compare)
+        data["alphaComp"] = ac
+    if has_data:
+        _write_shader_data(material, data)
+    sync_blend_properties(material, data)
+    sync_alpha_compare_properties(material, data)
+    sync_depth_properties(material, data)
+    sync_dither_properties(material, data)
+    sync_shading(material)
+    return True
+
+
+def _blend_reset_value(material):
+    """Blend equation the Blend reset would restore."""
+    if getattr(material, "bmd", None) is None:
+        return None
+    blend = _material_defaults(material).get("blend")
+    if not blend or len(blend) < 4:
+        blend = [0, 1, 0, 3]
+    return [int(value) for value in (list(blend) + [0, 1, 0, 3])[:4]]
+
+
+def reset_blend(material):
+    """Reset the Blend group to the imported or active preset equation."""
+    blend = _blend_reset_value(material)
+    if blend is None:
+        return False
+    _set_blend_props(material, blend)
+    write_blend_props(material)
+    sync_shading(material)
+    return True
+
+
+def prepare_shader_export(material, data=None):
+    """Apply current Settings groups to shader export data."""
+    if data is None:
+        data = material_data(material)
+    if data is None:
+        return None
+    blend = _material_blend(material)
+    if blend is not None:
+        data["blend"] = list(blend)
+    compare = _alpha_compare_props(material)
+    if compare is not None:
+        ac = list(data.get("alphaComp") or [0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF])
+        while len(ac) < 8:
+            ac.append(0xFF)
+        ac[0:5] = compare
+        data["alphaComp"] = ac
+    bmd = getattr(material, "bmd", None)
+    back = bool(getattr(material, "use_backface_culling", False))
+    front = bool(getattr(bmd, "frontface_culling", False)) if bmd is not None else False
+    data["cull"] = (2 if back else 0) | (1 if front else 0)
+    depth = _depth_props(material)
+    if depth is not None:
+        z = list(data.get("zMode") or [1, 3, 1, 0xFF])
+        while len(z) < 4:
+            z.append(0xFF)
+        z[0] = 1 if depth[0] else 0
+        z[1] = int(depth[1])
+        z[2] = 1 if depth[2] else 0
+        data["zMode"] = z
+        data["zCompLoc"] = 1 if depth[3] else 0
+    if bmd is not None:
+        data["dither"] = 1 if bmd.dither else 0
+    return data
+
+
+def _default_alpha_compare(material):
+    """Imported alpha compare from the reset snapshot, or no test."""
+    defaults = _material_defaults(material)
+    ac = defaults.get("alphaComp")
+    if not ac or len(ac) < 5:
+        return (mat3.COMPARE_ALWAYS, 128, mat3.ALPHA_OP_AND,
+                mat3.COMPARE_ALWAYS, 0)
+    return (int(ac[0]), int(ac[1]), int(ac[2]), int(ac[3]), int(ac[4]))
+
+
+def reset_alpha_compare(material):
+    """Reset both Alpha Compare pairs and the Operation to the import value."""
+    compare = _default_alpha_compare(material)
+    _set_alpha_compare_props(material, compare)
+    write_alpha_compare_props(material)
+    sync_shading(material)
+    return True
+
+
+def _default_cull(material):
+    """Culling byte the Culling reset would restore."""
+    defaults = _material_defaults(material)
+    cull = defaults.get("cull")
+    try:
+        return int(cull) if cull is not None else 2
+    except (TypeError, ValueError):
+        return 2
+
+
+def _current_cull(material):
+    bmd = getattr(material, "bmd", None)
+    return ((2 if getattr(material, "use_backface_culling", False) else 0)
+            | (1 if bmd is not None and bmd.frontface_culling else 0))
+
+
+def reset_culling(material):
+    """Reset Backface/Frontface Culling to the import value."""
+    cull = _default_cull(material)
+    begin_sync()
+    try:
+        material.use_backface_culling = bool(cull & 2)
+        bmd = getattr(material, "bmd", None)
+        if bmd is not None:
+            bmd.frontface_culling = bool(cull & 1)
+    finally:
+        end_sync()
+    # sync_frontface_culling also writes the cull byte back into the MAT3 data.
+    sync_frontface_culling(material)
+    return True
+
+
+def shader_group_is_default(material, kind):
+    """True when a Settings group already holds its reset values.
+
+    Draw-safe: only reads the panel fields and the stored default snapshot.
+    """
+    if getattr(material, "bmd", None) is None:
+        return False
+    if kind == "blend":
+        current = _blend_props(material)
+        target = _blend_reset_value(material)
+        return (current is not None and target is not None
+                and list(current) == target)
+    if kind == "alpha_compare":
+        current = _alpha_compare_props(material)
+        target = _default_alpha_compare(material)
+        return current is not None and tuple(current) == tuple(target)
+    if kind == "culling":
+        return _current_cull(material) == _default_cull(material)
+    if kind == "depth":
+        current = _depth_props(material)
+        return (current is not None
+                and tuple(current) == tuple(_default_depth(material)))
+    if kind == "dither":
+        bmd = getattr(material, "bmd", None)
+        return (bmd is not None
+                and bool(bmd.dither) == _default_dither(material))
+    return False
 
 
 def reset_shader_parameter(material, kind, index):
+    if kind == "alpha_compare":
+        return reset_alpha_compare(material)
+    if kind == "culling":
+        return reset_culling(material)
+    if kind == "blend":
+        return reset_blend(material)
+    if kind == "depth":
+        return reset_depth(material)
+    if kind == "dither":
+        return reset_dither(material)
     data = material_data(material)
     if data is None:
         return False
     defaults = _shader_defaults(material, data)
 
     if kind == "texMtx":
-        entries = defaults.get("texMtx") or []
-        if not (0 <= index < len(entries)) or not entries[index]:
+        table, slot = _shader_matrix_table(index)
+        if table is None:
             return False
-        default = entries[index]
-        current = data.setdefault("texMtx", [])
-        while len(current) <= index:
+        entries = defaults.get(table) or []
+        if not (0 <= slot < len(entries)) or not entries[slot]:
+            return False
+        default = entries[slot]
+        current = data.setdefault(table, [])
+        while len(current) <= slot:
             current.append(None)
-        entry = current[index]
+        entry = current[slot]
         if not isinstance(entry, dict):
-            current[index] = copy.deepcopy(default)
+            current[slot] = copy.deepcopy(default)
         else:
-            for key in ("scale", "rotation", "translation"):
+            for key in ("center", "scale", "rotation", "translation",
+                        "projection", "type", "matrix"):
                 if key in default:
                     entry[key] = copy.deepcopy(default[key])
     elif kind == "matColor":
@@ -2826,14 +4428,18 @@ def shader_parameter_is_default(material, kind, index, data=None,
 
     index = int(index)
     if kind == "texMtx":
-        entries = data.get("texMtx") or []
-        default_entries = defaults.get("texMtx") or []
-        current = entries[index] if 0 <= index < len(entries) else None
-        default = (default_entries[index]
-                   if 0 <= index < len(default_entries) else None)
+        table, slot = _shader_matrix_table(index)
+        if table is None:
+            return True
+        entries = data.get(table) or []
+        default_entries = defaults.get(table) or []
+        current = entries[slot] if 0 <= slot < len(entries) else None
+        default = (default_entries[slot]
+                   if 0 <= slot < len(default_entries) else None)
         if not isinstance(current, dict) or not isinstance(default, dict):
             return True
-        for key in ("scale", "rotation", "translation"):
+        for key in ("center", "scale", "rotation", "translation",
+                    "projection", "type", "matrix"):
             if key not in default:
                 continue
             left = current.get(key)
@@ -2888,7 +4494,8 @@ def _shader_color_entry(data, table, index):
 SHADER_CLIP_FORMAT = "bmd-shader-v1"
 
 
-def color_clipboard_text(value, track_kind=None, track_values=None):
+def color_clipboard_text(value, track_kind=None, track_values=None,
+                         track_table=None):
     """Serialise one color for Shader Colors and material-track paste."""
     payload = {"bmd_shader": SHADER_CLIP_FORMAT, "kind": "color",
                "value": [float(component) for component in value]}
@@ -2899,6 +4506,8 @@ def color_clipboard_text(value, track_kind=None, track_values=None):
         if track_values is not None:
             payload["track_values"] = [float(component)
                                        for component in track_values]
+        if track_table:
+            payload["track_table"] = str(track_table)
     return json.dumps(payload, separators=(",", ":"))
 
 
@@ -2907,7 +4516,8 @@ def color_clipboard_data(text):
 
     Returns ``{"kind": "SHADER"|"BRK"|"BPK", "values": [...], "unit": [...]}``.
     ``values`` keeps the source representation (raw s16 for BRK) and ``unit``
-    is the 0..1 color used by shader fields.
+    is the 0..1 color used by shader fields.  ``table`` is the source BRK
+    register table (``"c"``/``"k"``) when the payload records it.
     """
     try:
         payload = json.loads(text or "")
@@ -2918,8 +4528,10 @@ def color_clipboard_data(text):
     kind = None
     values = None
     unit = None
+    table = None
     if payload.get("bmd") == "material_track" and payload.get("version") == 1:
         kind = payload.get("track_kind") or payload.get("kind")
+        table = payload.get("track_table")
         stored = payload.get("track_values")
         if stored is None:
             stored = payload.get("values")
@@ -2959,7 +4571,7 @@ def color_clipboard_data(text):
                     for component in values]
         else:
             unit = [max(0.0, min(1.0, component)) for component in values]
-    return {"kind": kind, "values": values, "unit": unit}
+    return {"kind": kind, "values": values, "unit": unit, "table": table}
 
 
 def color_clipboard_raw(data):
@@ -2971,6 +4583,28 @@ def color_clipboard_raw(data):
                      for component in data["values"])
     return tuple(max(0.0, min(255.0, float(component) * 255.0))
                  for component in data["unit"])
+
+
+def color_clipboard_raw_for_table(data, table):
+    """Raw components suitable for a C or K BRK register.
+
+    A signed C value previews as a wrapped/damped GX colour (negative -> low
+    byte, >255 -> white).  Pasting it into a K register must use that same
+    colour instead of the signed integer, which K would clamp to 0 or 255.
+    """
+    if data is None:
+        return None
+    raw = color_clipboard_raw(data)
+    if raw is None:
+        return None
+    if str(table).lower().startswith("k"):
+        if data.get("kind") == "BRK" and data.get("table") != "k":
+            source = data.get("values") or raw
+            return tuple(_bmd_component(value, wrap=True) * 255.0
+                         for value in source)
+        return tuple(max(0.0, min(255.0, float(component)))
+                     for component in raw)
+    return raw
 
 
 def color_clipboard_unit(data):
@@ -2996,13 +4630,28 @@ def matrix_clipboard_data(text):
         scale = [float(value)
                  for value in list(payload.get("scale") or [])[:2]]
         rotation = float(payload.get("rotation", 0.0))
+        center = [float(value)
+                  for value in list(payload.get("center") or [])[:3]]
+        projection = payload.get("projection")
+        effect = payload.get("effect")
+        maya = payload.get("maya")
+        matrix = [float(value)
+                  for value in list(payload.get("matrix") or [])[:16]]
     except (TypeError, ValueError):
         return None
     if (len(location) != 2 or len(scale) != 2
+            or len(center) not in (0, 3)
+            or (matrix and len(matrix) != 16)
             or not all(math.isfinite(value)
-                       for value in location + scale + [rotation])):
+                       for value in location + scale + center + matrix
+                       + [rotation])):
         return None
-    return {"location": location, "rotation": rotation, "scale": scale}
+    return {"location": location, "rotation": rotation, "scale": scale,
+            "center": center or None,
+            "projection": int(projection) if projection is not None else None,
+            "effect": int(effect) if effect is not None else None,
+            "maya": bool(maya) if maya is not None else None,
+            "matrix": matrix or None}
 
 
 def shader_clipboard_matches(kind, text):
@@ -3050,6 +4699,12 @@ def shader_value_text(material, kind, index):
             "location": [float(group.location[0]), float(group.location[1])],
             "rotation": math.degrees(float(group.rotation)),
             "scale": [float(group.scale[0]), float(group.scale[1])],
+            "center": [float(group.center[0]), float(group.center[1]),
+                       float(group.center[2])],
+            "projection": int(group.projection),
+            "effect": int(group.effect),
+            "maya": bool(group.maya),
+            "matrix": [float(value) for value in group.matrix],
         }
     else:
         params, prop = _shader_clipboard_prop(material, kind, index)
@@ -3075,7 +4730,19 @@ def apply_shader_value_text(material, kind, index, text):
         write_shader_matrix(
             material, index,
             (location[0], location[1], math.radians(rotation),
-             scale[0], scale[1]))
+             scale[0], scale[1]),
+            center=data.get("center"))
+        if data.get("projection") is not None:
+            write_shader_matrix_part(material, index, "projection",
+                                     data["projection"])
+        if data.get("effect") is not None:
+            write_shader_matrix_part(material, index, "effect",
+                                     data["effect"])
+        if data.get("maya") is not None:
+            write_shader_matrix_part(material, index, "maya", data["maya"])
+        if data.get("matrix"):
+            write_shader_matrix_part(material, index, "matrix",
+                                     data["matrix"])
         sync_shader_parameters(material, force=True)
         return True
 
@@ -3368,8 +5035,7 @@ def _tev_color_compare(tree, values, stage):
     equal = bool(int(stage.get("colorOp", 0) or 0) & 1)
     condition = _compare_condition(tree, a, b, equal, (-500.0, 120.0))
 
-    mix = tree.nodes.new("ShaderNodeMix")
-    mix.data_type = "RGBA"
+    mix = _new_rgba_mix(tree)
     mix.blend_type = "MIX"
     mix.location = (-150.0, 0.0)
     tree.links.new(condition, mix.inputs[0])
@@ -3599,11 +5265,23 @@ def _tex_matrix(data, index):
 def _texgen_effect(matrix):
     """(TexEffect, Maya calc type) from a MAT3 texMtx entry."""
     attributes = int(matrix.get("type", 0) or 0)
-    return attributes & 0x7F, bool(attributes & 0x80)
+    # J3DTexMtx::calcTexMtx() masks the effect with 0x3f and reads the Maya
+    # flag from bit 0x80; bit 0x40 is not part of the effect selector.
+    return attributes & 0x3F, bool(attributes & 0x80)
 
 
 def _texgen_srt(matrix):
-    """SRT part of a texMtx, in the same layout as J3DUltra."""
+    """SRT part of a texMtx, in ``J3DGetTextureMtxOld`` layout.
+
+    This is the exact J3D formula (translation in matrix column 3):
+
+    * ``J3DGetTextureMtxOld`` / ``J3DGetTextureMtx`` use ``center``.
+    * ``J3DGetTextureMtxMayaOld`` / ``J3DGetTextureMtxMaya`` do not; they
+      use the Maya rotation convention and offset the translation by 0.5.
+
+    The projection effects move the translation into column 2 afterwards,
+    matching the ``*TextureMtx`` (non-Old) variants.
+    """
     origin = matrix.get("center") or [0.5, 0.5, 0.5]
     scale = matrix.get("scale") or [1.0, 1.0]
     translation = matrix.get("translation") or [0.0, 0.0]
@@ -3612,43 +5290,29 @@ def _texgen_srt(matrix):
     m = Matrix.Identity(4)
 
     c, s = math.cos(rotation), math.sin(rotation)
+    sx, sy = scale[0], scale[1]
     if not maya:
-        m[0][0] = scale[0] * c
-        m[0][1] = scale[0] * -s
-        m[0][3] = (-c * origin[0] + s * origin[1] + origin[0]
-                   + translation[0])
-        m[1][0] = scale[1] * s
-        m[1][1] = scale[1] * c
-        m[1][3] = (s * origin[0] - c * origin[1] + origin[1]
-                   + translation[1])
+        ox, oy = origin[0], origin[1]
+        tx, ty = translation[0], translation[1]
+        m[0][0] = sx * c
+        m[0][1] = -sx * s
+        m[0][3] = -sx * c * ox + sx * s * oy + ox + tx
+        m[1][0] = sy * s
+        m[1][1] = sy * c
+        m[1][3] = -sy * s * ox - sy * c * oy + oy + ty
     else:
-        m[0][0] = scale[0] * c
-        m[0][1] = scale[0] * -s
-        m[2][0] = ((translation[0] - 0.5) * c
-                   - (translation[1] - 0.5 + scale[1]) * s + 0.5)
-        m[1][0] = scale[1] * s
-        m[1][1] = scale[1] * c
-        m[2][1] = (-(translation[0] - 0.5) * s
-                   - (translation[1] - 0.5 + scale[1]) * c + 0.5)
+        tx = translation[0] - 0.5
+        ty = translation[1] - 0.5
+        m[0][0] = sx * c
+        m[0][1] = sy * s
+        m[0][3] = tx * c - s * (ty + sy) + 0.5
+        m[1][0] = -sx * s
+        m[1][1] = sy * c
+        m[1][3] = -tx * s - c * (ty + sy) + 0.5
 
     m[2][2] = 1.0
     m[3][3] = 1.0
     return m
-
-
-def _env_srt_translation(srt):
-    """SRT with its V translation in GX texture space (V grows downwards).
-
-    The env NDC to UV bias already turns the normal's up-positive V into the
-    texture's down-positive V, so it mirrors the whole SRT placed before it.
-    The SRT translation is authored in texture space, though, and must not be
-    mirrored: without this the window moves to the opposite side of the map
-    and samples the bright part of the highlight texture, washing the surface
-    out.
-    """
-    out = srt.copy()
-    out[1][3] = -out[1][3]
-    return out
 
 
 _TEXGEN_ENV = Matrix(((0.5, 0.0, 0.5, 0.0),
@@ -3664,9 +5328,15 @@ _TEXGEN_ENV_OLD = Matrix(((0.5, 0.0, 0.0, 0.5),
 def _texgen_matrix(matrix):
     """Final 4x4 texture matrix for a MAT3 texMtx entry.
 
-    Follows the J3DUltra calculation (TexEffect + SRT + projection matrix).
-    Projection effects apply the NDC to UV bias after the SRT, so the 0.5
-    offset is not multiplied by the texMtx scale.
+    Mirrors ``J3DTexMtx::calcTexMtx`` in JSystem.  The model matrix is not
+    included: the preview feeds world-space geometry through this matrix,
+    and the imported object already carries the model transform.
+
+    * ``_BASIC`` effects use the stored effect matrix directly.
+    * ``ENVMAP``/``PROJMAP`` effects apply the NDC-to-UV bias matrix before
+      the effect matrix (``qMtx``/``qMtx2`` in the engine).
+    * Non-Old EnvMap/ProjMap effects use the column-2 SRT (``tex``); the
+      ``*Old`` variants keep the column-3 layout.
     """
     if not matrix:
         return None
@@ -3686,29 +5356,21 @@ def _texgen_matrix(matrix):
     tex[1][3] = 0.0
     tex[2][3] = 0.0
 
-    if effect == 0:                         # NONE
+    if effect in (0, 1):                    # NONE / ENVMAP_BASIC
         return srt
     if effect in (2, 3, 4, 5):              # *_BASIC / EFFECT_4/5
         return srt @ projection
-    # The NDC to UV conversion (the 0.5 bias) has to be applied after the SRT
-    # scale, exactly like the projection effects below: scaling it as well
-    # would park an env map highlight in the texture corner instead of the
-    # centre and would move it whenever a BTK animates the scale.
+    # The env NDC to UV bias goes before the SRT, so a BTK translation of 1
+    # is exactly one Repeated tile and loops stay seamless.
     if effect == 6:                         # ENVMAP_OLD
-        return env_old @ _env_srt_translation(srt)
+        return srt @ env_old
     if effect == 7:                         # ENVMAP
-        return env @ tex
-    if effect == 9:                         # VIEWPROJMAP (no view here)
-        return tex @ projection
+        return tex @ env
+    if effect in (8, 9, 11):                # PROJMAP / VIEWPROJMAP / EFFECTMTX
+        return tex @ env @ projection
     if effect == 10:                        # ENVMAP_OLD_EFFECTMTX
-        return env_old @ _env_srt_translation(srt) @ projection
-    if effect in (8, 11):                   # PROJMAP / ENVMAP_EFFECTMTX
-        # The projection is converted to texture space *after* the SRT, so
-        # its 0.5 bias is not multiplied by the texMtx scale.  Scaling the
-        # bias as well would place the projection corner at UV 0 instead of
-        # its centre and would move the texture when a BTK animates scale.
-        return env @ tex @ projection
-    return projection
+        return srt @ env_old @ projection
+    return srt
 
 
 def _tex_matrix_slot(source):
@@ -3822,10 +5484,20 @@ def _texgen_info(data, texcoord_index):
 
 
 _TEXGEN_KINDS = {0: "Pos", 1: "Normal", 2: "Binormal", 3: "Tangent"}
-# TexEffects whose input matrix is rot3x3(view * model): the generated
-# texcoord follows the camera rotation (GX drops the view translation, so the
-# camera position does not matter).
+# TexEffects whose input matrix is built from the view matrix.  Env maps use
+# rot3x3(view * model) (GX drops the view translation, so the camera position
+# does not matter); ViewProjmap uses the full view * model point transform.
 _TEXGEN_VIEW_EFFECTS = (1, 6, 7)        # ENVMAP_BASIC / ENVMAP_OLD / ENVMAP
+_TEXGEN_VIEW_POINT_EFFECTS = (3, 9)     # VIEWPROJMAP_BASIC / VIEWPROJMAP
+
+
+def _texgen_view_mode(effect):
+    """How the texgen source vector must be moved into view space."""
+    if effect in _TEXGEN_VIEW_POINT_EFFECTS:
+        return "point"
+    if effect in _TEXGEN_VIEW_EFFECTS:
+        return "vector"
+    return ""
 
 
 def _reset_node_group(name, owner, signature, inputs, outputs):
@@ -3884,8 +5556,10 @@ def _texgen_group_interface_ok(group):
 def _build_texgen_group_nodes(group, source, gen_type, view, final):
     """(Re)build the generated math inside *group*.
 
-    The group interface is intentionally untouched: external links target its
-    sockets, so recreating the interface would detach the group node.
+    *view* is ``""`` (world space), ``"vector"`` (camera rotation only) or
+    ``"point"`` (full world to camera transform).  The group interface is
+    intentionally untouched: external links target its sockets, so recreating
+    the interface would detach the group node.
     """
     group.nodes.clear()
     node_in = group.nodes.new("NodeGroupInput")
@@ -3896,6 +5570,7 @@ def _build_texgen_group_nodes(group, source, gen_type, view, final):
     geometry = group.nodes.new("ShaderNodeNewGeometry")
     geometry.name = "Geometry"
     geometry.location = (-1000.0, 0.0)
+    _collapse_node(geometry, 60.0)
     if source == 2:                          # binormal = normal x tangent
         cross = group.nodes.new("ShaderNodeVectorMath")
         cross.operation = "CROSS_PRODUCT"
@@ -3914,7 +5589,7 @@ def _build_texgen_group_nodes(group, source, gen_type, view, final):
 
     if view:
         transform = group.nodes.new("ShaderNodeVectorTransform")
-        transform.vector_type = "VECTOR"
+        transform.vector_type = "POINT" if view == "point" else "VECTOR"
         transform.convert_from = "WORLD"
         transform.convert_to = "CAMERA"
         transform.location = (-700.0, 0.0)
@@ -3993,8 +5668,8 @@ def _new_texgen_group(material, slot, info, kind, matrix):
     source = int(info.get("source", 0) or 0)
     gen_type = info.get("gen_type")
     effect = _texgen_effect(matrix)[0]
-    view = effect in _TEXGEN_VIEW_EFFECTS
-    signature = ("texgen", source, gen_type, bool(view))
+    view = _texgen_view_mode(effect)
+    signature = ("texgen", source, gen_type, view)
     label = _matrix_label(info)
     name = (f"BMD {kind} texGen {label} {material.name} S{slot} "
             f"T{gen_type}")
@@ -4025,7 +5700,7 @@ def _update_texgen_group(group, final, info=None):
         effect = _texgen_effect(matrix)[0]
         _build_texgen_group_nodes(
             group, int(info.get("source", 0) or 0), info.get("gen_type"),
-            effect in _TEXGEN_VIEW_EFFECTS, final)
+            _texgen_view_mode(effect), final)
         _update_texgen_group(group, final)
         return True
     changed = False
@@ -4186,18 +5861,22 @@ def _srgb_to_linear_group():
     return group
 
 
-def _srgb_to_linear_node(tree, color, name="bmd_tev_linear"):
+def _srgb_to_linear_node(tree, color, name="bmd_tev_linear", location=None):
     node = tree.nodes.get(name)
-    if node is None or node.type != "GROUP":
+    created = node is None or node.type != "GROUP"
+    if created:
         if node is not None:
             tree.nodes.remove(node)
         node = tree.nodes.new("ShaderNodeGroup")
         node.node_tree = _srgb_to_linear_group()
         node.name = name
         node.label = "sRGB → Linear"
+    if created or location is not None:
         # A Render Mode switch can build this node after the import layout ran;
         # keep it in the chain (left of the BSDF, or right of the stage it
-        # reads) instead of dropping it at the old default position.
+        # reads) instead of dropping it at the old default position.  Blend
+        # previews pass a fallback location because their constant factors
+        # (ZERO / INVDSTALPHA) have no source node at all.
         target = tree.nodes.get("Principled BSDF")
         if target is not None:
             node.location = (target.location.x - _node_extent(node)[0] - H_GAP,
@@ -4207,7 +5886,9 @@ def _srgb_to_linear_node(tree, color, name="bmd_tev_linear"):
             node.location = (source.location.x
                              + _node_extent(source)[0] + H_GAP,
                              source.location.y)
-        else:
+        elif location is not None:
+            node.location = location
+        elif created:
             node.location = (0.0, 0.0)
     if color is None:
         node.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
@@ -4546,8 +6227,7 @@ def _is_material_animation_target(material):
         return False
     return bool(material.get("bmd_material")
                 or material.get("bmd_shader_active")
-                or material.get("bmd_simple")
-                or material.get("bmd_simple_textures"))
+                or material.get("bmd_simple"))
 
 
 def _is_material_copy(material, old_name):
@@ -5069,9 +6749,13 @@ def _copies_equivalent(owner, material, original):
     if material.use_backface_culling != original.use_backface_culling:
         return False
     try:
-        if material.bmd.render_mode != original.bmd.render_mode:
+        if _material_alpha_compare(material) != _material_alpha_compare(original):
             return False
-        if int(material.bmd.alpha_ref) != int(original.bmd.alpha_ref):
+        if _material_blend(material) != _material_blend(original):
+            return False
+        if _depth_props(material) != _depth_props(original):
+            return False
+        if bool(material.bmd.dither) != bool(original.bmd.dither):
             return False
     except Exception:
         pass
@@ -5415,6 +7099,7 @@ def _undo_busy_pre(*_args):
     _TRANSFER_PROMPTS.clear()
     _ASSIGNMENT_CACHE.clear()
     _ASSIGNMENT_CACHE_READY = False
+    _SHADER_SYNC_PENDING.clear()
 
 
 def _cancel_undo_cleanup():
@@ -5508,6 +7193,74 @@ def _undo_cleanup_auto_slots(*_args):
         _UNDO_BUSY = False
 
 
+def _migrate_material_defaults(material):
+    """Add reset values missing from snapshots saved by older builds."""
+    data = material_data(material)
+    if data is not None:
+        _shader_defaults(material, data)
+        return True
+    if material.get("bmd_simple"):
+        if not material.get(SIMPLE_DATA_PROP):
+            # Simple previews from older builds have no stored MAT3 subset.
+            # Their current panel values are the best available baseline.
+            bmd = getattr(material, "bmd", None)
+            snapshot = {}
+            blend = _blend_props(material)
+            if blend is not None:
+                snapshot["blend"] = list(blend)
+            compare = _alpha_compare_props(material)
+            if compare is not None:
+                ac = [0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF]
+                ac[0:5] = list(compare)
+                snapshot["alphaComp"] = ac
+            depth = _depth_props(material)
+            if depth is not None:
+                snapshot["zMode"] = [1 if depth[0] else 0, depth[1],
+                                     1 if depth[2] else 0, 0xFF]
+                snapshot["zCompLoc"] = 1 if depth[3] else 0
+            snapshot["dither"] = (1 if bmd is not None and bmd.dither else 0)
+            snapshot["cull"] = _current_cull(material)
+            try:
+                material[SIMPLE_DATA_PROP] = json.dumps(
+                    snapshot, separators=(",", ":"))
+            except Exception:
+                pass
+            if snapshot:
+                sync_blend_properties(material, snapshot)
+                sync_alpha_compare_properties(material, snapshot)
+                sync_depth_properties(material, snapshot)
+                sync_dither_properties(material, snapshot)
+        return True
+    return False
+
+
+def sync_material_property_groups():
+    """Populate the Blend/Alpha Compare groups on materials saved before them."""
+    for material in bpy.data.materials:
+        try:
+            if not (bc.is_bmd_material(material)
+                    or material.get("bmd_simple")
+                    or material.get("bmd_shader_active")):
+                continue
+            if not _panel_synced(material, PANEL_SYNC_BLEND):
+                sync_blend_properties(material)
+            if not _panel_synced(material, PANEL_SYNC_ALPHA):
+                sync_alpha_compare_properties(material)
+            if not _panel_synced(material, PANEL_SYNC_DEPTH):
+                sync_depth_properties(material)
+            if not _panel_synced(material, PANEL_SYNC_DITHER):
+                sync_dither_properties(material)
+            _migrate_material_defaults(material)
+            apply_material_dither(material)
+        except Exception:
+            pass
+
+
+@bpy.app.handlers.persistent
+def _sync_material_property_groups(*_args):
+    sync_material_property_groups()
+
+
 def install_texture_recovery():
     handlers = bpy.app.handlers.depsgraph_update_post
     if _texture_recovery_handler not in handlers:
@@ -5524,6 +7277,8 @@ def install_texture_recovery():
         bpy.app.handlers.load_post.append(_purge_unused_material_copies)
     if _normalize_btk_tags not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_normalize_btk_tags)
+    if _sync_material_property_groups not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_sync_material_property_groups)
     # Enabling the add-on while Blender is still loading a file exposes
     # ``bpy.data`` as ``_RestrictData``.  The registered load_post handlers
     # perform these scans once the data is available.
@@ -5534,6 +7289,7 @@ def install_texture_recovery():
         pass
     else:
         normalize_btk_node_tags()
+        sync_material_property_groups()
         _reset_transfer_cache()
     _RECOVERY_SIGNATURE.clear()
 
@@ -5555,6 +7311,8 @@ def uninstall_texture_recovery():
         bpy.app.handlers.load_post.remove(_purge_unused_material_copies)
     if _normalize_btk_tags in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_normalize_btk_tags)
+    if _sync_material_property_groups in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_sync_material_property_groups)
     _cancel_undo_cleanup()
     _RECOVERY_SIGNATURE.clear()
 
@@ -5744,6 +7502,7 @@ def _btk_node(tree, slot, info):
     name = f"bmd_btk_tex{slot}"
     node = tree.nodes.get(name)
     if node is not None:
+        _collapse_node(node, 100.0)
         return node
     if _matrix_is_identity(matrix):
         return None
@@ -5751,6 +7510,7 @@ def _btk_node(tree, slot, info):
     node = tree.nodes.new("ShaderNodeMapping")
     node.name = name
     node.label = f"texMtx {_matrix_label(info)}"
+    _collapse_node(node, 100.0)
     node[ANIM_PROP] = ANIM_BTK
     node["bmd_anim_component"] = "srt"
     _tag_btk(node, slot, info)
@@ -5788,7 +7548,14 @@ def _mapping_values(info):
 
 
 def _matrix_slots(data, index):
-    """All texture slots driven by matrix *index* (UV and texgen)."""
+    """All texture slots driven by matrix *index* (UV and texgen).
+
+    *index* 0..9 selects a normal texture matrix; 10..29 selects the matching
+    post texture matrix (the TTK1 post table).
+    """
+    index = int(index)
+    want_post = bc.btk_is_post(index)
+    want_slot = bc.btk_matrix_slot(index)
     found = {}
     orders = data.get("tevOrder") or []
     for stage_index, _stage in _used_stages(data):
@@ -5800,9 +7567,29 @@ def _matrix_slots(data, index):
         except (IndexError, TypeError, ValueError):
             continue
         info = _texgen_info(data, texcoord)
-        if info.get("matrix_index") != int(index):
+        if bool(info.get("matrix_post")) != want_post:
             continue
-        if info.get("matrix_post"):
+        if info.get("matrix_index") != want_slot:
+            continue
+        if info.get("matrix") is None:
+            continue
+        found.setdefault(slot, info)
+    # Indirect texture stages use their own texcoord/matrix pair; the matrix
+    # may not appear in any regular TEV stage at all.
+    try:
+        indirect = _indirect_stages(data)
+    except Exception:
+        indirect = []
+    for stage in indirect:
+        try:
+            texcoord = int(stage.get("texcoord"))
+            slot = int(stage.get("texmap"))
+        except (TypeError, ValueError):
+            continue
+        info = _texgen_info(data, texcoord)
+        if bool(info.get("matrix_post")) != want_post:
+            continue
+        if info.get("matrix_index") != want_slot:
             continue
         if info.get("matrix") is None:
             continue
@@ -5812,6 +7599,11 @@ def _matrix_slots(data, index):
 
 def _slot_info(data, slot, matrix_index=None):
     """First texgen info for texture *slot* (optionally matrix *index*)."""
+    want_post = want_slot = None
+    if matrix_index is not None:
+        matrix_index = int(matrix_index)
+        want_post = bc.btk_is_post(matrix_index)
+        want_slot = bc.btk_matrix_slot(matrix_index)
     orders = data.get("tevOrder") or []
     for stage_index, _stage in _used_stages(data):
         if stage_index >= len(orders) or not orders[stage_index]:
@@ -5823,11 +7615,24 @@ def _slot_info(data, slot, matrix_index=None):
         except (IndexError, TypeError, ValueError):
             continue
         info = _texgen_info(data, texcoord)
-        if (matrix_index is not None
-                and info.get("matrix_index") != int(matrix_index)):
-            continue
+        if matrix_index is not None:
+            if bool(info.get("matrix_post")) != want_post:
+                continue
+            if info.get("matrix_index") != want_slot:
+                continue
         return info
     return None
+
+
+def _place_btk_node(mapping, texture, consumer_node, source):
+    """Put a newly created Mapping directly left of the node it feeds."""
+    if consumer_node is None:
+        consumer_node = texture
+    mapping.parent = consumer_node.parent
+    mapping.location = (
+        consumer_node.location.x - _node_extent(mapping)[0] - H_GAP,
+        consumer_node.location.y)
+    _align_wrap_chain(texture, mapping, source)
 
 
 def _insert_btk_node(material, slot, info, mapping):
@@ -5844,11 +7649,25 @@ def _insert_btk_node(material, slot, info, mapping):
         _place_uv_node(uv, texture)
 
     source = uv.outputs["UV"]
-    consumer = source.links[0].to_socket if source.is_linked else None
-    if consumer is None:
-        consumer = texture.inputs["Vector"]
+    consumer = None
+    consumer_node = None
+    if source.is_linked:
+        link = source.links[0]
+        consumer = link.to_socket
+        consumer_node = link.to_node
+    else:
+        # The node that used to consume the UV output was disconnected.
+        # Prefer the generated wrap group, then the texture itself.
+        wrap = tree.nodes.get(f"bmd_wrap_tex{slot}")
+        if wrap is not None and wrap.inputs.get("UV") is not None:
+            consumer = wrap.inputs["UV"]
+            consumer_node = wrap
+        else:
+            consumer = texture.inputs["Vector"]
+            consumer_node = texture
     _link(tree, mapping.inputs["Vector"], source)
     _link(tree, consumer, mapping.outputs["Vector"])
+    _place_btk_node(mapping, texture, consumer_node, source)
     return True
 
 
@@ -5877,6 +7696,7 @@ def _ensure_btk_node(material, slot, info):
         created = True
     else:
         created = False
+    _collapse_node(node, 100.0)
     node.label = f"texMtx {_matrix_label(info)}"
     node[ANIM_PROP] = ANIM_BTK
     node["bmd_anim_component"] = "srt"
@@ -5895,13 +7715,12 @@ def _attach_texgen(material, node, slot, info, offset=None, unit_scale=1.0):
         source = _vector_texgen(material, tree, node, slot, info, unit_scale)
     if source is None:
         uv = _uv_node(tree, material, info.get("uv_index", 0), slot)
-        uv.location = uv_node_location(node)
+        _place_uv_node(uv, node)
         source = uv.outputs["UV"]
         mapping = _btk_node(tree, slot, info)
         if mapping is not None:
-            mapping.location = (node.location.x - 520.0,
-                                node.location.y - 160.0)
             tree.links.new(source, mapping.inputs["Vector"])
+            _place_btk_node(mapping, node, node, source)
             source = mapping.outputs["Vector"]
     if offset is not None:
         # Indirect UV offset; one node per slot, reused when several stages
@@ -6005,24 +7824,6 @@ def _build_raster(material, data, with_alpha=True, with_color=True,
                 alpha_out.outputs[0] if alpha_out is not None else None)
     return (rgb.outputs[0] if rgb is not None else None,
             alpha.outputs[0] if alpha is not None else None)
-
-
-def _material_uses_raster(data):
-    """Whether the raster colour of channel 0 can use the vertex colour."""
-    channels = data.get("colorChan") or []
-    if not channels or not channels[0]:
-        return False
-    channel = channels[0]
-    return len(channel) > 1 and channel[1] == 1
-
-
-def _raster_needs_alpha(data):
-    for _index, stage in _used_stages(data):
-        if 5 in (stage.get("alphaIn") or []):
-            return True
-        if 11 in (stage.get("colorIn") or []):
-            return True
-    return False
 
 
 def has_tev_graph(material):
@@ -6363,6 +8164,7 @@ def build_import_nodes(material, data, images, scale=0.01, samplers=None):
             if node is not None:
                 tree.nodes.remove(node)
         layout_material_tree(material)
+        sync_frontface_culling(material)
         return
 
     unit_scale = (1.0 / float(scale)) if scale else 100.0
@@ -6483,30 +8285,36 @@ def build_import_nodes(material, data, images, scale=0.01, samplers=None):
     if last_alpha_reg in (1, 2, 3):
         final_alpha = builder.reg_alpha[last_alpha_reg - 1]
     if special:
-        if blend_kind == "additive":
+        if blend_kind == PREVIEW_ADDITIVE:
             linear_color = _srgb_to_linear_node(tree, final_color)
             _build_additive_output(material, tree, linear_color, final_alpha,
                                    data)
+        elif blend_kind == PREVIEW_SUBTRACT:
+            _build_subtract_output(material, tree, final_color, final_alpha)
+        elif blend_kind == PREVIEW_BLEND:
+            _build_blend_output(material, tree, final_color, final_alpha,
+                                data)
         else:
-            _build_replace_output(material, tree, final_color, data)
+            _build_replace_output(material, tree, final_color, data,
+                                  final_alpha)
         layout_material_tree(material)
+        sync_frontface_culling(material)
         return
 
     linear_color = _srgb_to_linear_node(tree, final_color)
     _link(tree, bsdf.inputs["Base Color"], linear_color)
 
-    render_mode = material.bmd.render_mode
     kind, ref = mat3.classify_alpha(data)
-    if (kind == mat3.RENDER_OPAQUE
-            or not hasattr(final_alpha, "is_linked")
-            or (render_mode == "AUTO" and kind == mat3.RENDER_TRANSLUCENT
-                and not mat3.blend_uses_alpha(data))):
+    if kind == mat3.RENDER_TRANSLUCENT and not mat3.blend_uses_alpha(data):
+        kind = mat3.RENDER_OPAQUE
+    if kind == mat3.RENDER_OPAQUE or not hasattr(final_alpha, "is_linked"):
         _unlink(tree, bsdf.inputs["Alpha"])
         _set_surface_method(material, mat3.RENDER_OPAQUE)
     else:
         apply_alpha(material, tree, bsdf, [final_alpha], kind,
                     int(ref) if ref is not None else 128)
     layout_material_tree(material)
+    sync_frontface_culling(material)
 
 
 def clear_simple_uv_maps(material):
@@ -6528,28 +8336,30 @@ def build_simple_import_material(material, data, images, samplers=None):
         return
     tree.nodes.clear()
     _output, bsdf = ensure_output_bsdf(tree)
+    sync_blend_properties(material, data)
+    sync_alpha_compare_properties(material, data)
+    sync_depth_properties(material, data)
+    sync_dither_properties(material, data)
 
-    kind, ref = mat3.classify_alpha(data)
-    mode = kind if kind in READY_MODES else mat3.RENDER_OPAQUE
+    material.use_backface_culling = (data.get("cull") in (2, 3))
     try:
-        material.bmd.render_mode = mode
-        alpha = (int(ref) if ref is not None
-                 else int((data.get("alphaComp") or [0, 128])[1]))
-        material.bmd.alpha_ref = max(0, min(255, alpha))
+        material.bmd.frontface_culling = (data.get("cull") in (1, 3))
     except Exception:
         pass
-    material.use_backface_culling = (data.get("cull") == 2)
 
     simple = dict(data)
     simple["colorChanCount"] = 0
     simple["colorChan"] = []
     _build_simple_nodes(material, simple, images, samplers)
-    keys = [str(name) if name else None
-            for name in (data.get("texNames") or [])][:8]
-    keys += [None] * (8 - len(keys))
-    material["bmd_simple_textures"] = json.dumps(keys, separators=(",", ":"))
+    if blend_preview_kind(material, data) is not None:
+        # Additive/Replace/Subtract/universal blend output replaces the
+        # Principled surface; keep only the generated blend graph.
+        bsdf = _node(tree, "BSDF_PRINCIPLED")
+        if bsdf is not None:
+            tree.nodes.remove(bsdf)
     _mark_simple_textures(material)
     layout_material_tree(material)
+    sync_frontface_culling(material)
     clear_simple_uv_maps(material)
 
 
@@ -6598,20 +8408,28 @@ def _build_simple_nodes(material, data, images, samplers=None):
 
     additive = blend_preview_kind(material, data)
     kind, ref = mat3.classify_alpha(data)
-    forced = (material.bmd.render_mode
-              if getattr(material, "bmd", None) else "AUTO")
+    if kind == mat3.RENDER_TRANSLUCENT and not mat3.blend_uses_alpha(data):
+        kind = mat3.RENDER_OPAQUE
     if (additive is not None
-            or kind == mat3.RENDER_OPAQUE
-            or (forced == "AUTO" and kind == mat3.RENDER_TRANSLUCENT
-                and not mat3.blend_uses_alpha(data))):
+            or kind == mat3.RENDER_OPAQUE):
         _unlink(tree, bsdf.inputs["Alpha"])
         _set_surface_method(material, mat3.RENDER_OPAQUE)
         base = bsdf.inputs["Base Color"]
-        color = base.links[0].from_socket if base.is_linked else None
-        if additive == "additive":
+        color = (base.links[0].from_socket if base.is_linked
+                 else tuple(base.default_value))
+        if additive == PREVIEW_ADDITIVE:
             _build_additive_output(material, tree, color, alpha_source, data)
-        elif additive == "replace":
-            _build_replace_output(material, tree, color, data)
+        elif additive == PREVIEW_REPLACE:
+            _build_replace_output(material, tree, color, data, alpha_source,
+                                  encoded=False)
+        elif additive == PREVIEW_SUBTRACT:
+            _build_subtract_output(material, tree,
+                                   _simple_encoded_color(tree, color),
+                                   alpha_source)
+        elif additive == PREVIEW_BLEND:
+            _build_blend_output(material, tree,
+                                _simple_encoded_color(tree, color),
+                                alpha_source, data)
         return
 
     stage = (data.get("tevStage") or [None])[0]
@@ -6627,14 +8445,24 @@ def _build_simple_nodes(material, data, images, samplers=None):
                 int(ref) if ref is not None else 128)
     if additive is not None:
         base = bsdf.inputs["Base Color"]
-        color = base.links[0].from_socket if base.is_linked else None
+        color = (base.links[0].from_socket if base.is_linked
+                 else tuple(base.default_value))
         alpha_socket = bsdf.inputs["Alpha"]
         alpha = (alpha_socket.links[0].from_socket
                  if alpha_socket.is_linked else alpha_source)
-        if additive == "additive":
+        if additive == PREVIEW_ADDITIVE:
             _build_additive_output(material, tree, color, alpha, data)
-        else:
-            _build_replace_output(material, tree, color, data)
+        elif additive == PREVIEW_REPLACE:
+            _build_replace_output(material, tree, color, data, alpha,
+                                  encoded=False)
+        elif additive == PREVIEW_SUBTRACT:
+            _build_subtract_output(material, tree,
+                                   _simple_encoded_color(tree, color),
+                                   alpha)
+        elif additive == PREVIEW_BLEND:
+            _build_blend_output(material, tree,
+                                _simple_encoded_color(tree, color),
+                                alpha, data)
 
 
 # ---------------------------------------------------------------------------
@@ -6673,26 +8501,98 @@ def ensure_base(material, owner=None):
     return bsdf
 
 
+def _ensure_created_texture(material, owner):
+    """Give a new simple material its first texture without BTP metadata."""
+    tree = getattr(material, "node_tree", None)
+    if tree is not None and any(
+            node.type == "TEX_IMAGE" and node.name.startswith("bmd_tex")
+            for node in tree.nodes):
+        return
+    textures = bc.ensure_texture_list(owner)
+    texture = textures[0] if len(textures) else None
+    image = texture.image if texture is not None else None
+    sampler = bc.slot_sampler(texture) if texture is not None else None
+    ensure_texture_node(material, 0, image, attach_uv=True, sampler=sampler)
+
+
+def _node_texture_slots(material, owner):
+    """Texture-list indices for the material's generated ``bmd_tex<N>`` nodes."""
+    slots = [None] * 8
+    textures = bc.ensure_texture_list(owner)
+    by_image = {}
+    for index, texture in enumerate(textures):
+        if texture.image is not None:
+            by_image[texture.image.as_pointer()] = index
+    tree = getattr(material, "node_tree", None)
+    if tree is None:
+        return slots
+    for node in tree.nodes:
+        if (node.type != "TEX_IMAGE" or node.image is None
+                or not node.name.startswith("bmd_tex")):
+            continue
+        slot = _tex_slot(node)
+        index = by_image.get(node.image.as_pointer())
+        if slot is not None and index is not None:
+            slots[slot] = index
+    return slots
+
+
+def _simple_material_data(material, owner, mode):
+    """Full MAT3 baseline for a material created from Blender nodes."""
+    slots = _node_texture_slots(material, owner)
+    bc.set_material_texture_slots(material, slots)
+    textures = bc.ensure_texture_list(owner)
+    names = [None] * 8
+    for slot, index in enumerate(slots):
+        if index is None or not (0 <= index < len(textures)):
+            continue
+        texture = textures[index]
+        names[slot] = (str(texture.key or "")
+                       or bc.texture_slot_key(texture) or None)
+    texture_name = next((name for name in names if name), None)
+    try:
+        data = mat3.default_material(
+            texture_name, use_vertex_colors=False, mode=mode,
+            cull_back=bool(material.use_backface_culling),
+            cull_front=bool(material.bmd.frontface_culling),
+            alpha_ref=material.bmd.alpha_ref)
+    except ValueError:
+        data = mat3.default_material(
+            texture_name, use_vertex_colors=False, mode=mat3.RENDER_OPAQUE,
+            cull_back=bool(material.use_backface_culling),
+            cull_front=bool(material.bmd.frontface_culling),
+            alpha_ref=material.bmd.alpha_ref)
+    data["texNames"] = names
+    return data
+
+
 def create_material(material, owner, mode):
     """Build a BMD material preview from scratch for *mode*."""
     if material is None or owner is None:
         return False
 
-    from . import btp_preview
-
+    is_new = material_data(material) is None
     if not material.get("bmd_material") and not material.get("bmd_shader_active"):
         material["bmd_simple"] = 1
     ensure_base(material, owner)
     if not material.get(bc.MATERIAL_LAST_NAME_PROP):
         material[bc.MATERIAL_LAST_NAME_PROP] = str(material.name)
 
-    begin_sync()
-    try:
-        material.bmd.render_mode = mode
-    finally:
-        end_sync()
+    _ensure_created_texture(material, owner)
 
-    btp_preview.prepare_preview(material, owner)
+    if is_new:
+        # Store a complete MAT3 block under the same property used by imported
+        # materials, so both kinds share one metadata layout.
+        data = _simple_material_data(material, owner, mode)
+        material["bmd_material"] = json.dumps(data, separators=(",", ":"))
+        # The chosen create mode is the material's baseline, so the Reset
+        # buttons return to it.
+        sync_blend_properties(material, data)
+        sync_alpha_compare_properties(material, data)
+        sync_depth_properties(material, data)
+        sync_dither_properties(material, data)
+        capture_shader_defaults(material)
+
     sync_shading(material)
     _mark_simple_textures(material)
     clear_simple_uv_maps(material)
@@ -6707,6 +8607,27 @@ def _capture_sources(tree):
     """
     generated = ROLES - {ROLE_VC}
     captured = {}
+
+    def external_alpha(node, seen):
+        """Follow generated alpha helpers back to the original alpha socket."""
+        for socket in node.inputs:
+            if not socket.is_linked:
+                continue
+            source = socket.links[0].from_socket
+            source_node = source.node
+            if source_node.get(ROLE_PROP) in {ROLE_ALPHA_MUL,
+                                               ROLE_ALPHA_CUTOUT}:
+                marker = id(source_node)
+                if marker in seen:
+                    continue
+                seen.add(marker)
+                found = external_alpha(source_node, seen)
+                if found is not None:
+                    return found
+            elif source_node.get(ROLE_PROP) != ROLE_VC:
+                return source
+        return None
+
     for node in list(tree.nodes):
         role = node.get(ROLE_PROP)
         if role not in generated:
@@ -6718,11 +8639,9 @@ def _capture_sources(tree):
                     if source.node.get(ROLE_PROP) != ROLE_VC:
                         captured.setdefault("color", source)
         elif role in {ROLE_ALPHA_MUL, ROLE_ALPHA_CUTOUT}:
-            socket = node.inputs[0]
-            if socket.is_linked:
-                source = socket.links[0].from_socket
-                if source.node.get(ROLE_PROP) != ROLE_VC:
-                    captured.setdefault("alpha", source)
+            source = external_alpha(node, set())
+            if source is not None:
+                captured.setdefault("alpha", source)
 
     for link in list(tree.links):
         if (link.from_node.get(ROLE_PROP) in generated
@@ -6733,6 +8652,349 @@ def _capture_sources(tree):
             tree.nodes.remove(node)
 
     return captured
+
+
+FRONT_CULL_PROP = "bmd_frontface_cull"
+_FRONT_CULL_NAMES = ("bmd_cull_mix", "bmd_cull_transparent",
+                     "bmd_cull_geometry", "bmd_cull_math",
+                     "bmd_cull_replace_mix", "bmd_cull_replace_transparent")
+
+
+def strip_frontface_culling(tree):
+    """Remove the preview Frontface Culling nodes and restore their link."""
+    if tree is None:
+        return False
+    removed = False
+    # Older versions used a Mix Shader wrapper around the Surface.
+    mix = tree.nodes.get("bmd_cull_mix")
+    output = _node(tree, "OUTPUT_MATERIAL")
+    if (mix is not None and output is not None
+            and output.inputs["Surface"].is_linked):
+        link = output.inputs["Surface"].links[0]
+        if link.from_node == mix and mix.inputs[2].is_linked:
+            _link(tree, output.inputs["Surface"],
+                  mix.inputs[2].links[0].from_socket)
+    # Replace without an alpha test gets a temporary visibility Mix only while
+    # Frontface Culling is on; restore the direct Emission link first.
+    replace_mix = tree.nodes.get("bmd_cull_replace_mix")
+    if (replace_mix is not None and output is not None
+            and output.inputs["Surface"].is_linked):
+        link = output.inputs["Surface"].links[0]
+        if (link.from_node == replace_mix
+                and replace_mix.inputs[2].is_linked):
+            _link(tree, output.inputs["Surface"],
+                  replace_mix.inputs[2].links[0].from_socket)
+    # Alpha/Strength multiplier: put the original source back.
+    for node in list(tree.nodes):
+        if node.name != "bmd_cull_math":
+            continue
+        for link in list(node.outputs[0].links):
+            target = link.to_socket
+            if node.inputs[0].is_linked:
+                _link(tree, target, node.inputs[0].links[0].from_socket)
+            else:
+                _unlink(tree, target)
+    # Subtract culling wraps Invert -> Mix -> Transparent.Color; restore the
+    # direct Invert -> Transparent link before deleting the Mix.
+    for node in list(tree.nodes):
+        if node.type != "MIX" or not node.get(FRONT_CULL_PROP):
+            continue
+        if not node.inputs[7].is_linked:
+            continue
+        source = node.inputs[7].links[0].from_socket
+        for link in list(node.outputs[2].links):
+            _link(tree, link.to_socket, source)
+    for node in list(tree.nodes):
+        if node.get(FRONT_CULL_PROP) or node.name in _FRONT_CULL_NAMES:
+            tree.nodes.remove(node)
+            removed = True
+    return removed
+
+
+def _store_cull_data(material):
+    """Keep the MAT3 cull byte in sync with both material checkboxes."""
+    data = material_data(material)
+    if data is None:
+        return
+    back = bool(getattr(material, "use_backface_culling", False))
+    front = bool(getattr(getattr(material, "bmd", None),
+                         "frontface_culling", False))
+    cull = (2 if back else 0) | (1 if front else 0)
+    try:
+        current = int(data.get("cull", 0) or 0)
+    except (TypeError, ValueError):
+        current = 0
+    if current != cull:
+        data["cull"] = cull
+        bc.set_active_mat3_json(material,
+                                json.dumps(data, separators=(",", ":")))
+
+
+def _relayout_after_cull(material, tree):
+    """Re-pack the output side from the links, after culling is rewired.
+
+    TEV materials only need the chain after the stages rebuilt; everything
+    before them is untouched.  Simple previews have no stages and use the
+    regular whole-tree layout.
+    """
+    has_stages = any(node.get(ANIM_PROP) == ANIM_TEV_STAGE
+                     for node in tree.nodes)
+    if has_stages:
+        _layout_tail(tree)
+    else:
+        layout_material_tree(material)
+
+
+def _apply_frontface_to_socket(tree, socket, target_node):
+    """Multiply an alpha/strength socket by Geometry.Backfacing."""
+    if socket is None:
+        return False
+    source = socket.links[0].from_socket if socket.is_linked else None
+
+    geometry = tree.nodes.new("ShaderNodeNewGeometry")
+    geometry.name = "bmd_cull_geometry"
+    geometry[FRONT_CULL_PROP] = 1
+    geometry.parent = target_node.parent
+    geometry.location = target_node.location
+
+    factor = None
+    if source is not None:
+        factor = tree.nodes.new("ShaderNodeMath")
+        factor.name = "bmd_cull_math"
+        factor.operation = "MULTIPLY"
+        factor[FRONT_CULL_PROP] = 1
+        factor.parent = target_node.parent
+        factor.location = target_node.location
+        _link(tree, factor.inputs[0], source)
+        _link(tree, factor.inputs[1], geometry.outputs["Backfacing"])
+        _link(tree, socket, factor.outputs[0])
+    else:
+        _link(tree, socket, geometry.outputs["Backfacing"])
+    # Link first: the connected Backfacing output must stay visible.
+    _collapse_node(geometry, 60.0)
+    return True
+
+
+def _apply_frontface_to_replace(tree, mix):
+    """Scale the Replace visibility Mix by Geometry.Backfacing."""
+    factor = mix.inputs[0]
+    return _apply_frontface_to_socket(tree, factor, mix)
+
+
+def _wrap_direct_replace_for_cull(tree, emission):
+    """Wrap a direct Replace Emission in Transparent + Mix for culling.
+
+    Built only while Frontface Culling is enabled; :func:`strip_frontface_culling`
+    removes it again and restores the direct Emission link.
+    """
+    output = _node(tree, "OUTPUT_MATERIAL")
+    if output is None:
+        return False
+    surface = output.inputs.get("Surface")
+    if surface is None or not surface.is_linked:
+        return False
+    if surface.links[0].from_node != emission:
+        return False
+    transparent = tree.nodes.new("ShaderNodeBsdfTransparent")
+    transparent.name = "bmd_cull_replace_transparent"
+    transparent[FRONT_CULL_PROP] = 1
+    transparent.parent = emission.parent
+    transparent.location = (emission.location.x, emission.location.y - 160.0)
+    transparent.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+    mix = tree.nodes.new("ShaderNodeMixShader")
+    mix.name = "bmd_cull_replace_mix"
+    mix[FRONT_CULL_PROP] = 1
+    mix.location = (emission.location.x + 170.0, emission.location.y)
+    _link(tree, mix.inputs[1], transparent.outputs[0])
+    _link(tree, mix.inputs[2], emission.outputs[0])
+    _unlink(tree, surface)
+    tree.links.new(mix.outputs[0], surface)
+    geometry = tree.nodes.new("ShaderNodeNewGeometry")
+    geometry.name = "bmd_cull_geometry"
+    geometry[FRONT_CULL_PROP] = 1
+    geometry.parent = emission.parent
+    geometry.location = (mix.location.x - 200.0, mix.location.y)
+    _link(tree, mix.inputs[0], geometry.outputs["Backfacing"])
+    _collapse_node(geometry, 60.0)
+    return True
+
+
+def _apply_frontface_to_subtract(tree):
+    """Wrap the subtract filter in a pass-through Mix for frontface culling."""
+    translucent = next((node for node in tree.nodes
+                        if node.type == "BSDF_TRANSPARENT"
+                        and node.get(ROLE_PROP) == ROLE_BLEND_SUB), None)
+    if translucent is None:
+        return False
+    color = translucent.inputs.get("Color")
+    if color is None or not color.is_linked:
+        return False
+    source = color.links[0].from_socket
+
+    mix = _new_rgba_mix(tree)
+    mix.blend_type = "MIX"
+    mix[FRONT_CULL_PROP] = 1
+    mix.inputs[0].default_value = 1.0
+    mix.inputs[6].default_value = (1.0, 1.0, 1.0, 1.0)
+    mix.parent = translucent.parent
+    mix.location = translucent.location
+    _link(tree, mix.inputs[7], source)
+    _link(tree, color, mix.outputs[2])
+
+    geometry = tree.nodes.new("ShaderNodeNewGeometry")
+    geometry.name = "bmd_cull_geometry"
+    geometry[FRONT_CULL_PROP] = 1
+    geometry.parent = translucent.parent
+    geometry.location = translucent.location
+    _link(tree, mix.inputs[0], geometry.outputs["Backfacing"])
+    _collapse_node(geometry, 60.0)
+    return True
+
+
+def _apply_frontface_to_blend(tree):
+    """Add frontface culling to the universal blend output.
+
+    When an alpha-test Mix already exists, its factor and the Emission Strength
+    are fed by one shared ``bmd_cull_math`` (test * Backfacing), so culling adds
+    no second Mix.  Without an alpha test the transparent tint needs the Mix
+    only when it is not already white; the emission is scaled through the
+    ordinary alpha helper.
+    """
+    emission = next((node for node in tree.nodes
+                     if node.type == "EMISSION"
+                     and node.get(ROLE_PROP) == ROLE_BLEND_MIX), None)
+    transparent = next((node for node in tree.nodes
+                        if node.type == "BSDF_TRANSPARENT"
+                        and node.get(ROLE_PROP) == ROLE_BLEND_MIX), None)
+    if emission is None or transparent is None:
+        return False
+
+    test = tree.nodes.get("bmd_blend_alpha_test")
+    if test is not None:
+        geometry = tree.nodes.new("ShaderNodeNewGeometry")
+        geometry.name = "bmd_cull_geometry"
+        geometry[FRONT_CULL_PROP] = 1
+        geometry.parent = emission.parent
+        geometry.location = emission.location
+
+        cull = tree.nodes.new("ShaderNodeMath")
+        cull.name = "bmd_cull_math"
+        cull.operation = "MULTIPLY"
+        cull[FRONT_CULL_PROP] = 1
+        cull.parent = emission.parent
+        cull.location = (emission.location.x - 200.0, emission.location.y)
+        _link(tree, cull.inputs[0], test.outputs[0])
+        _link(tree, cull.inputs[1], geometry.outputs["Backfacing"])
+
+        strength = emission.inputs.get("Strength")
+        if strength is not None and strength.is_linked:
+            source = strength.links[0].from_node
+            if source == test:
+                _link(tree, strength, cull.outputs[0])
+            elif source.type == "MATH":
+                for socket in source.inputs:
+                    if socket.is_linked and socket.links[0].from_node == test:
+                        _link(tree, socket, cull.outputs[0])
+                        break
+
+        mix = next((node for node in tree.nodes
+                    if node.type == "MIX" and node.data_type == "RGBA"
+                    and node.get(ROLE_PROP) == ROLE_BLEND_MIX), None)
+        if mix is not None:
+            _link(tree, mix.inputs[0], cull.outputs[0])
+        _collapse_node(geometry, 60.0)
+        return True
+
+    if not _apply_frontface_to_socket(
+            tree, emission.inputs.get("Strength"), emission):
+        return False
+
+    color = transparent.inputs.get("Color")
+    if color is None:
+        return True
+    source = color.links[0].from_socket if color.is_linked else None
+    if source is None:
+        try:
+            default = tuple(color.default_value)
+            if all(abs(float(value) - 1.0) < 1e-6 for value in default[:3]):
+                # White tint means the background is untouched anyway; only
+                # the emission needed the culling factor.
+                return True
+        except Exception:
+            pass
+    mix = _new_rgba_mix(tree)
+    mix.blend_type = "MIX"
+    mix[FRONT_CULL_PROP] = 1
+    mix.inputs[6].default_value = (1.0, 1.0, 1.0, 1.0)
+    if source is not None:
+        _link(tree, mix.inputs[7], source)
+    else:
+        try:
+            mix.inputs[7].default_value = tuple(color.default_value)
+        except Exception:
+            pass
+    mix.parent = transparent.parent
+    mix.location = transparent.location
+    geometry = tree.nodes.get("bmd_cull_geometry")
+    if geometry is not None:
+        _link(tree, mix.inputs[0], geometry.outputs["Backfacing"])
+    _link(tree, color, mix.outputs[2])
+    return True
+
+
+def sync_frontface_culling(material):
+    """Hide front faces by multiplying the shader alpha by Backfacing."""
+    if sync_suppressed():
+        return False
+    tree = getattr(material, "node_tree", None)
+    if tree is None:
+        return False
+    removed = strip_frontface_culling(tree)
+    _store_cull_data(material)
+    applied = False
+    if bool(getattr(getattr(material, "bmd", None),
+                    "frontface_culling", False)):
+        bsdf = _node(tree, "BSDF_PRINCIPLED")
+        if bsdf is not None:
+            applied = _apply_frontface_to_socket(
+                tree, bsdf.inputs.get("Alpha"), bsdf)
+        else:
+            # Replace with an alpha test is a Transparent/Emission Mix; culling
+            # belongs on its visibility factor, not on Emission Strength.
+            replace_mix = tree.nodes.get("bmd_replace_mix")
+            if replace_mix is not None:
+                applied = _apply_frontface_to_replace(tree, replace_mix)
+            if not applied:
+                # Replace without a test has a direct Emission link.  Wrap it
+                # only while culling is enabled, so no extra nodes stay behind.
+                replace_emission = next(
+                    (node for node in tree.nodes
+                     if node.type == "EMISSION"
+                     and node.get(ROLE_PROP) == ROLE_BLEND_MULT), None)
+                if replace_emission is not None:
+                    applied = _wrap_direct_replace_for_cull(
+                        tree, replace_emission)
+            if not applied:
+                # Additive previews have no Principled BSDF; their Emission
+                # Strength is the equivalent alpha control.
+                for node in tree.nodes:
+                    if (node.type == "EMISSION"
+                            and node.get(ROLE_PROP) == ROLE_BLEND_ADD):
+                        applied = _apply_frontface_to_socket(
+                            tree, node.inputs.get("Strength"), node)
+                        if applied:
+                            break
+            if not applied:
+                # Subtract is a Transparent BSDF tinted by 1-src; front
+                # faces select the pass-through white instead.
+                applied = _apply_frontface_to_subtract(tree)
+            if not applied:
+                # Universal blend output uses one visibility factor for both
+                # the emission and the transparent tint.
+                applied = _apply_frontface_to_blend(tree)
+    if applied or removed:
+        _relayout_after_cull(material, tree)
+    return applied or removed
 
 
 def sync_shading(material):
@@ -6746,9 +9008,28 @@ def sync_shading(material):
     tree = material.node_tree
     if tree is None:
         return
-    mode = material.bmd.render_mode
-    data = material_data(material) or {}
-    blend_kind = blend_preview_kind(material, data) if has_tev_graph(material) else None
+    # The culling wrapper is rebuilt around the final surface below; remove it
+    # first so a Render Mode switch does not treat it as part of the BSDF chain.
+    strip_frontface_culling(tree)
+    has_tev = has_tev_graph(material)
+    if material.get("bmd_simple") and not has_tev:
+        data = _simple_rebuild_data(material)
+    else:
+        data = material_data(material) or {}
+        blend = _material_blend(material)
+        if blend is not None:
+            data["blend"] = list(blend)
+    blend_kind = blend_preview_kind(material, data) if has_tev else None
+
+    # Simple previews (Create BMD Material / Import Shaders off) are a flat
+    # texture graph without a stored shader.  Rebuild them from their MAT3
+    # subset when a special blend output is requested or currently present,
+    # so Blend presets and manual edits also show up in their preview.
+    if not has_tev and material.get("bmd_simple"):
+        if (blend_preview_kind(material, data) is not None
+                or _simple_has_blend_nodes(tree)):
+            if refresh_material_preview(material):
+                return
 
     if blend_kind is not None:
         _capture_sources(tree)
@@ -6763,16 +9044,24 @@ def sync_shading(material):
                 output["bmd_bsdf_home"] = [anchor[0], anchor[1]]
             tree.nodes.remove(bsdf)
         color, alpha = _final_stage_outputs(tree)
-        if blend_kind == "additive":
+        if blend_kind == PREVIEW_ADDITIVE:
             linear_color = _srgb_to_linear_node(tree, color)
             _build_additive_output(material, tree, linear_color, alpha, data,
                                    anchor=anchor)
+        elif blend_kind == PREVIEW_SUBTRACT:
+            _build_subtract_output(material, tree, color, alpha, anchor=anchor)
+        elif blend_kind == PREVIEW_BLEND:
+            _build_blend_output(material, tree, color, alpha, data,
+                                anchor=anchor)
         else:
-            _build_replace_output(material, tree, color, data, anchor=anchor)
+            _build_replace_output(material, tree, color, data, alpha,
+                                  anchor=anchor)
         _layout_tail(tree)
+        sync_frontface_culling(material)
         return
 
-    if any(node.get(ROLE_PROP) in (ROLE_BLEND_ADD, ROLE_BLEND_MULT)
+    if any(node.get(ROLE_PROP) in (ROLE_BLEND_ADD, ROLE_BLEND_MULT,
+                                   ROLE_BLEND_SUB, ROLE_BLEND_MIX)
            for node in tree.nodes):
         _capture_sources(tree)
     _output, bsdf = ensure_output_bsdf(tree)
@@ -6780,13 +9069,9 @@ def sync_shading(material):
 
     # Imported TEV materials keep their TEV node graph.  Only the raster
     # (vertex colour) chain and the final alpha test are adjusted here.
-    if has_tev_graph(material):
-        if mode == "AUTO":
-            kind, ref = mat3.classify_alpha(data)
-        else:
-            kind = mode if mode in READY_MODES else mat3.RENDER_OPAQUE
-            ref = material.bmd.alpha_ref
-        if (mode == "AUTO" and kind == mat3.RENDER_TRANSLUCENT
+    if has_tev:
+        kind, ref = mat3.classify_alpha(data)
+        if (kind == mat3.RENDER_TRANSLUCENT
                 and not mat3.blend_uses_alpha(data)):
             kind = mat3.RENDER_OPAQUE
         _capture_sources(tree)
@@ -6797,12 +9082,7 @@ def sync_shading(material):
         apply_alpha(material, tree, bsdf, [alpha] if alpha else [], kind,
                     int(ref) if ref is not None else material.bmd.alpha_ref)
         _layout_tail(tree)
-        return
-
-    # Imported materials without TEV stages keep their hand-built preview
-    # until a concrete render mode is selected.
-    if mode == "AUTO" and material.get("bmd_material"):
-        layout_material_tree(material)
+        sync_frontface_culling(material)
         return
 
     base_color = bsdf.inputs["Base Color"]
@@ -6824,6 +9104,10 @@ def sync_shading(material):
     if alpha_source is None and texture is not None:
         alpha_source = texture.outputs["Alpha"]
 
+    mode, ref = mat3.classify_alpha(data)
+    if mode == mat3.RENDER_TRANSLUCENT and not mat3.blend_uses_alpha(data):
+        mode = mat3.RENDER_OPAQUE
+    alpha_ref = int(ref) if ref is not None else material.bmd.alpha_ref
     if mode not in READY_MODES:
         mode = mat3.RENDER_OPAQUE
 
@@ -6842,9 +9126,9 @@ def sync_shading(material):
         sources.append(alpha_source)
     if vc is not None and mode != mat3.RENDER_OPAQUE:
         sources.append(vc.outputs["Alpha"])
-    apply_alpha(material, tree, bsdf, sources, mode,
-                material.bmd.alpha_ref)
+    apply_alpha(material, tree, bsdf, sources, mode, alpha_ref)
     layout_material_tree(material)
+    sync_frontface_culling(material)
 
 
 # ---------------------------------------------------------------------------
@@ -6973,24 +9257,21 @@ def _preset_texture_slots(owner, names):
 def _apply_data_settings(material, data):
     """Preview settings that always come from MAT3 data, not from the preset.
 
-    Render Mode stays *Auto*, Alpha Reference is the preset's alpha test
-    reference and Backface Culling comes from the cull-mode table, exactly as
-    on a normal BMD import.
+    Alpha Reference is the preset's alpha test reference and Backface Culling
+    comes from the cull-mode table, exactly as on a normal BMD import.
     """
     data = data or {}
-    comp = data.get("alphaComp") or []
-    try:
-        alpha = int(comp[1] if len(comp) > 1 else 128)
-    except (TypeError, ValueError):
-        alpha = 128
     begin_sync()
     try:
         if hasattr(material, "bmd"):
-            material.bmd.render_mode = "AUTO"
-            material.bmd.alpha_ref = max(0, min(255, alpha))
-        material.use_backface_culling = (data.get("cull") == 2)
+            material.bmd.frontface_culling = (data.get("cull") in (1, 3))
+        material.use_backface_culling = (data.get("cull") in (2, 3))
     finally:
         end_sync()
+    sync_blend_properties(material, data)
+    sync_alpha_compare_properties(material, data)
+    sync_depth_properties(material, data)
+    sync_dither_properties(material, data)
 
 
 def apply_shader_preset(material, owner, preset):
@@ -7027,7 +9308,7 @@ def apply_shader_preset(material, owner, preset):
                 "bmd_texture_slots_backup", "bmd_shader_mode_backup",
                 "bmd_shader_alpha_backup", "bmd_shader_cull_backup",
                 "bmd_shader_created_slots", "bmd_simple",
-                "bmd_simple_textures"):
+                "bmd_simple_textures", SIMPLE_DATA_PROP):
         if key in material:
             del material[key]
     material["bmd_material"] = json.dumps(data, separators=(",", ":"))
@@ -7047,6 +9328,3 @@ def apply_shader_preset(material, owner, preset):
     return str(preset.get("Name") or ""), created, empty
 
 
-def reset_shader(material, owner=None):
-    """Compatibility stub: shader imports no longer keep a reset backup."""
-    return False
