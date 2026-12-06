@@ -7,6 +7,7 @@ import os
 
 from . import blender_common as bc
 from . import blender_mat as bm
+from . import btk_preview
 from .j3d import anim
 from .j3d import btk as btk_data
 
@@ -51,7 +52,7 @@ def matrix_from_action(material, action, index, start=0, end=None,
                        loop_mode=None):
     index = int(index)
     post = bc.btk_is_post(index)
-    values = bc.btk_values(material, index)
+    values = btk_preview.value_vector(material, index)
     location = tuple(values[0:2])
     rotation = float(values[2])
     scale = tuple(values[3:5])

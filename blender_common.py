@@ -1412,7 +1412,21 @@ def _brk_track_color_set(self, value):
 
 def _btk_track_value(track, part):
     offset, count = BTK_VALUE_PARTS[part]
-    values = btk_values(track.id_data, track.btk_no)
+    material = track.id_data
+    if material is not None and material.get(btk_value_key(track.btk_no)) is None:
+        try:
+            from . import btk_preview
+            location, rotation, scale, center = btk_preview.current_values(
+                material, int(track.btk_no))
+            values = list(BTK_VALUE_DEFAULT)
+            values[0:2] = [float(value) for value in location]
+            values[2] = float(rotation)
+            values[3:5] = [float(value) for value in scale]
+            values[5:8] = [float(value) for value in center]
+        except Exception:
+            values = btk_values(material, track.btk_no)
+    else:
+        values = btk_values(material, track.btk_no)
     if count == 1:
         return float(values[offset])
     return tuple(values[offset:offset + count])

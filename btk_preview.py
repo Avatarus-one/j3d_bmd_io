@@ -149,7 +149,7 @@ def present_matrices(material):
 
 def current_values(material, index):
     """Track value: location, rotation, scale, center."""
-    values = bc.btk_values(material, index)
+    values = value_vector(material, index)
     return (tuple(values[0:2]), float(values[2]), tuple(values[3:5]),
             tuple(values[5:8]))
 
@@ -394,7 +394,7 @@ def clear_values(material):
 def _evaluated_values(material, index, frame, curves=None):
     if curves is None:
         curves = _find_curves(_action_for(material)).get(int(index), {})
-    values = bc.btk_values(material, index)
+    values = value_vector(material, index)
     for component, curve in curves.items():
         if 0 <= int(component) < len(values):
             values[int(component)] = float(curve.evaluate(frame))
@@ -471,6 +471,19 @@ def _base_values(material, index):
                    (entry.get("center") or (0.5, 0.5, 0.5)))[:3]
     return ((float(value[0]), float(value[1])), float(value[2]),
             (float(value[3]), float(value[4])), center)
+
+
+def value_vector(material, index):
+    """Full BTK vector, falling back to MAT3 when the track has no property."""
+    values = bc.btk_values(material, int(index))
+    if material is None or material.get(bc.btk_value_key(index)) is not None:
+        return values
+    location, rotation, scale, center = _base_values(material, int(index))
+    values[0:2] = [float(value) for value in location]
+    values[2] = float(rotation)
+    values[3:5] = [float(value) for value in scale]
+    values[5:8] = [float(value) for value in center]
+    return values
 
 
 def reset_material(material):

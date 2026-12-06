@@ -246,6 +246,16 @@ def base_colors(material):
 
 
 def _field(material, table, index):
+    if material is None:
+        return (0.0, 0.0, 0.0, 1.0) if table == "c" else (1.0, 1.0, 1.0, 1.0)
+    if material.get(bc.brk_color_path(table, index)) is None:
+        # No BRK track owns this color.  The preview still has to start from
+        # the material's MAT3 color, not from the generic register defaults.
+        raw = base_colors(material).get(
+            (table, index),
+            (0.0, 0.0, 0.0, 255.0) if table == "c"
+            else (255.0, 255.0, 255.0, 255.0))
+        return _prop_color(raw, table)
     return bc.brk_values(material, table, index)
 
 
@@ -492,7 +502,7 @@ def prepare_material(material):
 def _restore_held_colors(material, colors):
     """Write held colors back after Blender re-evaluates the action."""
     for (table, index), raw in colors.items():
-        current = bc.brk_values(material, table, index)
+        current = _field(material, table, index)
         target = _prop_color(raw, table)
         if tuple(float(value) for value in current) == target:
             continue
