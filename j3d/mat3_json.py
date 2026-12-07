@@ -153,8 +153,9 @@ def _indirect_out(block):
         for row in range(2):
             start = offset + row * 12
             rows.append([_float(v) for v in _unpack_floats(data, start, 3)])
-        matrices.append({"Matrix": rows,
-                         "Exponent": int(data[offset + 24])})
+        raw_exponent = int(data[offset + 24]) & 0x1F
+        exponent = raw_exponent - 32 if raw_exponent >= 16 else raw_exponent
+        matrices.append({"Matrix": rows, "Exponent": exponent})
         offset += IND_MATRIX
     result["Matrices"] = matrices
 
@@ -216,7 +217,7 @@ def _indirect_in(entry):
             row_values += [0.0] * (3 - len(row_values))
             values.extend(row_values)
         data[offset:offset + 24] = struct.pack(">6f", *values)
-        data[offset + 24] = _int(matrix.get("Exponent"), 1) & 0xFF
+        data[offset + 24] = _int(matrix.get("Exponent"), 1) & 0x1F
         data[offset + 25:offset + 28] = b"\xff\xff\xff"
         offset += IND_MATRIX
 

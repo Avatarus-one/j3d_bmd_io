@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import struct
 import copy
 
@@ -38,6 +39,7 @@ from mathutils import Matrix
 
 from . import blender_common as bc
 from .j3d import material as mat3
+from .j3d import mat3_json
 
 ROLE_PROP = "bmd_node_role"
 ALPHA_REF_PROP = "bmd_alpha_compare_ref"
@@ -66,6 +68,12 @@ PANEL_SYNC_BLEND = 1
 PANEL_SYNC_ALPHA = 2
 PANEL_SYNC_DEPTH = 4
 PANEL_SYNC_DITHER = 8
+PANEL_SYNC_FOG = 16
+PANEL_SYNC_INDIRECT = 32
+# The Tex Coord editor used to be an EnumProperty; scenes saved with that
+# build store nothing for the new StringProperty, so they need one resync.
+PANEL_SYNC_INDIRECT_TEXCOORD = 64
+PANEL_SYNC_NBT = 128
 WRAP_EXT = {0: "EXTEND", 1: "REPEAT", 2: "MIRROR"}
 
 _SUPPRESS = 0
@@ -239,6 +247,9 @@ def _is_tev_texture(node):
     the UV input of another texture; they belong in that branch, not in the
     column that is reserved for the stage's own texture.
     """
+    if (node.get(ANIM_PROP) == "indirect"
+            or node.get("bmd_indirect_map_source")):
+        return False
     for socket in node.outputs:
         for link in socket.links:
             target = link.to_node
@@ -367,13 +378,29 @@ def _place_layer(layer, targets, heights, gap, stage_nodes):
         previous = node
 
 
+def _recovery_texture(tree, slot):
+    """Image Texture a conversion group belongs to (slot or indirect copy)."""
+    texture = tree.nodes.get(f"bmd_tex{slot}")
+    if texture is not None:
+        return texture
+    try:
+        index = int(slot)
+    except (TypeError, ValueError):
+        return None
+    if index < 1000:
+        return None
+    # Dedicated indirect-map copies use a virtual slot (1000 + slot*16 + tc).
+    map_slot, texcoord = divmod(index - 1000, 16)
+    return tree.nodes.get(f"bmd_tex{map_slot}_indirect_{texcoord}")
+
+
 def _place_texture_recovery(nodes, tree):
     """Put "Texture to TEV" on the row of the texture it converts."""
     for node in nodes:
         if not node.name.startswith("bmd_texcol"):
             continue
         slot = node.name[len("bmd_texcol"):]
-        texture = tree.nodes.get(f"bmd_tex{slot}")
+        texture = _recovery_texture(tree, slot)
         if texture is not None:
             node.location.y = texture.location.y
             node.location.x = texture.location.x + TEXCOL_OFFSET
@@ -2852,7 +2879,7 @@ def _used_stages(data):
 SHADER_DEFAULTS_PROP = "bmd_param_defaults"
 SHADER_DEFAULT_KEYS = ("matColor", "tevColor", "kColor", "texMtx",
                        "postTexMtx", "alphaComp", "cull", "blend",
-                       "flags", "zMode", "zCompLoc", "dither")
+                       "flags", "zMode", "zCompLoc", "dither", "fog")
 _SHADER_SYNCING = False
 _SHADER_SYNC_PENDING = set()
 
@@ -2902,7 +2929,7 @@ def _shader_param_assign(params, path, values):
             pass
         if attr == "rotation":
             group.rotation = float(values[0])
-        elif attr in {"projection", "effect"}:
+        elif attr in {"projection", "effect", "source_kind", "uv_channel"}:
             setattr(group, attr, str(values[0]))
         elif attr == "maya":
             group.maya = bool(values[0])
@@ -2940,6 +2967,18 @@ def _shader_parameter_updates(material):
         matrix = list(entry.get("matrix") or _IDENTITY_TEXMTX["matrix"])
         matrix += [0.0] * (16 - len(matrix))
         updates[f"tex{index}.matrix"] = tuple(float(v) for v in matrix[:16])
+        info = _matrix_generator_info(data, index)
+        if info is None:
+            kind, uv = "UV", 0
+        else:
+            source = info.get("source")
+            if source in (0, 1, 2, 3):
+                kind = ("POS", "NORMAL", "BINORMAL", "TANGENT")[int(source)]
+            else:
+                kind = "UV"
+            uv = int(info.get("uv_index") or 0)
+        updates[f"tex{index}.source_kind"] = (kind,)
+        updates[f"tex{index}.uv_channel"] = (str(uv),)
     return params, updates
 
 
@@ -2949,6 +2988,11 @@ def _shader_parameter_differs(params, updates):
         if len(current) != len(values):
             return True
         if prop.endswith(".projection") or prop.endswith(".effect"):
+            if str(current[0]) != str(values[0]):
+                return True
+            continue
+        if (prop.endswith(".source_kind")
+                or prop.endswith(".uv_channel")):
             if str(current[0]) != str(values[0]):
                 return True
             continue
@@ -3082,9 +3126,35 @@ def capture_shader_defaults(material):
         return False
     if material.get(SHADER_DEFAULTS_PROP):
         material.pop(SHADER_DEFAULTS_PROP, None)
-    _shader_defaults(material, data)
+    defaults = _shader_defaults(material, data)
+    # Indirect has its own reset UI and is not part of the general panel
+    # migration; capture it only when the material itself is created/imported.
+    defaults["indirect"] = copy.deepcopy(data.get("indirect"))
+    try:
+        material[SHADER_DEFAULTS_PROP] = json.dumps(
+            defaults, separators=(",", ":"))
+    except Exception:
+        pass
     sync_shader_parameters(material, force=True)
     return True
+
+
+def ensure_indirect_defaults(material):
+    """Add the imported indirect block to snapshots saved before it existed."""
+    defaults = _stored_shader_defaults(material)
+    if defaults is None or "indirect" in defaults:
+        return
+    data = material_data(material)
+    if data is None:
+        return
+    recovered = _recover_indirect_from_source(material)
+    defaults["indirect"] = (recovered if recovered is not None
+                            else data.get("indirect"))
+    try:
+        material[SHADER_DEFAULTS_PROP] = json.dumps(
+            defaults, separators=(",", ":"))
+    except Exception:
+        pass
 
 
 def _shader_color_values(data, kind, index):
@@ -3214,6 +3284,122 @@ def _shader_matrix_entry(data, index):
     entries = data.get(table) or []
     entry = entries[slot] if 0 <= slot < len(entries) else None
     return entry if isinstance(entry, dict) else None
+
+
+def _matrix_generator_info(data, index):
+    """Texcoord generator that references texture matrix *index*, if any."""
+    table, slot = _shader_matrix_table(index)
+    if table is None:
+        return None
+    want_post = table == "postTexMtx"
+    coords = (data or {}).get("texCoord") or []
+    for texcoord in range(min(8, len(coords))):
+        if not coords[texcoord]:
+            continue
+        info = _texgen_info(data, texcoord)
+        if (info.get("matrix_index") == slot
+                and bool(info.get("matrix_post")) == want_post):
+            return info
+    return None
+
+
+_MATRIX_SOURCE_VALUES = {"POS": 0, "NORMAL": 1, "BINORMAL": 2, "TANGENT": 3}
+
+
+def write_matrix_generator_source(material, index, kind, uv):
+    """Change the texcoord generators that use matrix *index*."""
+    data = material_data(material)
+    if data is None:
+        return False
+    table, slot = _shader_matrix_table(index)
+    if table is None:
+        return False
+    want_post = table == "postTexMtx"
+    if kind == "UV":
+        try:
+            uv = max(0, min(7, int(uv)))
+        except (TypeError, ValueError):
+            uv = 0
+        source = 4 + uv
+    else:
+        source = _MATRIX_SOURCE_VALUES.get(str(kind))
+        if source is None:
+            return False
+    coords = data.get("texCoord") or []
+    changed = False
+    for texcoord in range(min(8, len(coords))):
+        entry = coords[texcoord]
+        if not entry or len(entry) < 3:
+            continue
+        info = _texgen_info(data, texcoord)
+        if (info.get("matrix_index") != slot
+                or bool(info.get("matrix_post")) != want_post):
+            continue
+        if int(entry[1]) != source:
+            entry[1] = source
+            changed = True
+    if not changed:
+        return False
+    _write_shader_data(material, data)
+    sync_shader_parameters(material, force=True)
+    if not refresh_material_preview(material):
+        update_indirect_preview(material)
+    return True
+
+
+def add_matrix_generator(material):
+    """Add a texcoord generator and the identity matrix it references.
+
+    Returns the new texture-matrix index, or -1 when MAT3 has no free slot.
+    """
+    data = material_data(material)
+    if data is None:
+        return -1
+    coords = list(data.get("texCoord") or [])
+    data["texCoord"] = coords
+    while len(coords) < 8:
+        coords.append(None)
+    texcoord = next((index for index in range(8) if not coords[index]), None)
+    if texcoord is None:
+        return -1
+    used = set()
+    for index in range(8):
+        if not coords[index]:
+            continue
+        info = _texgen_info(data, index)
+        slot = info.get("matrix_index")
+        if slot is None:
+            continue
+        used.add(int(slot)
+                 + (bc.BTK_NORMAL_MATRIX_COUNT
+                    if info.get("matrix_post") else 0))
+    matrix_index = next(
+        (index for index in range(bc.BTK_NORMAL_MATRIX_COUNT)
+         if index not in used), None)
+    if matrix_index is None:
+        matrix_index = next(
+            (bc.BTK_NORMAL_MATRIX_COUNT + index
+             for index in range(bc.BTK_POST_MATRIX_COUNT)
+             if bc.BTK_NORMAL_MATRIX_COUNT + index not in used), None)
+    if matrix_index is None:
+        return -1
+    table, slot = _shader_matrix_table(matrix_index)
+    entries = data.get(table)
+    if not isinstance(entries, list):
+        entries = []
+        data[table] = entries
+    while len(entries) <= slot:
+        entries.append(None)
+    if not isinstance(entries[slot], dict):
+        entries[slot] = copy.deepcopy(_IDENTITY_TEXMTX)
+    source = (64 if table == "postTexMtx" else 30) + 3 * slot
+    coords[texcoord] = [1, 4, source, 0xFF]
+    data["texGenCount"] = sum(1 for entry in coords[:8] if entry)
+    _write_shader_data(material, data)
+    sync_shader_parameters(material, force=True)
+    if not refresh_material_preview(material):
+        update_indirect_preview(material)
+    return matrix_index
 
 
 def get_shader_matrix(material, index):
@@ -3496,7 +3682,8 @@ def _update_shader_parameter_nodes(material, kind, index, data):
         want_post = bc.btk_is_post(index)
         want_slot = bc.btk_matrix_slot(index)
         for node in tree.nodes:
-            if node.get(ANIM_PROP) != ANIM_BTK:
+            role = node.get(ANIM_PROP)
+            if role not in (ANIM_BTK, "indirect"):
                 continue
             try:
                 if bool(int(node.get("bmd_btk_post", 0) or 0)) != want_post:
@@ -3506,8 +3693,17 @@ def _update_shader_parameter_nodes(material, kind, index, data):
                 continue
             if node_index != want_slot:
                 continue
-            slot = int(node.get("bmd_btk_slot", -1))
-            info = _slot_info(data, slot, index)
+            try:
+                slot = int(node.get("bmd_btk_slot", -1))
+            except (TypeError, ValueError):
+                continue
+            if slot >= 1000:
+                # Dedicated indirect map texture: the tag stores the virtual
+                # slot (1000 + map_slot*16 + texcoord).
+                _map_slot, texcoord = divmod(slot - 1000, 16)
+                info = _texgen_info(data, texcoord)
+            else:
+                info = _slot_info(data, slot, index)
             if info is None:
                 continue
             if node.type == "MAPPING":
@@ -3515,10 +3711,25 @@ def _update_shader_parameter_nodes(material, kind, index, data):
                 if values is not None:
                     _set_mapping_values(node, values)
             else:
-                # Texgen: the matrix lives inside the group.  Rewrite only the
-                # row-value nodes; never the group structure or the material.
-                final = _texgen_matrix(info.get("matrix"))
-                _update_texgen_group(node.node_tree, final, info)
+                # Texgen: the matrix lives inside the group.  Ensuring the
+                # group rebuilds its internals only when the texgen signature
+                # (source/gen_type/view) changed, then refreshes the rows.
+                source = int(info.get("source", 0) or 0)
+                kind_name = _TEXGEN_KINDS.get(source, "Pos")
+                group = _new_texgen_group(
+                    material, slot, info, kind_name, info.get("matrix"))
+                if group is not None:
+                    if node.node_tree != group:
+                        node.node_tree = group
+                    node.label = (f"{kind_name} texGen {_matrix_label(info)}")
+                    _tag_btk(node, slot, info)
+                    if role == "indirect":
+                        # Keep the indirect branch ownership used by the
+                        # preview cleanup and node pruning.
+                        node[ANIM_PROP] = "indirect"
+                else:
+                    final = _texgen_matrix(info.get("matrix"))
+                    _update_texgen_group(node.node_tree, final, info)
         # UV slots have an external Mapping.  Identity matrices have none;
         # editing one to a non-identity value creates it in place.
         for slot, info in _matrix_slots(data, index):
@@ -3792,15 +4003,31 @@ def shader_color_parameters(material):
 
 
 def _matrix_usage(data, index):
-    """Usage labels of one texMtx, e.g. ``UV`` or ``Normal texGen``."""
+    """Type of a texMtx from its texcoord generators: ``UV0`` etc.
+
+    Usage here means "what the generator transforms", not whether a TEV stage
+    currently reads it, so an idle matrix still shows its type.
+    """
+    table, slot = _shader_matrix_table(index)
+    if table is None:
+        return set()
+    want_post = table == "postTexMtx"
     usages = set()
-    for _slot, info in _matrix_slots(data, index):
+    coords = (data or {}).get("texCoord") or []
+    for texcoord in range(min(8, len(coords))):
+        if not coords[texcoord]:
+            continue
+        info = _texgen_info(data, texcoord)
+        if info.get("matrix_index") != slot:
+            continue
+        if bool(info.get("matrix_post")) != want_post:
+            continue
         source = info.get("source")
         if source in (0, 1, 2, 3):
             kind = _TEXGEN_KINDS.get(source, "Pos")
             usages.add(f"{kind} texGen")
         else:
-            usages.add("UV")
+            usages.add(f"UV{int(info.get('uv_index') or 0)}")
     return usages
 
 
@@ -3838,6 +4065,201 @@ def shader_matrix_parameters(material):
     for index in sorted(used_matrices):
         rows.append((index, texture_matrix_label(data, index)))
     return rows
+
+
+def generator_matrix_parameters(material):
+    """Texture matrices referenced by existing MAT3 texcoord generators.
+
+    Unlike :func:`shader_matrix_parameters` this ignores TEV usage, so a
+    generator keeps its matrix row even while no stage currently reads it.
+    """
+    if not has_tev_graph(material):
+        return []
+    data = material_data(material)
+    if not data:
+        return []
+    coords = data.get("texCoord") or []
+    rows = {}
+    for texcoord in range(min(8, len(coords))):
+        if not coords[texcoord]:
+            continue
+        info = _texgen_info(data, texcoord)
+        slot = info.get("matrix_index")
+        if slot is None:
+            continue
+        index = int(slot)
+        if info.get("matrix_post"):
+            index += bc.BTK_NORMAL_MATRIX_COUNT
+        rows.setdefault(index, None)
+    return [(index, texture_matrix_label(data, index))
+            for index in sorted(rows)]
+
+
+def _texture_generator_source(data, slot):
+    """Source value (UV0..UV7 / Pos..Tangent) of a texture slot's texcoord."""
+    orders = (data or {}).get("tevOrder") or []
+    for stage_index, _stage in _used_stages(data or {}):
+        if (stage_index < len(orders) and orders[stage_index]
+                and int(orders[stage_index][1]) == int(slot)):
+            info = _texgen_info(data, int(orders[stage_index][0]))
+            source = info.get("source")
+            if source is not None:
+                return int(source)
+    return 4
+
+
+def texture_matrix_index(material, slot):
+    """Texture matrix currently used by a material texture slot, if any."""
+    data = material_data(material)
+    if not data:
+        return None
+    orders = data.get("tevOrder") or []
+    for stage_index, _stage in _used_stages(data):
+        if (stage_index < len(orders) and orders[stage_index]
+                and int(orders[stage_index][1]) == int(slot)):
+            info = _texgen_info(data, int(orders[stage_index][0]))
+            index = info.get("matrix_index")
+            if index is None:
+                return None
+            index = int(index)
+            if info.get("matrix_post"):
+                index += bc.BTK_NORMAL_MATRIX_COUNT
+            return index
+    return None
+
+
+def set_texture_matrix(material, slot, matrix_index):
+    """Make a texture slot read the selected texture matrix.
+
+    ``matrix_index=None`` selects ``None``: an identity texture matrix, so the
+    texture keeps its UV channel but no matrix transform is applied.
+    """
+    data = material_data(material)
+    if data is None:
+        return False
+    identity = matrix_index is None
+    if identity:
+        matrix_slot = None
+        want_post = False
+        source_value = 60                      # GX_IDENTITY
+    else:
+        table, matrix_slot = _shader_matrix_table(matrix_index)
+        if table is None:
+            return False
+        want_post = table == "postTexMtx"
+        source_value = (64 if want_post else 30) + 3 * matrix_slot
+    orders = data.get("tevOrder") or []
+    stages = [stage_index for stage_index, _stage in _used_stages(data)
+              if (stage_index < len(orders) and orders[stage_index]
+                  and int(orders[stage_index][1]) == int(slot))]
+    if not stages:
+        return False
+    coords = [entry for entry in (data.get("texCoord") or [])]
+    while len(coords) < 8:
+        coords.append(None)
+    source = _texture_generator_source(data, slot)
+    candidates = []
+    for texcoord in range(8):
+        entry = coords[texcoord]
+        if not entry or len(entry) < 3:
+            continue
+        if identity:
+            if int(entry[2]) not in (60, 125):
+                continue
+        else:
+            info = _texgen_info(data, texcoord)
+            if (info.get("matrix_index") != matrix_slot
+                    or bool(info.get("matrix_post")) != want_post):
+                continue
+        candidates.append(texcoord)
+    chosen = next(
+        (texcoord for texcoord in candidates
+         if int(coords[texcoord][1]) == source), None)
+    if chosen is None and candidates:
+        # Reuse the matrix's generator even when it reads another UV channel:
+        # creating a second generator for the same matrix duplicates the Tex
+        # Coord entry.
+        chosen = candidates[0]
+    created = False
+    if chosen is None:
+        chosen = next((index for index in range(8) if not coords[index]), None)
+        if chosen is None:
+            return False
+        coords[chosen] = [1, source, source_value, 0xFF]
+        created = True
+    changed = created
+    for stage_index in stages:
+        if int(orders[stage_index][0]) != chosen:
+            orders[stage_index][0] = chosen
+            changed = True
+    if not changed:
+        return True
+    data["texCoord"] = coords
+    data["texGenCount"] = sum(1 for entry in coords[:8] if entry)
+    _write_shader_data(material, data)
+    sync_shader_parameters(material, force=True)
+    if not refresh_material_preview(material):
+        update_indirect_preview(material)
+    return True
+
+
+def _matrix_generators(data, matrix_index):
+    table, matrix_slot = _shader_matrix_table(matrix_index)
+    if table is None:
+        return []
+    want_post = table == "postTexMtx"
+    coords = (data or {}).get("texCoord") or []
+    found = []
+    for texcoord in range(min(8, len(coords))):
+        if not coords[texcoord]:
+            continue
+        info = _texgen_info(data, texcoord)
+        if (info.get("matrix_index") == matrix_slot
+                and bool(info.get("matrix_post")) == want_post):
+            found.append(texcoord)
+    return found
+
+
+def matrix_generator_is_used(material, matrix_index):
+    """True when the matrix belongs to a generator read by a stage."""
+    data = material_data(material)
+    if data is None:
+        return False
+    generators = _matrix_generators(data, matrix_index)
+    if not generators:
+        return False
+    active = {index for index, _stage in _used_stages(data)}
+    orders = data.get("tevOrder") or []
+    used = set()
+    for stage_index in active:
+        if stage_index < len(orders) and orders[stage_index]:
+            used.add(int(orders[stage_index][0]))
+    for stage in _indirect_stages(data):
+        if int(stage.get("tev_stage", -1)) in active:
+            used.add(int(stage.get("texcoord")))
+    return any(texcoord in used for texcoord in generators)
+
+
+def remove_matrix_generator(material, matrix_index):
+    """Remove the texcoord generators of one matrix (only when unused)."""
+    data = material_data(material)
+    if data is None:
+        return False
+    generators = _matrix_generators(data, matrix_index)
+    if not generators or matrix_generator_is_used(material, matrix_index):
+        return False
+    coords = [entry for entry in (data.get("texCoord") or [])]
+    while len(coords) < 8:
+        coords.append(None)
+    for texcoord in generators:
+        coords[texcoord] = None
+    data["texCoord"] = coords
+    data["texGenCount"] = sum(1 for entry in coords[:8] if entry)
+    _write_shader_data(material, data)
+    sync_shader_parameters(material, force=True)
+    if not refresh_material_preview(material):
+        update_indirect_preview(material)
+    return True
 
 
 def _blend_props(material):
@@ -4082,6 +4504,776 @@ def reset_dither(material):
     return True
 
 
+def _normalized_nbt(data):
+    """NBT scale as ``(enable, (x, y, z))`` with MAT3 defaults."""
+    raw = data.get("nbtScale") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        raw = {}
+    try:
+        enable = bool(int(raw.get("enable", 0) or 0))
+    except (TypeError, ValueError):
+        enable = False
+    scale = list(raw.get("scale") or [1.0, 1.0, 1.0])[:3]
+    scale += [1.0] * (3 - len(scale))
+    try:
+        scale = tuple(float(value) for value in scale)
+    except (TypeError, ValueError):
+        scale = (1.0, 1.0, 1.0)
+    return enable, scale
+
+
+def _nbt_props(material):
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return None
+    return bool(bmd.nbt_enable), tuple(float(v) for v in bmd.nbt_scale)
+
+
+def _set_nbt_props(material, value):
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return
+    enable, scale = value
+    begin_sync()
+    try:
+        bmd.nbt_enable = bool(enable)
+        bmd.nbt_scale = tuple(float(v) for v in scale)
+    finally:
+        end_sync()
+
+
+def sync_nbt_properties(material, data=None):
+    """Populate the NBT Scale fields from MAT3 ``nbtScale``."""
+    value = _normalized_nbt(_property_data(material, data))
+    _set_nbt_props(material, value)
+    _mark_panel_synced(material, PANEL_SYNC_NBT)
+
+
+def write_nbt_props(material):
+    """Write the NBT Scale fields back into MAT3 ``nbtScale``."""
+    if sync_suppressed():
+        return False
+    data = material_data(material)
+    value = _nbt_props(material)
+    if data is None or value is None:
+        return False
+    _shader_defaults(material, data)
+    data["nbtScale"] = {
+        "enable": 1 if value[0] else 0,
+        "scale": [float(v) for v in value[1]],
+    }
+    _write_shader_data(material, data)
+    _mark_panel_synced(material, PANEL_SYNC_NBT)
+    return True
+
+
+def _default_nbt(material):
+    return _normalized_nbt({"nbtScale": _material_defaults(material).get("nbtScale")})
+
+
+def reset_nbt(material):
+    """Reset NBT Scale to the imported MAT3 values."""
+    _set_nbt_props(material, _default_nbt(material))
+    write_nbt_props(material)
+    return True
+
+
+def _normalized_fog(data):
+    """Full fog dictionary with the MAT3 defaults filled in."""
+    base = mat3.default_fog()
+    fog = data.get("fog") if isinstance(data, dict) else None
+    if not isinstance(fog, dict):
+        fog = {}
+
+    def integer(key, low, high):
+        try:
+            value = int(fog.get(key, base.get(key, 0)))
+        except (TypeError, ValueError):
+            value = int(base.get(key, 0))
+        return max(low, min(high, value))
+
+    def number(key):
+        try:
+            return float(fog.get(key, base.get(key, 0.0)))
+        except (TypeError, ValueError):
+            return float(base.get(key, 0.0))
+
+    color = list(fog.get("color") or base["color"])[:4]
+    color += [255] * (4 - len(color))
+    color = [max(0, min(255, int(round(value)))) for value in color]
+    adjust = list(fog.get("adjTable") or base["adjTable"])[:10]
+    adjust += [0] * (10 - len(adjust))
+    adjust = [max(0, min(65535, int(round(value)))) for value in adjust]
+    return {
+        "type": integer("type", 0, 7),
+        "enable": 1 if fog.get("enable", base["enable"]) else 0,
+        "center": integer("center", 0, 65535),
+        "startZ": number("startZ"),
+        "endZ": number("endZ"),
+        "nearZ": number("nearZ"),
+        "farZ": number("farZ"),
+        "color": color,
+        "adjTable": adjust,
+    }
+
+
+def _fog_props(material):
+    """Raw fog values currently shown by the panel."""
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return None
+    try:
+        color = [max(0.0, min(1.0, float(value))) for value in bmd.fog_color][:4]
+        color += [1.0] * (4 - len(color))
+        adjust = [max(0.0, min(256.0, float(value)))
+                  for value in bmd.fog_adjust][:10]
+        adjust += [0.0] * (10 - len(adjust))
+        return {
+            "type": max(0, min(7, int(bmd.fog_type))),
+            "enable": 1 if bmd.fog_enable else 0,
+            "center": max(0, min(65535, int(bmd.fog_center))),
+            "startZ": float(bmd.fog_start_z),
+            "endZ": float(bmd.fog_end_z),
+            "nearZ": float(bmd.fog_near_z),
+            "farZ": float(bmd.fog_far_z),
+            "color": [int(round(value * 255.0)) for value in color],
+            "adjTable": [int(round(value * 256.0)) for value in adjust],
+        }
+    except (TypeError, ValueError):
+        return None
+
+
+def _set_fog_props(material, fog):
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return
+    fog = _normalized_fog({"fog": fog})
+    begin_sync()
+    try:
+        bmd.fog_type = str(fog["type"])
+        bmd.fog_enable = bool(fog["enable"])
+        bmd.fog_center = fog["center"]
+        bmd.fog_start_z = fog["startZ"]
+        bmd.fog_end_z = fog["endZ"]
+        bmd.fog_near_z = fog["nearZ"]
+        bmd.fog_far_z = fog["farZ"]
+        bmd.fog_color = tuple(value / 255.0 for value in fog["color"])
+        bmd.fog_adjust = tuple(value / 256.0 for value in fog["adjTable"])
+    finally:
+        end_sync()
+
+
+def sync_fog_properties(material, data=None):
+    """Populate the Fog fields from MAT3 ``fog``."""
+    data = _property_data(material, data)
+    _set_fog_props(material, _normalized_fog(data))
+    _mark_panel_synced(material, PANEL_SYNC_FOG)
+
+
+def write_fog_props(material):
+    """Write the Fog panel values back into MAT3 ``fog``."""
+    if sync_suppressed():
+        return False
+    data = material_data(material)
+    fog = _fog_props(material)
+    if data is None or fog is None:
+        return False
+    _shader_defaults(material, data)
+    data["fog"] = fog
+    _write_shader_data(material, data)
+    _mark_panel_synced(material, PANEL_SYNC_FOG)
+    return True
+
+
+def _default_fog(material):
+    return _normalized_fog({"fog": _material_defaults(material).get("fog")})
+
+
+def _fog_equal(left, right):
+    for key in ("type", "enable", "center", "color", "adjTable"):
+        if left.get(key) != right.get(key):
+            return False
+    for key in ("startZ", "endZ", "nearZ", "farZ"):
+        if abs(float(left.get(key, 0.0)) - float(right.get(key, 0.0))) > 1e-6:
+            return False
+    return True
+
+
+def reset_fog(material):
+    """Reset Fog to the imported MAT3 values."""
+    _set_fog_props(material, _default_fog(material))
+    write_fog_props(material)
+    return True
+
+
+def _indirect_info(data):
+    """Structured indirect block from MAT3 data, with defaults filled in."""
+    raw = data.get("indirect") if isinstance(data, dict) else None
+    block = None
+    if raw:
+        try:
+            block = bytes.fromhex(raw)
+        except (TypeError, ValueError):
+            block = None
+    if block is None:
+        block = mat3.default_indirect()
+    try:
+        return mat3_json._indirect_out(block)
+    except Exception:
+        return mat3_json._indirect_out(mat3.default_indirect())
+
+
+def _ensure_indirect_collections(material):
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return None
+    for collection, count in ((bmd.indirect_stages, 4),
+                              (bmd.indirect_matrices, 3),
+                              (bmd.indirect_tevs, 16)):
+        while len(collection) < count:
+            collection.add()
+        while len(collection) > count:
+            collection.remove(len(collection) - 1)
+    return bmd
+
+
+def _set_indirect_props(material, info):
+    bmd = _ensure_indirect_collections(material)
+    if bmd is None:
+        return
+    orders = list(info.get("TevOrders") or [])
+    matrices = list(info.get("Matrices") or [])
+    scales = list(info.get("Scales") or [])
+    stages = list(info.get("TevStages") or [])
+    begin_sync()
+    try:
+        bmd.indirect_use = bool(info.get("HasLookup"))
+        bmd.indirect_stage_count = max(
+            0, min(4, int(info.get("IndTexStageNum", 0) or 0)))
+        for index in range(4):
+            item = bmd.indirect_stages[index]
+            order = orders[index] if index < len(orders) else {}
+            scale = scales[index] if index < len(scales) else {}
+            texcoord = max(0, min(255, int(
+                (order or {}).get("TexCoord", 0xFF))))
+            texmap = max(0, min(255, int(
+                (order or {}).get("TexMap", 0xFF))))
+            item.tex_coord = str(texcoord) if texcoord < 8 else "255"
+            item.tex_map = str(texmap) if texmap < 8 else "255"
+            item.scale_s = str(max(0, min(8, int(
+                (scale or {}).get("ScaleS", 0)))))
+            item.scale_t = str(max(0, min(8, int(
+                (scale or {}).get("ScaleT", 0)))))
+        for index in range(3):
+            item = bmd.indirect_matrices[index]
+            matrix = matrices[index] if index < len(matrices) else {}
+            rows = list((matrix or {}).get("Matrix") or [])
+            flat = []
+            for row in range(2):
+                values = list(rows[row]) if row < len(rows) else []
+                values = [float(value) for value in values][:3]
+                values += [0.0] * (3 - len(values))
+                flat.extend(values)
+            item.matrix = tuple(flat)
+            exponent = max(-16, min(
+                15, int((matrix or {}).get("Exponent", 0) or 0)))
+            item.exponent = exponent
+            item.matrix_scale = str(exponent)
+            item.matrix_preset = indirect_matrix_preset(flat)
+        for index in range(16):
+            item = bmd.indirect_tevs[index]
+            stage = stages[index] if index < len(stages) else {}
+            stage = stage or {}
+            item.indirect_stage = str(max(0, min(3, int(
+                stage.get("TevStage", 0) or 0))))
+            item.format = str(max(0, min(3, int(
+                stage.get("IndTexFormat", 0) or 0))))
+            item.bias = str(max(0, min(7, int(
+                stage.get("IndTexBiasSel", 0) or 0))))
+            matrix_id = max(0, min(3, int(
+                stage.get("IndTexMtxId", 0) or 0)))
+            item.enabled = 1 <= matrix_id <= 3
+            item.matrix_id = str(matrix_id)
+            item.matrix_choice = str(matrix_id if matrix_id else 1)
+            item.wrap_s = str(max(0, min(6, int(
+                stage.get("IndTexWrapS", 0) or 0))))
+            item.wrap_t = str(max(0, min(6, int(
+                stage.get("IndTexWrapT", 0) or 0))))
+            item.add_prev = bool(stage.get("AddPrev"))
+            item.utc_lod = bool(stage.get("UtcLod"))
+            item.alpha_sel = str(max(0, min(3, int(
+                stage.get("AlphaSel", 0) or 0))))
+    finally:
+        end_sync()
+
+
+def _collect_indirect(material):
+    bmd = _ensure_indirect_collections(material)
+    if bmd is None:
+        return _indirect_info(None)
+    orders = []
+    scales = []
+    for item in bmd.indirect_stages[:4]:
+        orders.append({"TexCoord": int(item.tex_coord),
+                       "TexMap": int(item.tex_map)})
+
+        scales.append({"ScaleS": int(item.scale_s),
+                       "ScaleT": int(item.scale_t)})
+    matrices = []
+    for item in bmd.indirect_matrices[:3]:
+        values = [float(value) for value in item.matrix][:6]
+        values += [0.0] * (6 - len(values))
+        matrices.append({"Matrix": [values[0:3], values[3:6]],
+                         "Exponent": int(item.exponent)})
+    stages = []
+    for item in bmd.indirect_tevs[:16]:
+        stages.append({
+            "TevStage": int(item.indirect_stage),
+            "IndTexFormat": int(item.format),
+            "IndTexBiasSel": int(item.bias),
+            "IndTexMtxId": int(item.matrix_id) if item.enabled else 0,
+            "IndTexWrapS": int(item.wrap_s),
+            "IndTexWrapT": int(item.wrap_t),
+            "AddPrev": bool(item.add_prev),
+            "UtcLod": bool(item.utc_lod),
+            "AlphaSel": int(item.alpha_sel),
+        })
+    return {
+        "HasLookup": bool(bmd.indirect_use),
+        "IndTexStageNum": int(bmd.indirect_stage_count),
+        "TevOrders": orders,
+        "Matrices": matrices,
+        "Scales": scales,
+        "TevStages": stages,
+    }
+
+
+def _indirect_valid(info):
+    """True when active indirect values are inside the GX index ranges."""
+    try:
+        count = int(info.get("IndTexStageNum", 0) or 0)
+        if not 0 <= count <= 4:
+            return False
+        orders = list(info.get("TevOrders") or [])
+        scales = list(info.get("Scales") or [])
+        for slot in range(4):
+            order = orders[slot] if slot < len(orders) else {}
+            scale = scales[slot] if slot < len(scales) else {}
+            if slot < count:
+                coord = int((order or {}).get("TexCoord", 255))
+                texmap = int((order or {}).get("TexMap", 255))
+                if not ((0 <= coord < 8 or coord == 255)
+                        and 0 <= texmap < 8):
+                    return False
+            if not 0 <= int((scale or {}).get("ScaleS", 0)) <= 8:
+                return False
+            if not 0 <= int((scale or {}).get("ScaleT", 0)) <= 8:
+                return False
+        for matrix in list(info.get("Matrices") or []):
+            exponent = int((matrix or {}).get("Exponent", 0) or 0)
+            if not -16 <= exponent <= 15:
+                return False
+        for stage in list(info.get("TevStages") or []):
+            stage = stage or {}
+            matrix_id = int(stage.get("IndTexMtxId", 0) or 0)
+            if not 0 <= matrix_id <= 3:
+                return False
+            if not matrix_id:
+                continue
+            slot = int(stage.get("TevStage", 0) or 0)
+            if not 0 <= slot < count:
+                return False
+            if not 0 <= int(stage.get("IndTexFormat", 0) or 0) <= 3:
+                return False
+            if not 0 <= int(stage.get("IndTexBiasSel", 0) or 0) <= 7:
+                return False
+            if not 0 <= int(stage.get("IndTexWrapS", 0) or 0) <= 6:
+                return False
+            if not 0 <= int(stage.get("IndTexWrapT", 0) or 0) <= 6:
+                return False
+            if not 0 <= int(stage.get("AlphaSel", 0) or 0) <= 3:
+                return False
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _recover_indirect_from_source(material):
+    """Restore corrupt indirect data from the model's BMD source file."""
+    owner = _material_owner(material)
+    source = str(owner.get("bmd_source", "")) if owner is not None else ""
+    if not source or not os.path.isfile(source):
+        return None
+    try:
+        from .j3d import model as j3dmodel
+        with open(source, "rb") as handle:
+            model = j3dmodel.parse(handle.read())
+    except Exception:
+        return None
+    name = str(material.get("bmd_name") or bc.strip_blender_suffix(material.name))
+    try:
+        index = model.material_names.index(name)
+    except ValueError:
+        return None
+    return model.materials[index].get("indirect")
+
+
+INDIRECT_TEXGEN_NAMES = {
+    0: "Position", 1: "Normal", 2: "Binormal", 3: "Tangent",
+}
+
+
+def indirect_texcoord_label(data, index):
+    """Human-readable texcoord generator name for the Indirect dropdowns."""
+    coords = (data or {}).get("texCoord") or []
+    try:
+        entry = coords[index]
+    except (IndexError, TypeError):
+        entry = None
+    if not entry:
+        return f"TexCoord {index} (unused)"
+    source = int(entry[1]) if len(entry) > 1 else 0
+    if 4 <= source <= 11:
+        return f"UV{source - 4}"
+    return INDIRECT_TEXGEN_NAMES.get(int(entry[0]), f"TexCoord {index}")
+
+
+def indirect_texcoord_items(material):
+    """Existing MAT3 texcoord generators, labelled like the Matrices tab.
+
+    Several generators may reference one matrix; the list shows that matrix
+    once so the Tex Coord menu has no duplicate entries.
+    """
+    data = material_data(material) or {}
+    coords = data.get("texCoord") or []
+    items = []
+    seen = set()
+    for index in range(min(8, len(coords))):
+        if not coords[index]:
+            continue
+        info = _texgen_info(data, index)
+        matrix_index = info.get("matrix_index")
+        if matrix_index is None:
+            # Identity generators are "None" in the texture picker and have
+            # no matrix row in Matrices, so keep both lists consistent.
+            continue
+        matrix_index = int(matrix_index)
+        if info.get("matrix_post"):
+            matrix_index += bc.BTK_NORMAL_MATRIX_COUNT
+        if matrix_index in seen:
+            continue
+        seen.add(matrix_index)
+        items.append((str(index), texture_matrix_label(data, matrix_index),
+                      f"Use MAT3 texcoord {index}"))
+    items.append(("255", "None", "No texcoord"))
+    return items
+
+
+def _indirect_material_texture_name(material, slot):
+    try:
+        owner = _material_preview_owner(material)
+        slots = bc.material_texture_slots(material, owner)
+        index = (slots[int(slot)]
+                 if 0 <= int(slot) < len(slots) else None)
+        if index is not None and owner is not None:
+            if 0 <= index < len(owner.bmd_texture_list):
+                texture = owner.bmd_texture_list[index]
+                name = (str(texture.name or "")
+                        or bc.texture_slot_key(texture))
+                if name:
+                    return name
+    except Exception:
+        pass
+    return ""
+
+
+def indirect_stage_items(material):
+    """Dropdown labels for the indirect stage slots."""
+    bmd = getattr(material, "bmd", None)
+    data = material_data(material) or {}
+    items = []
+    for index in range(4):
+        parts = [f"Stage {index + 1}"]
+        try:
+            stage = bmd.indirect_stages[index]
+        except (AttributeError, IndexError):
+            stage = None
+        if stage is not None:
+            try:
+                tex_map = int(stage.tex_map)
+            except (TypeError, ValueError):
+                tex_map = 255
+            if 0 <= tex_map < 8:
+                name = _indirect_material_texture_name(material, tex_map)
+                parts.append(name or f"Slot {tex_map}")
+            try:
+                tex_coord = int(stage.tex_coord)
+            except (TypeError, ValueError):
+                tex_coord = 255
+            if tex_coord < 8:
+                parts.append(indirect_texcoord_label(data, tex_coord))
+        items.append((str(index), " · ".join(parts),
+                      f"Indirect stage slot {index + 1}"))
+    return items
+
+
+def indirect_matrix_choice_items(material):
+    """Dropdown labels for the three indirect matrices."""
+    bmd = getattr(material, "bmd", None)
+    presets = {identifier: name for identifier, name, _description
+               in bc.INDIRECT_MATRIX_PRESET_ITEMS}
+    scales = {identifier: name for identifier, name, _description
+              in bc.INDIRECT_MATRIX_SCALE_ITEMS}
+    items = []
+    for index in range(3):
+        try:
+            item = bmd.indirect_matrices[index]
+        except (AttributeError, IndexError):
+            item = None
+        if item is None:
+            items.append((str(index + 1), f"Matrix {index + 1}",
+                          f"Indirect matrix {index + 1}"))
+            continue
+        preset = indirect_matrix_preset(item.matrix)
+        preset_name = presets.get(preset, "Custom")
+        scale_name = scales.get(
+            str(int(item.exponent)), f"{item.matrix_scale}x")
+        items.append((str(index + 1),
+                      f"Matrix {index + 1} · {preset_name} · {scale_name}",
+                      f"Indirect matrix {index + 1}"))
+    return items
+
+
+def indirect_default_info(material):
+    """Imported indirect block used by the Reset buttons."""
+    defaults = _stored_shader_defaults(material)
+    return _indirect_info(defaults if defaults is not None else None)
+
+
+INDIRECT_MATRIX_PRESETS = {
+    "IDENTITY": (1.0, 0.0, 0.0, 1.0),
+    "FLIP_S": (-1.0, 0.0, 0.0, 1.0),
+    "FLIP_T": (1.0, 0.0, 0.0, -1.0),
+    "ROTATE90": (0.0, -1.0, 1.0, 0.0),
+    "ROTATE180": (-1.0, 0.0, 0.0, -1.0),
+    "SWAP": (0.0, 1.0, 1.0, 0.0),
+}
+
+
+def indirect_matrix_preset(values):
+    """Preset identifier matching the matrix shape, or Custom.
+
+    The shape is scale-invariant so changing the matrix multiplier keeps the
+    preset selected.
+    """
+    try:
+        vals = [float(value) for value in values]
+    except (TypeError, ValueError):
+        return "CUSTOM"
+    if len(vals) < 6:
+        vals += [0.0] * (6 - len(vals))
+    if abs(vals[2]) > 1e-5 or abs(vals[5]) > 1e-5:
+        return "CUSTOM"
+    shape = vals[0], vals[1], vals[3], vals[4]
+    norm = max(abs(value) for value in shape)
+    if norm < 1e-9:
+        return "CUSTOM"
+    shape = tuple(value / norm for value in shape)
+    for name, target in INDIRECT_MATRIX_PRESETS.items():
+        if all(abs(a - b) <= 1e-4 for a, b in zip(shape, target)):
+            return name
+    return "CUSTOM"
+
+
+def _indirect_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _indirect_default_matrix(entry):
+    rows = list((entry or {}).get("Matrix") or [])
+    flat = []
+    for row in range(2):
+        values = list(rows[row]) if row < len(rows) else []
+        values = [float(value) for value in values][:3]
+        values += [0.0] * (3 - len(values))
+        flat.extend(values)
+    return flat
+
+
+def indirect_effect_is_default(material, tev, info=None):
+    tev = int(tev)
+    if info is None:
+        info = indirect_default_info(material)
+    entries = list(info.get("TevStages") or [])
+    if not (0 <= tev < len(entries)):
+        return True
+    stage = entries[tev] or {}
+    item = material.bmd.indirect_tevs[tev]
+    matrix_id = max(0, min(3, _indirect_int(
+        stage.get("IndTexMtxId"), 0)))
+    return (
+        bool(item.enabled) == (1 <= matrix_id <= 3)
+        and _indirect_int(item.matrix_id, 0) == matrix_id
+        and _indirect_int(item.indirect_stage, 0) == max(
+            0, min(3, _indirect_int(stage.get("TevStage"), 0)))
+        and _indirect_int(item.format, 0) == max(
+            0, min(3, _indirect_int(stage.get("IndTexFormat"), 0)))
+        and _indirect_int(item.bias, 0) == max(
+            0, min(7, _indirect_int(stage.get("IndTexBiasSel"), 0)))
+        and _indirect_int(item.wrap_s, 0) == max(
+            0, min(6, _indirect_int(stage.get("IndTexWrapS"), 0)))
+        and _indirect_int(item.wrap_t, 0) == max(
+            0, min(6, _indirect_int(stage.get("IndTexWrapT"), 0)))
+        and bool(item.add_prev) == bool(stage.get("AddPrev"))
+        and bool(item.utc_lod) == bool(stage.get("UtcLod"))
+        and _indirect_int(item.alpha_sel, 0) == max(
+            0, min(3, _indirect_int(stage.get("AlphaSel"), 0)))
+    )
+
+
+def indirect_stage_default_values(material, slot, info=None):
+    """(texcoord, texmap, scale_s, scale_t) as the import had them.
+
+    A stage that is in use must keep valid texcoord/texture values; when the
+    imported stage was unused (0xFF), the defaults fall back to slot 0 so a
+    reset cannot leave the stage in an invalid state.
+    """
+    slot = int(slot)
+    if info is None:
+        info = indirect_default_info(material)
+    orders = list(info.get("TevOrders") or [])
+    scales = list(info.get("Scales") or [])
+    order = (orders[slot] if 0 <= slot < len(orders) else {}) or {}
+    scale = (scales[slot] if 0 <= slot < len(scales) else {}) or {}
+    active_stages = [int(item.indirect_stage)
+                     for item in material.bmd.indirect_tevs if item.enabled]
+    required = max(active_stages) + 1 if active_stages else 0
+    texcoord = max(0, min(255, _indirect_int(
+        order.get("TexCoord"), 0xFF)))
+    texmap = max(0, min(255, _indirect_int(order.get("TexMap"), 0xFF)))
+    if slot < required:
+        # Every stage below the active count must stay valid.
+        if texcoord >= 8:
+            texcoord = 0
+        if texmap >= 8:
+            texmap = 0
+    return (
+        texcoord,
+        texmap,
+        max(0, min(8, _indirect_int(scale.get("ScaleS"), 0))),
+        max(0, min(8, _indirect_int(scale.get("ScaleT"), 0))),
+    )
+
+
+def indirect_stage_is_default(material, slot, info=None):
+    slot = int(slot)
+    item = material.bmd.indirect_stages[slot]
+    texcoord, texmap, scale_s, scale_t = indirect_stage_default_values(
+        material, slot, info)
+    return (
+        item.tex_coord == (str(texcoord) if texcoord < 8 else "255")
+        and item.tex_map == (str(texmap) if texmap < 8 else "255")
+        and _indirect_int(item.scale_s, 0) == scale_s
+        and _indirect_int(item.scale_t, 0) == scale_t
+    )
+
+
+def indirect_matrix_is_default(material, matrix, info=None):
+    matrix = int(matrix)
+    if info is None:
+        info = indirect_default_info(material)
+    entries = list(info.get("Matrices") or [])
+    entry = (entries[matrix - 1]
+             if 0 <= matrix - 1 < len(entries) else {}) or {}
+    item = material.bmd.indirect_matrices[matrix - 1]
+    expected = _indirect_default_matrix(entry)
+    current = [float(value) for value in item.matrix]
+    return (
+        _indirect_int(item.exponent, 0) == max(
+            -16, min(15, _indirect_int(entry.get("Exponent"), 0)))
+        and len(current) == 6
+        and all(abs(a - b) <= 1e-5 for a, b in zip(current, expected))
+    )
+
+
+def sync_indirect_properties(material, data=None):
+    """Populate the Indirect editor from MAT3 ``indirect``."""
+    data = _property_data(material, data)
+    if data and material_data(material) is None:
+        # Store the MAT3 data first: the Tex Coord enum lists the generators
+        # that exist in this material, and its item order must not change
+        # between filling the editor and the first redraw.
+        _write_shader_data(material, data)
+    info = _indirect_info(data)
+    if not _indirect_valid(info):
+        recovered = _recover_indirect_from_source(material)
+        if recovered:
+            stored = material_data(material)
+            if stored is not None:
+                stored["indirect"] = recovered
+                _write_shader_data(material, stored)
+                data = stored
+                info = _indirect_info(data)
+    _set_indirect_props(material, info)
+    _mark_panel_synced(material, PANEL_SYNC_INDIRECT)
+    _mark_panel_synced(material, PANEL_SYNC_INDIRECT_TEXCOORD)
+
+
+def write_indirect_props(material):
+    """Write the Indirect editor back into MAT3 ``indirect``."""
+    if sync_suppressed():
+        return False
+    data = material_data(material)
+    if data is None:
+        return False
+    bmd = _ensure_indirect_collections(material)
+    if bmd is None:
+        return False
+    active = [item for item in bmd.indirect_tevs if item.enabled]
+    begin_sync()
+    try:
+        # The editor no longer exposes Use Indirect / Stages: they follow the
+        # effects automatically.  One effect means at least one stage.
+        bmd.indirect_use = bool(active)
+        if active:
+            required = max(int(item.indirect_stage) for item in active) + 1
+            bmd.indirect_stage_count = max(1, min(4, required))
+            # Every stage below the active count needs a texture pair; the
+            # texcoord may stay at 0xFF ("None") so the stage no longer
+            # samples a generator and its matrix becomes unused.
+            for index in range(int(bmd.indirect_stage_count)):
+                stage = bmd.indirect_stages[index]
+                coord = int(stage.tex_coord)
+                if coord != 255 and not 0 <= coord < 8:
+                    stage.tex_coord = "0"
+                if not 0 <= int(stage.tex_map) < 8:
+                    stage.tex_map = "0"
+        else:
+            bmd.indirect_stage_count = 0
+    finally:
+        end_sync()
+    if active:
+        info = _collect_indirect(material)
+        if not _indirect_valid(info):
+            recovered = _recover_indirect_from_source(material)
+            if not recovered:
+                return False
+            info = _indirect_info({"indirect": recovered})
+            _set_indirect_props(material, info)
+        data["indirect"] = mat3_json._indirect_in(info).hex()
+    else:
+        # An enabled block without stages or TEV mappings is not a valid
+        # indirect setup; keep the MAT3 block disabled until it is configured.
+        data["indirect"] = None
+    _write_shader_data(material, data)
+    _mark_panel_synced(material, PANEL_SYNC_INDIRECT)
+    _mark_panel_synced(material, PANEL_SYNC_INDIRECT_TEXCOORD)
+    return True
+
+
 def _simple_rebuild_data(material, owner=None):
     """MAT3 subset needed to rebuild a material without stored shader data."""
     data = dict(_stored_simple_data(material) or {})
@@ -4207,6 +5399,8 @@ def apply_preset(material, mode):
     sync_alpha_compare_properties(material, data)
     sync_depth_properties(material, data)
     sync_dither_properties(material, data)
+    sync_fog_properties(material, data)
+    sync_indirect_properties(material, data)
     sync_shading(material)
     return True
 
@@ -4264,6 +5458,9 @@ def prepare_shader_export(material, data=None):
         data["zCompLoc"] = 1 if depth[3] else 0
     if bmd is not None:
         data["dither"] = 1 if bmd.dither else 0
+    fog = _fog_props(material)
+    if fog is not None:
+        data["fog"] = fog
     return data
 
 
@@ -4344,6 +5541,14 @@ def shader_group_is_default(material, kind):
         bmd = getattr(material, "bmd", None)
         return (bmd is not None
                 and bool(bmd.dither) == _default_dither(material))
+    if kind == "fog":
+        current = _fog_props(material)
+        return (current is not None
+                and _fog_equal(current, _default_fog(material)))
+    if kind == "nbt":
+        current = _nbt_props(material)
+        return (current is not None
+                and current == _default_nbt(material))
     return False
 
 
@@ -4358,6 +5563,10 @@ def reset_shader_parameter(material, kind, index):
         return reset_depth(material)
     if kind == "dither":
         return reset_dither(material)
+    if kind == "fog":
+        return reset_fog(material)
+    if kind == "nbt":
+        return reset_nbt(material)
     data = material_data(material)
     if data is None:
         return False
@@ -5679,6 +6888,10 @@ def _new_texgen_group(material, slot, info, kind, matrix):
         [("UV", "NodeSocketVector")])
     if rebuilt:
         _build_texgen_group_nodes(group, source, gen_type, view, final)
+        try:
+            group.update_tag()
+        except Exception:
+            pass
     _update_texgen_group(group, final)
     return group
 
@@ -6051,6 +7264,27 @@ def refresh_texture_recovery(material, slot=None):
                 if group is not None:
                     _drop_texture_recovery(tree, group, None)
                 continue
+            # Keep copied indirect-map textures on the same image/sampler as
+            # the material slot they mirror.
+            for map_node in list(tree.nodes):
+                if (map_node.type != "TEX_IMAGE"
+                        or map_node.get("bmd_indirect_map_slot") != index):
+                    continue
+                if map_node.image != texture.image:
+                    map_node.image = texture.image
+                try:
+                    map_node.extension = texture.extension
+                except Exception:
+                    pass
+                try:
+                    map_node.interpolation = texture.interpolation
+                except Exception:
+                    pass
+                sampler = node_sampler(texture)
+                if sampler:
+                    set_node_sampler(
+                        map_node, sampler["wrap_s"], sampler["wrap_t"],
+                        mag_filter=sampler.get("mag_filter", 1))
             image = _native_slot_image(keys, key_images, index)
             consumers = [link for link in texture.outputs["Color"].links
                          if link.to_node is not group]
@@ -7220,6 +8454,9 @@ def _migrate_material_defaults(material):
                 snapshot["zCompLoc"] = 1 if depth[3] else 0
             snapshot["dither"] = (1 if bmd is not None and bmd.dither else 0)
             snapshot["cull"] = _current_cull(material)
+            fog = _fog_props(material)
+            if fog is not None:
+                snapshot["fog"] = fog
             try:
                 material[SIMPLE_DATA_PROP] = json.dumps(
                     snapshot, separators=(",", ":"))
@@ -7230,6 +8467,7 @@ def _migrate_material_defaults(material):
                 sync_alpha_compare_properties(material, snapshot)
                 sync_depth_properties(material, snapshot)
                 sync_dither_properties(material, snapshot)
+                sync_fog_properties(material, snapshot)
         return True
     return False
 
@@ -7250,6 +8488,26 @@ def sync_material_property_groups():
                 sync_depth_properties(material)
             if not _panel_synced(material, PANEL_SYNC_DITHER):
                 sync_dither_properties(material)
+            if not _panel_synced(material, PANEL_SYNC_FOG):
+                sync_fog_properties(material)
+            if not _panel_synced(material, PANEL_SYNC_NBT):
+                sync_nbt_properties(material)
+            if (not _panel_synced(material, PANEL_SYNC_INDIRECT)
+                    or not _panel_synced(
+                        material, PANEL_SYNC_INDIRECT_TEXCOORD)):
+                # Scenes saved with the old Tex Coord EnumProperty (or before
+                # the Indirect tab existed) have no editor state; build it
+                # from MAT3 once.
+                sync_indirect_properties(material)
+                ensure_indirect_defaults(material)
+            else:
+                data = material_data(material)
+                if (data is not None
+                        and not _indirect_valid(_indirect_info(data))):
+                    sync_indirect_properties(material)
+                    ensure_indirect_defaults(material)
+                    if not refresh_material_preview(material):
+                        update_indirect_preview(material)
             _migrate_material_defaults(material)
             apply_material_dither(material)
         except Exception:
@@ -7341,6 +8599,9 @@ def _indirect_stages(data):
         return []
     if len(blob) < 0x138 or not blob[0]:
         return []
+    stage_count = max(0, min(4, int(blob[1])))
+    if not stage_count:
+        return []
     orders = [(blob[4 + 4 * i], blob[5 + 4 * i]) for i in range(4)]
     scales = [(blob[0x68 + 4 * i], blob[0x69 + 4 * i]) for i in range(4)]
     matrices = []
@@ -7355,7 +8616,7 @@ def _indirect_stages(data):
         if offset + 4 > len(blob):
             break
         slot, tex_format, bias, matrix = blob[offset:offset + 4]
-        if not 1 <= matrix <= 3 or slot >= 4:
+        if not 1 <= matrix <= 3 or slot >= stage_count:
             continue
         texcoord, texmap = orders[slot]
         if texcoord == 0xFF or texmap == 0xFF:
@@ -7370,75 +8631,364 @@ def _indirect_stages(data):
             "texmap": int(texmap),
             "scale_s": int(scales[slot][0]),
             "scale_t": int(scales[slot][1]),
+            "wrap_s": int(blob[offset + 4]),
+            "wrap_t": int(blob[offset + 5]),
+            "add_prev": bool(blob[offset + 6]),
+            "utc_lod": bool(blob[offset + 7]),
+            "alpha_sel": int(blob[offset + 8]),
             "ind_matrix": tuple(float(value) for value in values),
             "exponent": int(exponent),
         })
     return stages
 
 
-def _indirect_offset(tree, texture_node, slot, info, location):
-    """UV offset produced by one GX indirect texture lookup.
+_INDIRECT_CHAIN_TYPES = {"MATH", "VECT_MATH", "SEPARATE_COLOR", "COMBXYZ",
+                         "VALUE"}
+_INDIRECT_TEXGEN_KEY = "bmd_indirect_texgen_key"
+
+
+def _indirect_texgen_key(info, texcoord):
+    """Identity of the texgen chain already attached to a map texture."""
+    index = info.get("matrix_index")
+    return repr((
+        int(info.get("source", 0) or 0),
+        int(info.get("uv_index", 0) or 0),
+        info.get("gen_type"),
+        -1 if index is None else int(index),
+        bool(info.get("matrix_post")),
+        int(texcoord),
+    ))
+
+
+def _remove_indirect_stage_chain(tree, stage_id):
+    """Remove only the offset math chain belonging to one TEV stage."""
+    stage_id = int(stage_id)
+    prefix = f"bmd_it{stage_id}_"
+    roots = []
+    for node in tree.nodes:
+        if node.type != "COMBXYZ" or node.get(ANIM_PROP) != "indirect":
+            continue
+        try:
+            if int(node.get("bmd_indirect_stage", -1)) == stage_id:
+                roots.append(node.name)
+        except (TypeError, ValueError):
+            continue
+    removed = False
+    for name in roots:
+        root = tree.nodes.get(name)
+        if root is None:
+            continue
+        branch = {}
+        queue = [root]
+        while queue:
+            node = queue.pop()
+            marker = node.as_pointer()
+            if marker in branch:
+                continue
+            branch[marker] = node
+            for socket in node.inputs:
+                for link in socket.links:
+                    source = link.from_node
+                    if source.get(ANIM_PROP) != "indirect":
+                        continue
+                    try:
+                        if int(source.get("bmd_indirect_stage", -1)) != stage_id:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                    if source.type not in _INDIRECT_CHAIN_TYPES:
+                        continue
+                    queue.append(source)
+        for node in branch.values():
+            try:
+                tree.nodes.remove(node)
+            except (ReferenceError, RuntimeError):
+                pass
+        removed = True
+    # Drop leftovers that the walk no longer reaches (for example a row node
+    # detached by an older build).
+    leftovers = [node.name for node in tree.nodes
+                 if node.name.startswith(prefix)]
+    for name in leftovers:
+        node = tree.nodes.get(name)
+        if node is None:
+            continue
+        try:
+            tree.nodes.remove(node)
+        except (ReferenceError, RuntimeError):
+            continue
+        removed = True
+    return removed
+
+
+def _combine_indirect_offsets(tree, slot, offsets, location):
+    """Add the offsets of several TEV stages that share one texture slot.
+
+    The combination nodes keep stable names, so adding a stage only touches
+    the newly required Vector Math node instead of rebuilding the branch.
+    """
+    if len(offsets) == 1:
+        return offsets[0]
+    slot = int(slot)
+    accumulated = offsets[0]
+    for index, offset in enumerate(offsets[1:]):
+        name = (f"bmd_indirect_combine{slot}" if index == 0
+                else f"bmd_indirect_combine{slot}_{index}")
+        node = tree.nodes.get(name)
+        if node is None or node.type != "VECT_MATH" or node.operation != "ADD":
+            if node is not None:
+                tree.nodes.remove(node)
+            node = tree.nodes.new("ShaderNodeVectorMath")
+            node.operation = "ADD"
+            node.name = name
+        node.location = location
+        node[ANIM_PROP] = "indirect"
+        node["bmd_indirect_slot"] = slot
+        for socket, value in ((node.inputs[0], accumulated),
+                              (node.inputs[1], offset)):
+            current = (socket.links[0].from_socket
+                       if socket.is_linked else None)
+            if current == value:
+                continue
+            for link in list(socket.links):
+                tree.links.remove(link)
+            tree.links.new(value, socket)
+        accumulated = node.outputs["Vector"]
+    return accumulated
+
+
+def _texture_has_indirect_feed(node):
+    socket = node.inputs.get("Vector") if node is not None else None
+    if socket is None or not socket.is_linked:
+        return False
+    return socket.links[0].from_node.name.startswith("bmd_indirect_uv")
+
+
+def _attach_indirect_offset(material, node, slot, info, offset, unit_scale):
+    """Feed *offset* into a texture's UV add node, touching only the delta."""
+    tree = node.id_data
+    add = tree.nodes.get(f"bmd_indirect_uv{int(slot)}")
+    linked_to_add = (node.inputs["Vector"].is_linked
+                     and node.inputs["Vector"].links[0].from_node == add)
+    if (add is not None and add.type == "VECT_MATH" and add.operation == "ADD"
+            and add.inputs[0].is_linked and linked_to_add):
+        add[ANIM_PROP] = "indirect"
+        add["bmd_indirect_slot"] = int(slot)
+        add.location = (node.location.x - 780.0, node.location.y - 320.0)
+        socket = add.inputs[1]
+        current = socket.links[0].from_socket if socket.is_linked else None
+        if current != offset:
+            for link in list(socket.links):
+                tree.links.remove(link)
+            tree.links.new(offset, socket)
+        return
+    _attach_texgen(material, node, slot, info, offset, unit_scale)
+
+
+def _indirect_offset(tree, texture_node, slot, info, location,
+                     color_slot=None):
+    """Create or refresh the offset chain of one GX indirect lookup.
 
     The sampled texel is biased, multiplied by the 2x3 indirect matrix (which
     is already scaled by the stored exponent) and then added to the TEV
     texcoord.  For the 8-bit indirect format GX reads the texture as
     ``(A, B, G) = (S, T, U)``; the smaller formats read ``(R, A, B)``.
+
+    Every part of the chain lives in a stable ``bmd_it{stage}_{role}`` node.
+    Existing nodes are reused and only their inputs/constants are refreshed;
+    the few nodes a changed setting no longer needs are removed one by one.
     """
-    separate = tree.nodes.new("ShaderNodeSeparateColor")
-    separate.location = location
-    separate[ANIM_PROP] = "indirect"
-    separate["bmd_indirect_stage"] = int(info["tev_stage"])
-    tree.links.new(_texture_color(tree, texture_node, slot),
-                   separate.inputs["Color"])
+    stage_id = int(info["tev_stage"])
+    prefix = f"bmd_it{stage_id}_"
+    used = set()
+
+    def tag(node, role):
+        node.name = prefix + role
+        node[ANIM_PROP] = "indirect"
+        node["bmd_indirect_stage"] = stage_id
+        used.add(role)
+        return node
+
+    def bind(socket, value):
+        if value is None:
+            if socket.is_linked:
+                for link in list(socket.links):
+                    tree.links.remove(link)
+            socket.default_value = 0.0
+            return
+        if isinstance(value, (int, float)):
+            if socket.is_linked:
+                for link in list(socket.links):
+                    tree.links.remove(link)
+            socket.default_value = float(value)
+            return
+        if socket.is_linked and socket.links[0].from_socket == value:
+            return
+        for link in list(socket.links):
+            tree.links.remove(link)
+        tree.links.new(value, socket)
+
+    def ensure_math(role, operation, first, second, location):
+        name = prefix + role
+        node = tree.nodes.get(name)
+        if node is not None and (node.type != "MATH"
+                                 or node.operation != operation):
+            tree.nodes.remove(node)
+            node = None
+        if node is None:
+            node = _new_math(tree, operation, first, second, location)
+        node.location = location
+        bind(node.inputs[0], first)
+        bind(node.inputs[1], second)
+        tag(node, role)
+        return node.outputs[0]
+
+    def ensure_value(role, value, location):
+        name = prefix + role
+        node = tree.nodes.get(name)
+        if node is not None and node.type != "VALUE":
+            tree.nodes.remove(node)
+            node = None
+        if node is None:
+            node = tree.nodes.new("ShaderNodeValue")
+        node.location = location
+        node.outputs[0].default_value = float(value)
+        tag(node, role)
+        return node.outputs[0]
+
+    def ensure_separate():
+        name = prefix + "sep"
+        node = tree.nodes.get(name)
+        if node is not None and node.type != "SEPARATE_COLOR":
+            tree.nodes.remove(node)
+            node = None
+        if node is None:
+            node = tree.nodes.new("ShaderNodeSeparateColor")
+        node.location = location
+        bind(node.inputs["Color"],
+             _texture_color(tree, texture_node,
+                            slot if color_slot is None else color_slot))
+        tag(node, "sep")
+        return node
+
+    values = info.get("ind_matrix") or (0.5, 0.0, 0.0, 0.0, 0.5, 0.0)
+    scale = float(2.0 ** int(info.get("exponent", 0) or 0))
+    use_s = abs(values[0]) >= 1e-9 or abs(values[3]) >= 1e-9
+    use_t = abs(values[1]) >= 1e-9 or abs(values[4]) >= 1e-9
 
     tex_format = int(info.get("format", 0) or 0)
+    center = 0.5 if tex_format == 0 else 0.0
+    s_raw = t_raw = None
     if tex_format == 0:                     # GX_ITF_8: (A, B, G) = S, T, U
-        s_raw = texture_node.outputs["Alpha"]
-        t_raw = separate.outputs["Blue"]
-        center = 0.5
+        if use_s and texture_node is not None:
+            s_raw = texture_node.outputs["Alpha"]
+        if use_t:
+            t_raw = ensure_separate().outputs["Blue"]
     else:                                   # GX_ITF_5/4/3: (R, A, B)
-        s_raw = separate.outputs["Red"]
-        t_raw = texture_node.outputs["Alpha"]
-        center = 0.0
+        if use_t and texture_node is not None:
+            t_raw = texture_node.outputs["Alpha"]
+        if use_s:
+            s_raw = ensure_separate().outputs["Red"]
 
     bias = int(info.get("bias", 0) or 0)
     x = location[0] + 200.0
     y = location[1]
-    if center and bias & 1:                 # S
-        s_raw = _new_math(tree, "SUBTRACT", s_raw, center, (x, y)).outputs[0]
-    if center and bias & 2:                 # T
-        t_raw = _new_math(tree, "SUBTRACT", t_raw, center,
-                          (x, y - 120.0)).outputs[0]
+    if center and use_s and bias & 1:       # S
+        s_raw = ensure_math("bias_s", "SUBTRACT", s_raw, center, (x, y))
+    if center and use_t and bias & 2:       # T
+        t_raw = ensure_math("bias_t", "SUBTRACT", t_raw, center,
+                            (x, y - 120.0))
 
-    values = info.get("ind_matrix") or (0.5, 0.0, 0.0, 0.0, 0.5, 0.0)
-    scale = float(2.0 ** int(info.get("exponent", 0) or 0))
+    def scale_sample(socket, value, y_offset, axis):
+        try:
+            exponent = max(0, min(8, int(value)))
+        except (TypeError, ValueError):
+            exponent = 0
+        factor = float(1 << exponent)
+        if factor == 1.0:
+            return socket
+        return ensure_math(f"scale_{axis}", "MULTIPLY", socket, factor,
+                           (x, y + y_offset))
+
+    def wrap_sample(socket, mode, y_offset, axis):
+        try:
+            mode = max(0, min(6, int(mode)))
+        except (TypeError, ValueError):
+            mode = 0
+        if mode in (0, 1):
+            return socket
+        if mode == 6:
+            return 0.0
+        period = 1.0 / (1 << (mode - 1))
+        scaled = ensure_math(f"wrap_{axis}_mul", "MULTIPLY", socket,
+                             1.0 / period, (x + 180.0, y + y_offset))
+        wrapped = ensure_math(f"wrap_{axis}_frac", "FRACT", scaled, 0.0,
+                              (x + 360.0, y + y_offset))
+        return ensure_math(f"wrap_{axis}_out", "MULTIPLY", wrapped, period,
+                           (x + 540.0, y + y_offset))
+
+    if use_s:
+        s_raw = scale_sample(s_raw, info.get("scale_s", 0), 80.0, "s")
+        s_raw = wrap_sample(s_raw, info.get("wrap_s", 0), 40.0, "s")
+    if use_t:
+        t_raw = scale_sample(t_raw, info.get("scale_t", 0), -40.0, "t")
+        t_raw = wrap_sample(t_raw, info.get("wrap_t", 0), -80.0, "t")
 
     def row(index, base):
-        # Column-major 2x3: row 0 = (m00, m01), row 1 = (m10, m11), applied to
-        # the (S, T) sample pair.
+        # Row-major 2x3 affine: [S_out, T_out] = M * [S, T, 1].
         terms = []
         for term, socket in enumerate((s_raw, t_raw)):
-            factor = values[index + 3 * term] * scale
+            factor = values[index * 3 + term] * scale
             if abs(factor) < 1e-9:
                 continue
-            terms.append(_new_math(
-                tree, "MULTIPLY", socket, factor,
-                (x + 180.0, base - 60.0 * term)).outputs[0])
+            terms.append(ensure_math(
+                f"r{index}_t{term}", "MULTIPLY", socket, factor,
+                (x + 720.0, base - 60.0 * term)))
+        offset = values[index * 3 + 2] * scale
+        if abs(offset) >= 1e-9:
+            terms.append(ensure_value(f"r{index}_off", offset,
+                                      (x + 720.0, base - 120.0)))
         if not terms:
-            return 0.0
+            # A zero row must still feed the CombineXYZ input.  Leaving the
+            # socket at its default drops the link and some node setups treat
+            # the whole indirect branch as disconnected.
+            return ensure_value(f"r{index}_zero", 0.0, (x + 720.0, base))
         result = terms[0]
-        for term in terms[1:]:
-            result = _new_math(tree, "ADD", result, term,
-                               (x + 340.0, base)).outputs[0]
+        for step, term in enumerate(terms[1:]):
+            result = ensure_math(f"r{index}_add{step}", "ADD", result, term,
+                                 (x + 900.0, base))
         return result
 
-    combine = tree.nodes.new("ShaderNodeCombineXYZ")
+    combine_name = prefix + "combine"
+    combine = tree.nodes.get(combine_name)
+    if combine is not None and combine.type != "COMBXYZ":
+        tree.nodes.remove(combine)
+        combine = None
+    if combine is None:
+        combine = tree.nodes.new("ShaderNodeCombineXYZ")
     combine.location = (x + 520.0, y - 60.0)
-    combine[ANIM_PROP] = "indirect"
-    combine["bmd_indirect_stage"] = int(info["tev_stage"])
-    _put(tree, combine.inputs["X"], row(0, y))
-    _put(tree, combine.inputs["Y"], row(1, y - 200.0))
+    tag(combine, "combine")
+    if "bmd_indirect_signature" in combine:
+        del combine["bmd_indirect_signature"]
+    bind(combine.inputs["X"], row(0, y))
+    bind(combine.inputs["Y"], row(1, y - 200.0))
     combine.inputs["Z"].default_value = 0.0
+
+    # Remove only the parts of this stage that the new settings dropped.
+    leftovers = []
+    for node in tree.nodes:
+        if not node.name.startswith(prefix):
+            continue
+        if node.name[len(prefix):] in used:
+            continue
+        leftovers.append(node.name)
+    for name in leftovers:
+        node = tree.nodes.get(name)
+        if node is not None:
+            try:
+                tree.nodes.remove(node)
+            except (ReferenceError, RuntimeError):
+                pass
     return combine.outputs["Vector"]
 
 
@@ -7497,27 +9047,36 @@ def _matrix_is_identity(matrix):
 def _btk_node(tree, slot, info):
     """External Mapping for a UV texture-coordinate slot."""
     matrix = info.get("matrix")
-    if matrix is None:
-        return None
     name = f"bmd_btk_tex{slot}"
-    node = tree.nodes.get(name)
-    if node is not None:
-        _collapse_node(node, 100.0)
-        return node
-    if _matrix_is_identity(matrix):
+    if matrix is None:
+        stale = tree.nodes.get(name)
+        if stale is not None:
+            tree.nodes.remove(stale)
         return None
-    location, rotation, scale = _texmtx_srt(matrix)
-    node = tree.nodes.new("ShaderNodeMapping")
-    node.name = name
+    identity = _matrix_is_identity(matrix)
+    node = tree.nodes.get(name)
+    if node is not None and node.type != "MAPPING":
+        tree.nodes.remove(node)
+        node = None
+    if node is not None and identity and not any(
+            output.links for output in node.outputs):
+        tree.nodes.remove(node)
+        return None
+    if node is None:
+        if identity:
+            return None
+        node = tree.nodes.new("ShaderNodeMapping")
+        node.name = name
+    # The same slot can be sampled with another texcoord/matrix later, so an
+    # existing Mapping must be rewired to the new values instead of reused
+    # with the previous matrix (otherwise the preview keeps the old scale).
     node.label = f"texMtx {_matrix_label(info)}"
     _collapse_node(node, 100.0)
     node[ANIM_PROP] = ANIM_BTK
     node["bmd_anim_component"] = "srt"
     _tag_btk(node, slot, info)
     node.vector_type = "POINT"
-    node.inputs["Location"].default_value = (location[0], location[1], 0.0)
-    node.inputs["Rotation"].default_value = (0.0, 0.0, rotation)
-    node.inputs["Scale"].default_value = (scale[0], scale[1], 1.0)
+    _set_mapping_values(node, _texmtx_srt(matrix))
     return node
 
 
@@ -7707,6 +9266,28 @@ def _ensure_btk_node(material, slot, info):
     return node, created
 
 
+def _remove_stale_texgen_nodes(tree, slot):
+    """Drop the old UV/BTK/vector-texgen chain after a texcoord change."""
+    names = (
+        f"bmd_uv_tex{slot}",
+        f"bmd_btk_tex{slot}",
+        f"bmd_wrap_tex{slot}",
+        f"bmd_pos_texgen{slot}",
+        f"bmd_normal_texgen{slot}",
+        f"bmd_binormal_texgen{slot}",
+        f"bmd_tangent_texgen{slot}",
+    )
+    changed = True
+    while changed:
+        changed = False
+        for name in names:
+            node = tree.nodes.get(name)
+            if node is not None and not any(
+                    output.links for output in node.outputs):
+                tree.nodes.remove(node)
+                changed = True
+
+
 def _attach_texgen(material, node, slot, info, offset=None, unit_scale=1.0):
     tree = node.id_data
     source = None
@@ -7739,10 +9320,396 @@ def _attach_texgen(material, node, slot, info, offset=None, unit_scale=1.0):
             tree.links.new(offset, add.inputs[1])
             add.location = (node.location.x - 780.0,
                             node.location.y - 320.0)
+        add[ANIM_PROP] = "indirect"
+        add["bmd_indirect_slot"] = int(slot)
         source = add.outputs["Vector"]
     _link(tree, node.inputs["Vector"], source)
     wrap_s, wrap_t = _wrap_modes(node)
     apply_wrap_to_node(node, wrap_s, wrap_t, material)
+    _remove_stale_texgen_nodes(tree, slot)
+
+
+def _remove_indirect_branch(tree):
+    """Remove the indirect branch, including untagged nodes from older builds."""
+    branch = {}
+    queue = []
+    for node in list(tree.nodes):
+        if (node.get(ANIM_PROP) == "indirect"
+                or node.name.startswith("bmd_indirect_uv")):
+            branch[node.as_pointer()] = node
+            queue.append(node)
+    allowed = {"MATH", "VECT_MATH", "SEPARATE_COLOR", "COMBXYZ",
+               "MIX", "MIX_RGB", "INVERT"}
+    while queue:
+        node = queue.pop()
+        for socket in node.inputs:
+            for link in socket.links:
+                source = link.from_node
+                marker = source.as_pointer()
+                if marker in branch or source.get(ANIM_PROP):
+                    continue
+                if source.type not in allowed:
+                    continue
+                targets = [item.to_node for output in source.outputs
+                           for item in output.links]
+                if targets and all(target.as_pointer() in branch
+                                   for target in targets):
+                    branch[marker] = source
+                    queue.append(source)
+    for node in branch.values():
+        try:
+            tree.nodes.remove(node)
+        except Exception:
+            pass
+
+
+def _tag_indirect_node(node, stage_id):
+    if node is None:
+        return
+    node[ANIM_PROP] = "indirect"
+    node["bmd_indirect_stage"] = int(stage_id)
+
+
+def _material_slot_image(material, slot):
+    """Preview image stored in one of the material's texture slots."""
+    try:
+        slots = bc.material_texture_slots(material)
+        index = slots[int(slot)] if 0 <= int(slot) < len(slots) else None
+        if index is None:
+            return None
+        owner = _material_preview_owner(material)
+        if owner is not None and 0 <= index < len(owner.bmd_texture_list):
+            return owner.bmd_texture_list[index].image
+    except Exception:
+        pass
+    return None
+
+
+def _ensure_indirect_texture_node(material, map_slot, texcoord, stage_id,
+                                  base_node, image=None):
+    """Dedicated map texture so shared TEV texture nodes are never rewired."""
+    tree = material.node_tree
+    name = f"bmd_tex{map_slot}_indirect_{texcoord}"
+    node = tree.nodes.get(name)
+    if node is not None and node.type != "TEX_IMAGE":
+        tree.nodes.remove(node)
+        node = None
+    if node is None:
+        node = tree.nodes.new("ShaderNodeTexImage")
+        node.name = name
+        node.label = f"tex{map_slot}"
+        node.location = (base_node.location.x if base_node else 0.0,
+                         (base_node.location.y if base_node else 0.0)
+                         - 600.0)
+    source_image = (base_node.image if base_node is not None
+                    and base_node.image is not None else image)
+    if source_image is not None and node.image != source_image:
+        node.image = source_image
+    if base_node is not None:
+        try:
+            node.extension = base_node.extension
+        except Exception:
+            pass
+        try:
+            node.interpolation = base_node.interpolation
+        except Exception:
+            pass
+        sampler = node_sampler(base_node)
+        if sampler:
+            set_node_sampler(node, sampler["wrap_s"], sampler["wrap_t"],
+                             mag_filter=sampler.get("mag_filter", 1))
+    node["bmd_indirect_map_slot"] = int(map_slot)
+    _tag_indirect_node(node, stage_id)
+    return node
+
+
+def _prune_indirect_dead_nodes(tree):
+    """Remove tagged indirect nodes that no longer feed the offset branch."""
+    changed = True
+    while changed:
+        changed = False
+        dead = [node.name for node in tree.nodes
+                if node.get(ANIM_PROP) == "indirect"
+                and not any(output.links for output in node.outputs)]
+        for name in dead:
+            node = tree.nodes.get(name)
+            if node is None:
+                continue
+            try:
+                tree.nodes.remove(node)
+            except (ReferenceError, RuntimeError):
+                continue
+            changed = True
+
+
+def _attach_indirect_texgen(material, node, info, stage_id, virtual_slot,
+                            unit_scale):
+    """Texgen chain dedicated to a copied indirect map texture."""
+    tree = node.id_data
+    source = None
+    if info.get("source") in (0, 1, 2, 3):
+        source = _vector_texgen(material, tree, node, virtual_slot, info,
+                                unit_scale)
+        if source is not None:
+            _tag_indirect_node(source.node, stage_id)
+    if source is None:
+        uv = _uv_node(tree, material, info.get("uv_index", 0), virtual_slot)
+        _place_uv_node(uv, node)
+        _tag_indirect_node(uv, stage_id)
+        source = uv.outputs["UV"]
+    _link(tree, node.inputs["Vector"], source)
+    _remove_stale_texgen_nodes(tree, virtual_slot)
+
+
+def _apply_indirect_offsets(material, data, stages, slot_nodes,
+                            unit_scale=1.0):
+    """Refresh the indirect UV-offset branch with targeted node edits.
+
+    Each chain is synchronised node by node: existing nodes keep their
+    identity, only the constants/links that changed are updated, and settings
+    that add or drop a step create or remove just that step.  The whole
+    indirect block is never deleted or rebuilt.
+    """
+    tree = material.node_tree
+    if tree is None:
+        return
+
+    # A slot that is a normal TEV texture must reclaim its backbone row even
+    # if an earlier build used it as an indirect-map source.
+    for node in tree.nodes:
+        if "bmd_indirect_map_source" in node:
+            try:
+                del node["bmd_indirect_map_source"]
+            except Exception:
+                pass
+
+    orders = data.get("tevOrder") or []
+
+    def stage_node(stage_index):
+        if (stage_index >= len(orders) or not orders[stage_index]
+                or len(orders[stage_index]) < 2):
+            return None, None, None
+        slot = int(orders[stage_index][1])
+        node = slot_nodes.get(slot) or tree.nodes.get(f"bmd_tex{slot}")
+        if node is None:
+            return None, None, None
+        return node, slot, _texgen_info(data, int(orders[stage_index][0]))
+
+    used_stages = {index for index, _stage in stages}
+    indirect_entries = _indirect_stages(data)
+    # Slots that a normal TEV stage already uses must not be rewired: the
+    # indirect lookup needs its own texture node.  The same applies when two
+    # indirect stages sample one slot at different texcoords.
+    normal_slots = set()
+    for index, _stage in stages:
+        if (index < len(orders) and orders[index]
+                and len(orders[index]) >= 2):
+            normal_slots.add(int(orders[index][1]))
+    map_usage = {}
+    for entry in indirect_entries:
+        map_usage.setdefault(int(entry["texmap"]), set()).add(
+            int(entry["texcoord"]))
+
+    desired = []
+    for indirect in indirect_entries:
+        tev_stage = int(indirect["tev_stage"])
+        if tev_stage not in used_stages:
+            continue
+        target_node, target_slot, _target_info = stage_node(tev_stage)
+        if target_node is None:
+            continue
+        matrix_values = indirect.get("ind_matrix") or ()
+        try:
+            if all(abs(float(value)) < 1e-9 for value in matrix_values):
+                # A zero matrix adds no offset.  Skip the whole sample branch
+                # instead of leaving a dead texture/swizzle chain behind.
+                continue
+        except (TypeError, ValueError):
+            pass
+        map_slot = int(indirect["texmap"])
+        if not 0 <= map_slot < 8:
+            continue
+        texcoord = int(indirect["texcoord"])
+        try:
+            has_channels = any(
+                abs(float(matrix_values[index])) >= 1e-9
+                for index in (0, 1, 3, 4))
+        except (IndexError, TypeError, ValueError):
+            has_channels = True
+        shared_map = (has_channels and map_slot not in normal_slots
+                      and len(map_usage.get(map_slot, ())) <= 1)
+        virtual_slot = 1000 + map_slot * 16 + texcoord
+        if not has_channels:
+            map_name = ""
+        elif shared_map:
+            map_name = f"bmd_tex{map_slot}"
+        else:
+            map_name = f"bmd_tex{map_slot}_indirect_{texcoord}"
+        desired.append({
+            "stage": tev_stage,
+            "target_node": target_node,
+            "target_slot": target_slot,
+            "map_slot": map_slot,
+            "texcoord": texcoord,
+            "shared": shared_map,
+            "map_name": map_name,
+            "map_info": _texgen_info(data, texcoord),
+            "info": indirect,
+            "has_channels": has_channels,
+            "virtual_slot": virtual_slot,
+        })
+
+    desired_stages = {entry["stage"] for entry in desired}
+    stale_stages = set()
+    for node in tree.nodes:
+        if node.type != "COMBXYZ" or node.get(ANIM_PROP) != "indirect":
+            continue
+        try:
+            stage = int(node.get("bmd_indirect_stage", -1))
+        except (TypeError, ValueError):
+            continue
+        if stage >= 0 and stage not in desired_stages:
+            stale_stages.add(stage)
+    for stage in stale_stages:
+        _remove_indirect_stage_chain(tree, stage)
+
+    offsets = {}
+    dedicated_maps = {}
+    for entry in desired:
+        stage_id = entry["stage"]
+        map_slot = entry["map_slot"]
+        map_node = None
+        color_slot = map_slot
+        if entry["has_channels"]:
+            if entry["shared"]:
+                map_node = (slot_nodes.get(map_slot)
+                            or tree.nodes.get(entry["map_name"]))
+                if map_node is None:
+                    # Keep the branch valid when the selected indirect map
+                    # slot has no texture node yet.  Recover the material
+                    # image so a later texture switch does not leave the map
+                    # empty.
+                    map_node = ensure_texture_node(
+                        material, map_slot,
+                        _material_slot_image(material, map_slot),
+                        attach_uv=False)
+                    if map_node is None:
+                        continue
+                    slot_nodes[map_slot] = map_node
+                map_node["bmd_indirect_map_source"] = 1
+            else:
+                # One copy per (slot, texcoord) pair: several TEV stages
+                # usually share the same indirect stage and must not create
+                # duplicates.
+                key = (map_slot, entry["texcoord"])
+                map_node = dedicated_maps.get(key)
+                if map_node is None:
+                    base_node = (slot_nodes.get(map_slot)
+                                 or tree.nodes.get(f"bmd_tex{map_slot}"))
+                    map_node = _ensure_indirect_texture_node(
+                        material, map_slot, entry["texcoord"], stage_id,
+                        base_node, _material_slot_image(material, map_slot))
+                    dedicated_maps[key] = map_node
+                color_slot = entry["virtual_slot"]
+            texgen_key = _indirect_texgen_key(
+                entry["map_info"], entry["texcoord"])
+            if str(map_node.get(_INDIRECT_TEXGEN_KEY, "")) != texgen_key:
+                if entry["shared"]:
+                    _attach_texgen(material, map_node, map_slot,
+                                   entry["map_info"], None, unit_scale)
+                else:
+                    _attach_indirect_texgen(
+                        material, map_node, entry["map_info"], stage_id,
+                        entry["virtual_slot"], unit_scale)
+                map_node[_INDIRECT_TEXGEN_KEY] = texgen_key
+        if map_node is not None:
+            offset_location = (map_node.location.x - 200.0,
+                               map_node.location.y - 400.0)
+        else:
+            offset_location = (entry["target_node"].location.x - 900.0,
+                               entry["target_node"].location.y - 400.0)
+        offset = _indirect_offset(
+            tree, map_node, map_slot, entry["info"], offset_location,
+            color_slot=color_slot)
+        offsets[stage_id] = offset
+        recovery = (tree.nodes.get(_texcol_name(color_slot))
+                    if entry["has_channels"] else None)
+        if recovery is not None:
+            _tag_indirect_node(recovery, stage_id)
+
+    target_entries = {}
+    for stage_index, _stage in stages:
+        node, slot, info = stage_node(stage_index)
+        if node is not None:
+            target_entries.setdefault(slot, (node, info))
+
+    by_target = {}
+    for entry in desired:
+        offset = offsets.get(entry["stage"])
+        if offset is not None:
+            by_target.setdefault(entry["target_slot"], []).append(offset)
+
+    for slot, (node, info) in target_entries.items():
+        slot_offsets = by_target.get(slot)
+        if not slot_offsets:
+            if (_texture_has_indirect_feed(node)
+                    or not node.inputs["Vector"].is_linked):
+                _attach_texgen(material, node, slot, info, None, unit_scale)
+            continue
+        final = _combine_indirect_offsets(
+            tree, slot, slot_offsets,
+            (node.location.x + 200.0, node.location.y - 500.0))
+        _attach_indirect_offset(material, node, slot, info, final, unit_scale)
+
+    _prune_indirect_dead_nodes(tree)
+
+    # Drop texture nodes that exist only for an indirect map which was
+    # switched away or removed.  They are not part of any TEV stage, so an
+    # orphaned Image Texture would just sit in the node editor.
+    active_map_slots = set()
+    for entry in indirect_entries:
+        if int(entry["tev_stage"]) not in used_stages:
+            continue
+        values = entry.get("ind_matrix") or ()
+        try:
+            if any(abs(float(values[index])) >= 1e-9
+                   for index in (0, 1, 3, 4)):
+                active_map_slots.add(int(entry["texmap"]))
+        except (IndexError, TypeError, ValueError):
+            active_map_slots.add(int(entry["texmap"]))
+    for slot in range(8):
+        if slot in normal_slots or slot in active_map_slots:
+            continue
+        node = tree.nodes.get(f"bmd_tex{slot}")
+        if node is not None and not any(
+                output.links for output in node.outputs):
+            tree.nodes.remove(node)
+            _remove_stale_texgen_nodes(tree, slot)
+
+
+def update_indirect_preview(material):
+    """Update only the indirect branch after an Indirect edit."""
+    data = material_data(material)
+    if data is None:
+        return False
+    if not has_tev_graph(material):
+        # Simple previews have no TEV graph and therefore no indirect branch.
+        return False
+    tree = getattr(material, "node_tree", None)
+    if tree is None:
+        return False
+    stages = _used_stages(data)
+    if not stages:
+        return False
+    slot_nodes = {
+        slot: tree.nodes.get(f"bmd_tex{slot}")
+        for slot in range(8)
+        if tree.nodes.get(f"bmd_tex{slot}") is not None
+    }
+    _apply_indirect_offsets(material, data, stages, slot_nodes,
+                            _material_scale(material))
+    layout_material_tree(material)
+    return True
 
 
 def _bpk_rgb(tree, kind, value, location, suffix="", label=None):
@@ -8198,46 +10165,7 @@ def build_import_nodes(material, data, images, scale=0.01, samplers=None):
             attach_uv=False,
             sampler=(samplers or {}).get(texture_name))
 
-    indirect_offsets = {}
-    used_stages = {index for index, _stage in stages}
-    for stage in _indirect_stages(data):
-        # One entry per TEV stage: the offset belongs to the texture that
-        # stage samples, not to the indirect map itself.
-        tev_stage = stage["tev_stage"]
-        if tev_stage not in used_stages:
-            continue
-        orders = data.get("tevOrder") or []
-        target = (orders[tev_stage][1]
-                  if tev_stage < len(orders) and orders[tev_stage] else None)
-        if target is None:
-            continue
-        slot = stage["texmap"]
-        node = slot_nodes.get(slot)
-        if node is None:
-            continue
-        info = _texgen_info(data, stage["texcoord"])
-        _attach_texgen(material, node, slot, info, unit_scale=unit_scale)
-        offset = _indirect_offset(
-            tree, node, slot, stage,
-            (node.location.x - 200.0, node.location.y - 400.0))
-        if target in indirect_offsets:
-            indirect_offsets[target] = _vadd(
-                tree, indirect_offsets[target], offset,
-                (node.location.x + 200.0, node.location.y - 500.0))
-        else:
-            indirect_offsets[target] = offset
-
-    for stage_index, _stage in stages:
-        orders = data.get("tevOrder") or []
-        if stage_index >= len(orders) or not orders[stage_index]:
-            continue
-        slot = orders[stage_index][1]
-        node = slot_nodes.get(slot)
-        if node is None:
-            continue
-        info = _texgen_info(data, orders[stage_index][0])
-        _attach_texgen(material, node, slot, info,
-                       indirect_offsets.get(slot), unit_scale)
+    _apply_indirect_offsets(material, data, stages, slot_nodes, unit_scale)
 
     # TEV colour input 10 is the raster colour, 11 is the raster alpha.
     # Each stage builds its own raster chain (with its own Color Attribute
@@ -8340,6 +10268,8 @@ def build_simple_import_material(material, data, images, samplers=None):
     sync_alpha_compare_properties(material, data)
     sync_depth_properties(material, data)
     sync_dither_properties(material, data)
+    sync_fog_properties(material, data)
+    sync_indirect_properties(material, data)
 
     material.use_backface_culling = (data.get("cull") in (2, 3))
     try:
@@ -8591,6 +10521,8 @@ def create_material(material, owner, mode):
         sync_alpha_compare_properties(material, data)
         sync_depth_properties(material, data)
         sync_dither_properties(material, data)
+        sync_fog_properties(material, data)
+        sync_indirect_properties(material, data)
         capture_shader_defaults(material)
 
     sync_shading(material)
@@ -9272,6 +11204,8 @@ def _apply_data_settings(material, data):
     sync_alpha_compare_properties(material, data)
     sync_depth_properties(material, data)
     sync_dither_properties(material, data)
+    sync_fog_properties(material, data)
+    sync_indirect_properties(material, data)
 
 
 def apply_shader_preset(material, owner, preset):

@@ -820,6 +820,100 @@ RENDER_ITEMS = [
     (mat3.RENDER_REPLACE, "Replace", "Replaces the framebuffer with the source color"),
 ]
 
+FOG_TYPE_ITEMS = [
+    ("0", "None", "Fog is disabled"),
+    ("1", "Unknown", "Reserved GX fog type"),
+    ("2", "Perspective Linear", "Linear fog for a perspective projection"),
+    ("3", "Perspective Exp", "Exponential fog for a perspective projection"),
+    ("4", "Perspective Exp2", "Squared exponential fog for a perspective projection"),
+    ("5", "Orthographic Linear", "Linear fog for an orthographic projection"),
+    ("6", "Orthographic Exp", "Exponential fog for an orthographic projection"),
+    ("7", "Orthographic Exp2", "Squared exponential fog for an orthographic projection"),
+]
+FOG_DEFAULT_ADJUST = (1.0, 1.00390625, 1.01171875, 1.0234375,
+                      1.03515625, 1.05078125, 1.0703125, 1.08984375,
+                      1.11328125, 1.140625)
+FOG_DEFAULT_COLOR = (0.3764705882352941, 0.3764705882352941,
+                     0.3764705882352941, 1.0)
+
+INDIRECT_FORMAT_ITEMS = [
+    ("0", "8-bit", "8-bit: separate S/T channels and the widest range"),
+    ("1", "5-bit", "5-bit: packed channels with less precision"),
+    ("2", "4-bit", "4-bit: packed channels with less precision"),
+    ("3", "3-bit", "3-bit: packed channels with the least precision"),
+]
+INDIRECT_BIAS_ITEMS = [
+    ("0", "None", "Do not bias any sampled component"),
+    ("1", "S", "Subtract 0.5 from the sampled S component"),
+    ("2", "T", "Subtract 0.5 from the sampled T component"),
+    ("3", "ST", "Subtract 0.5 from the sampled S and T components"),
+    ("4", "U", "Subtract 0.5 from the sampled U component"),
+    ("5", "SU", "Subtract 0.5 from the sampled S and U components"),
+    ("6", "TU", "Subtract 0.5 from the sampled T and U components"),
+    ("7", "STU", "Subtract 0.5 from the sampled S, T and U components"),
+]
+# Keep the disabled entry first so existing .blend files keep their saved
+# enum index.  The editor never offers it; effects are removed with Remove.
+INDIRECT_MATRIX_ITEMS = [
+    ("0", "None", "Indirect matrix disabled"),
+    ("1", "Matrix 1", "Use indirect matrix 1"),
+    ("2", "Matrix 2", "Use indirect matrix 2"),
+    ("3", "Matrix 3", "Use indirect matrix 3"),
+]
+# Dropdown values for active effects.  ``matrix_id`` keeps the full list
+# (including None) for old-file compatibility; the editor stores this one.
+INDIRECT_MATRIX_CHOICES = [
+    ("1", "Matrix 1", "Use indirect matrix 1"),
+    ("2", "Matrix 2", "Use indirect matrix 2"),
+    ("3", "Matrix 3", "Use indirect matrix 3"),
+]
+INDIRECT_SCALE_ITEMS = [
+    (str(index), f"{1 << index}x", f"Multiply the sample by {1 << index}")
+    for index in range(9)
+]
+INDIRECT_MATRIX_SCALE_ITEMS = [
+    (str(exponent),
+     (f"1/{1 << -exponent}x" if exponent < 0
+      else ("1x" if exponent == 0 else f"{1 << exponent}x")),
+     f"Scale the indirect matrix by 2^{exponent}")
+    for exponent in range(-16, 16)
+]
+INDIRECT_MATRIX_PRESET_ITEMS = [
+    ("CUSTOM", "Custom", "Edit the S/T coefficients manually"),
+    ("IDENTITY", "Identity", "S and T pass through unchanged"),
+    ("FLIP_S", "Flip S", "Invert the S direction"),
+    ("FLIP_T", "Flip T", "Invert the T direction"),
+    ("ROTATE90", "Rotate 90°", "Rotate the indirect sample axes"),
+    ("ROTATE180", "Rotate 180°", "Invert both directions"),
+    ("SWAP", "Swap S/T", "Swap the S and T axes"),
+]
+INDIRECT_STAGE_ITEMS = [
+    ("0", "Stage 1", "Indirect stage slot 1"),
+    ("1", "Stage 2", "Indirect stage slot 2"),
+    ("2", "Stage 3", "Indirect stage slot 3"),
+    ("3", "Stage 4", "Indirect stage slot 4"),
+]
+INDIRECT_TEXMAP_ITEMS = [
+    *[(str(index), f"Texture Slot {index}", f"Use texture slot {index}")
+      for index in range(8)],
+    ("255", "None", "No texture"),
+]
+INDIRECT_WRAP_ITEMS = [
+    ("0", "Off", "Do not wrap the sampled coordinate"),
+    ("1", "256", "Wrap the sampled coordinate at 256"),
+    ("2", "128", "Wrap the sampled coordinate at 128"),
+    ("3", "64", "Wrap the sampled coordinate at 64"),
+    ("4", "32", "Wrap the sampled coordinate at 32"),
+    ("5", "16", "Wrap the sampled coordinate at 16"),
+    ("6", "0", "Force the sampled coordinate to zero"),
+]
+INDIRECT_ALPHA_ITEMS = [
+    ("0", "Off", "Do not use an indirect alpha source"),
+    ("1", "S", "Use the sampled S component"),
+    ("2", "T", "Use the sampled T component"),
+    ("3", "U", "Use the sampled U component"),
+]
+
 BTP_SLOT_COUNT = 8
 BPK_TRACK_DESCRIPTION = "BPK animation: MAT3 material color"
 BPK_COLOR_PATH = "bmd_bpk_color"
@@ -1333,6 +1427,152 @@ def _material_dither_changed(self, context):
         pass
 
 
+def _material_fog_changed(self, context):
+    try:
+        from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        blender_mat.write_fog_props(self.id_data)
+    except Exception:
+        pass
+
+
+def _material_nbt_changed(self, context):
+    try:
+        from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        blender_mat.write_nbt_props(self.id_data)
+    except Exception:
+        pass
+
+
+def _material_indirect_changed(self, context):
+    try:
+        from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        material = self.id_data
+        if blender_mat.write_indirect_props(material):
+            blender_mat.update_indirect_preview(material)
+    except Exception:
+        pass
+
+
+def _indirect_matrix_choice_changed(self, context):
+    """Matrix dropdown: selecting a matrix enables the effect."""
+    try:
+        from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        blender_mat.begin_sync()
+        try:
+            self.matrix_id = self.matrix_choice
+            self.enabled = True
+        finally:
+            blender_mat.end_sync()
+        material = self.id_data
+        if blender_mat.write_indirect_props(material):
+            blender_mat.update_indirect_preview(material)
+    except Exception:
+        pass
+
+
+def _indirect_matrix_scale_changed(self, context):
+    """Scale dropdown: mirror the multiplier into the raw exponent."""
+    try:
+        from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        blender_mat.begin_sync()
+        try:
+            self.exponent = int(self.matrix_scale)
+            preset = blender_mat.indirect_matrix_preset(self.matrix)
+            if self.matrix_preset != preset:
+                self.matrix_preset = preset
+        finally:
+            blender_mat.end_sync()
+        material = self.id_data
+        if blender_mat.write_indirect_props(material):
+            blender_mat.update_indirect_preview(material)
+    except Exception:
+        pass
+
+
+def _indirect_matrix_values_changed(self, context):
+    """Keep the preset in step with the matrix coefficients."""
+    try:
+        from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        preset = blender_mat.indirect_matrix_preset(self.matrix)
+        if self.matrix_preset != preset:
+            blender_mat.begin_sync()
+            try:
+                self.matrix_preset = preset
+            finally:
+                blender_mat.end_sync()
+        _material_indirect_changed(self, context)
+    except Exception:
+        pass
+
+
+def _indirect_matrix_preset_changed(self, context):
+    """Fill the matrix with one of the common shapes at the current scale."""
+    try:
+        from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        preset = str(self.matrix_preset)
+        shapes = {
+            "IDENTITY": (1.0, 0.0, 0.0, 1.0),
+            "FLIP_S": (-1.0, 0.0, 0.0, 1.0),
+            "FLIP_T": (1.0, 0.0, 0.0, -1.0),
+            "ROTATE90": (0.0, -1.0, 1.0, 0.0),
+            "ROTATE180": (-1.0, 0.0, 0.0, -1.0),
+            "SWAP": (0.0, 1.0, 1.0, 0.0),
+        }
+        shape = shapes.get(preset)
+        if shape is None:
+            return
+        scale = 2.0 ** int(self.exponent)
+        a, b, c, d = shape
+        values = (a / scale, b / scale, 0.0,
+                  c / scale, d / scale, 0.0)
+        blender_mat.begin_sync()
+        try:
+            self.matrix = values
+        finally:
+            blender_mat.end_sync()
+        material = self.id_data
+        if blender_mat.write_indirect_props(material):
+            blender_mat.update_indirect_preview(material)
+    except Exception:
+        pass
+
+
+def _indirect_enabled_changed(self, context):
+    """Enabled checkbox: off means matrix None, on restores the dropdown."""
+    try:
+        from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        blender_mat.begin_sync()
+        try:
+            if self.enabled:
+                if int(self.matrix_id) == 0:
+                    choice = str(self.matrix_choice)
+                    self.matrix_id = (choice if choice in
+                                      {"1", "2", "3"} else "1")
+            else:
+                self.matrix_id = "0"
+        finally:
+            blender_mat.end_sync()
+        _material_indirect_changed(self, context)
+    except Exception:
+        pass
+
+
 def _brk_display_color(raw, table):
     """Engine-visible 0..1 preview of raw BRK components.
 
@@ -1518,6 +1758,8 @@ def _shader_color_update(prop, kind, index):
 def _shader_matrix_part_update(part):
     def update(self, context):
         from . import blender_mat
+        if blender_mat._SHADER_SYNCING:
+            return
         path = self.path_from_id()
         name = path.rsplit(".", 1)[-1]
         try:
@@ -1527,6 +1769,15 @@ def _shader_matrix_part_update(part):
         blender_mat.write_shader_matrix_part(
             self.id_data, index, part, getattr(self, part))
     return update
+
+
+def _shader_matrix_source_update(self, context):
+    from . import blender_mat
+    if blender_mat._SHADER_SYNCING:
+        return
+    blender_mat.write_matrix_generator_source(
+        self.id_data, int(self.matrix_index),
+        str(self.source_kind), str(self.uv_channel))
 
 
 TEX_EFFECT_ITEMS = [
@@ -1628,9 +1879,19 @@ def tex_effect_used_rows(effect):
         effect = int(effect)
     except (TypeError, ValueError):
         return 2
-    # Projection effects consume the generated XYZ coordinates; ordinary
-    # UV/EnvMap effects only use XY.
-    return 3 if effect in (2, 3, 4, 5, 8, 9, 10, 11) else 2
+    # Only the non-Basic projection effects read the third (Z) row.
+    return 3 if effect in (8, 9, 11) else 2
+
+
+TEX_SOURCE_KIND_ITEMS = [
+    ("UV", "UV", "Transform a UV channel"),
+    ("POS", "Position", "Generate coordinates from the vertex position"),
+    ("NORMAL", "Normal", "Generate coordinates from the vertex normal"),
+    ("BINORMAL", "Binormal", "Generate coordinates from the binormal"),
+    ("TANGENT", "Tangent", "Generate coordinates from the tangent"),
+]
+TEX_UV_CHANNEL_ITEMS = [(str(index), f"UV{index}", f"UV channel {index}")
+                        for index in range(8)]
 
 
 def tex_effect_uses_matrix(effect):
@@ -1647,6 +1908,15 @@ class BMDShaderMatrix(PropertyGroup):
     """Mapping-style Location / Rotation / Scale plus constant Center."""
 
     matrix_index: IntProperty(default=0, options=set())
+    source_kind: EnumProperty(
+        name="Type", items=TEX_SOURCE_KIND_ITEMS, default="UV",
+        description="What the texture matrix transforms: a UV channel or a "
+                    "generated vertex vector",
+        update=_shader_matrix_source_update, options=set())
+    uv_channel: EnumProperty(
+        name="UV", items=TEX_UV_CHANNEL_ITEMS, default="0",
+        description="UV channel read by this texture matrix",
+        update=_shader_matrix_source_update, options=set())
     location: FloatVectorProperty(
         name="Location", size=2, default=(0.0, 0.0),
         soft_min=-10.0, soft_max=10.0,
@@ -1754,6 +2024,101 @@ class BMDShaderParams(PropertyGroup):
     tex29: PointerProperty(type=BMDShaderMatrix)
 
 
+class BMDIndirectStage(PropertyGroup):
+    tex_coord: StringProperty(
+        name="Tex Coord", default="0",
+        description="Texcoord generator used to sample the indirect texture "
+                    "(UV0, Normal, ...)",
+        update=_material_indirect_changed, options=set())
+    tex_map: EnumProperty(
+        name="Texture", items=INDIRECT_TEXMAP_ITEMS, default="0",
+        description="Material texture slot sampled as the indirect map",
+        update=_material_indirect_changed, options=set())
+    scale_s: EnumProperty(
+        name="Scale S", items=INDIRECT_SCALE_ITEMS, default="0",
+        description="Multiply the sampled S value before applying the matrix",
+        update=_material_indirect_changed, options=set())
+    scale_t: EnumProperty(
+        name="Scale T", items=INDIRECT_SCALE_ITEMS, default="0",
+        description="Multiply the sampled T value before applying the matrix",
+        update=_material_indirect_changed, options=set())
+
+
+class BMDIndirectMatrix(PropertyGroup):
+    matrix: FloatVectorProperty(
+        name="Matrix", size=6, default=(0.5, 0.0, 0.0, 0.0, 0.5, 0.0),
+        description="S out / T out coefficients for S in, T in and the "
+                    "constant Offset, applied below",
+        update=_indirect_matrix_values_changed, options=set())
+    matrix_preset: EnumProperty(
+        name="Preset", items=INDIRECT_MATRIX_PRESET_ITEMS,
+        default="CUSTOM",
+        description="Fill the matrix with a common shape; editing a "
+                    "coefficient selects the matching preset or Custom",
+        update=_indirect_matrix_preset_changed, options=set())
+    exponent: IntProperty(
+        name="Exponent", default=0, min=-16, max=15,
+        description="Raw GX exponent; the Scale list sets 2^Exponent",
+        update=_material_indirect_changed, options=set())
+    matrix_scale: EnumProperty(
+        name="Scale", items=INDIRECT_MATRIX_SCALE_ITEMS, default="0",
+        description="Multiply the whole indirect matrix by this factor",
+        update=_indirect_matrix_scale_changed, options=set())
+
+
+class BMDIndirectTevStage(PropertyGroup):
+    enabled: BoolProperty(
+        name="Enabled", default=False,
+        description="Use indirect texturing on this TEV stage",
+        update=_indirect_enabled_changed, options=set())
+    indirect_stage: EnumProperty(
+        name="Indirect Stage", items=INDIRECT_STAGE_ITEMS, default="0",
+        description="Indirect stage slot that supplies this TEV stage's offset",
+        update=_material_indirect_changed, options=set())
+    format: EnumProperty(
+        name="Format", items=INDIRECT_FORMAT_ITEMS, default="0",
+        description="Indirect texture format: 8-bit separates S/T, smaller "
+                    "formats pack them into fewer channels",
+        update=_material_indirect_changed, options=set())
+    bias: EnumProperty(
+        name="Bias", items=INDIRECT_BIAS_ITEMS, default="0",
+        description="Subtract 0.5 from the selected S/T components before "
+                    "applying the matrix",
+        update=_material_indirect_changed, options=set())
+    matrix_id: EnumProperty(
+        name="Matrix", items=INDIRECT_MATRIX_ITEMS, default="1",
+        description="Raw indirect matrix id stored in MAT3",
+        update=_material_indirect_changed, options=set())
+    matrix_choice: EnumProperty(
+        name="Matrix", items=INDIRECT_MATRIX_CHOICES, default="1",
+        description="2x3 matrix that converts the sampled S/T values into the "
+                    "UV offset",
+        update=_indirect_matrix_choice_changed, options=set())
+    wrap_s: EnumProperty(
+        name="Wrap S", items=INDIRECT_WRAP_ITEMS, default="0",
+        description="Wrap mode for the sampled S coordinate",
+        update=_material_indirect_changed, options=set())
+    wrap_t: EnumProperty(
+        name="Wrap T", items=INDIRECT_WRAP_ITEMS, default="0",
+        description="Wrap mode for the sampled T coordinate",
+        update=_material_indirect_changed, options=set())
+    add_prev: BoolProperty(
+        name="Add Previous", default=False,
+        description="Add this offset to the previous indirect stage instead "
+                    "of replacing it",
+        update=_material_indirect_changed, options=set())
+    utc_lod: BoolProperty(
+        name="UTC LOD", default=False,
+        description="Use the unmodified texture coordinate LOD; stored and "
+                    "exported but not shown in the preview",
+        update=_material_indirect_changed, options=set())
+    alpha_sel: EnumProperty(
+        name="Alpha Source", items=INDIRECT_ALPHA_ITEMS, default="0",
+        description="Sampled component (S, T or U) used as the indirect alpha "
+                    "source",
+        update=_material_indirect_changed, options=set())
+
+
 class BMDMaterialProps(PropertyGroup):
     alpha_ref: IntProperty(name="Alpha Ref 1", default=128, min=0, max=255,
                            description="First GX alpha compare reference",
@@ -1811,6 +2176,64 @@ class BMDMaterialProps(PropertyGroup):
         name="Dither", default=True,
         description="GX color dithering",
         update=_material_dither_changed, options=set())
+    fog_enable: BoolProperty(
+        name="Fog", default=False,
+        description="Enable GX material fog",
+        update=_material_fog_changed, options=set())
+    fog_type: EnumProperty(
+        name="Fog Type", items=FOG_TYPE_ITEMS, default="2",
+        description="GX fog equation",
+        update=_material_fog_changed, options=set())
+    fog_center: IntProperty(
+        name="Center", default=320, min=0, max=65535,
+        description="Projection center used by the GX fog calculation",
+        update=_material_fog_changed, options=set())
+    fog_start_z: FloatProperty(
+        name="Start Z", default=5000.0,
+        description="Fog start distance",
+        update=_material_fog_changed, options=set())
+    fog_end_z: FloatProperty(
+        name="End Z", default=25000.0,
+        description="Fog end distance",
+        update=_material_fog_changed, options=set())
+    fog_near_z: FloatProperty(
+        name="Near Z", default=1.0,
+        description="Projection near plane used by fog",
+        update=_material_fog_changed, options=set())
+    fog_far_z: FloatProperty(
+        name="Far Z", default=500000.0,
+        description="Projection far plane used by fog",
+        update=_material_fog_changed, options=set())
+    fog_color: FloatVectorProperty(
+        name="Fog Color", size=4, subtype="COLOR", min=0.0, max=1.0,
+        default=FOG_DEFAULT_COLOR,
+        description="GX fog color",
+        update=_material_fog_changed, options=set())
+    fog_adjust: FloatVectorProperty(
+        name="Range Adjustment", size=10,
+        min=0.0, max=256.0, default=FOG_DEFAULT_ADJUST,
+        description="GX fog range adjustment table",
+        update=_material_fog_changed, options=set())
+    nbt_enable: BoolProperty(
+        name="Enable", default=False,
+        description="Use the material's NBT scale for GX lighting",
+        update=_material_nbt_changed, options=set())
+    nbt_scale: FloatVectorProperty(
+        name="Scale", size=3, default=(1.0, 1.0, 1.0),
+        soft_min=0.0, soft_max=4.0,
+        description="Normal/binormal/tangent scale used by GX lighting",
+        update=_material_nbt_changed, options=set())
+    indirect_use: BoolProperty(
+        name="Use Indirect", default=False,
+        description="Enable the MAT3 indirect texture block",
+        update=_material_indirect_changed, options=set())
+    indirect_stage_count: IntProperty(
+        name="Stage Count", default=0, min=0, max=4,
+        description="Number of active indirect stages",
+        update=_material_indirect_changed, options=set())
+    indirect_stages: CollectionProperty(type=BMDIndirectStage)
+    indirect_matrices: CollectionProperty(type=BMDIndirectMatrix)
+    indirect_tevs: CollectionProperty(type=BMDIndirectTevStage)
     frontface_culling: BoolProperty(
         name="Frontface Culling", default=False,
         description="Hide front-facing polygons",
@@ -3727,7 +4150,8 @@ def _register_type_property(owner, name, prop):
 
 
 def register_classes():
-    for cls in (BMDMaterialTrack, BMDShaderMatrix, BMDShaderParams,
+    for cls in (BMDIndirectStage, BMDIndirectMatrix, BMDIndirectTevStage,
+                BMDMaterialTrack, BMDShaderMatrix, BMDShaderParams,
                 BMDMaterialProps, BMDImageProps, BMDTextureSlot,
                 BMD_VertexFormatSettings):
         try:
@@ -3793,7 +4217,8 @@ def unregister_classes():
 
     for cls in (BMD_VertexFormatSettings, BMDTextureSlot,
                 BMDImageProps, BMDMaterialProps, BMDShaderParams,
-                BMDShaderMatrix, BMDMaterialTrack):
+                BMDShaderMatrix, BMDMaterialTrack, BMDIndirectTevStage,
+                BMDIndirectMatrix, BMDIndirectStage):
         try:
             bpy.utils.unregister_class(cls)
         except Exception:

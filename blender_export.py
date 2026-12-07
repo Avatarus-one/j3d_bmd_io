@@ -1363,6 +1363,10 @@ class _MaterialCollector:
                           1 if bl_mat.bmd.depth_write else 0, 0xFF]
             d["zCompLoc"] = 1 if bl_mat.bmd.z_comp_loc else 0
             d["dither"] = 1 if bl_mat.bmd.dither else 0
+            from . import blender_mat
+            fog = blender_mat._fog_props(bl_mat)
+            if fog is not None:
+                d["fog"] = fog
         return d, name
 
     def finish(self):
