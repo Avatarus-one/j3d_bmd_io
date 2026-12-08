@@ -60,12 +60,32 @@ def _material_actions(material):
     animation_data = material.animation_data
     if animation_data is not None:
         add(animation_data.action)
+        try:
+            for nla_track in animation_data.nla_tracks:
+                for strip in nla_track.strips:
+                    add(strip.action)
+        except Exception:
+            pass
     for action in bpy.data.actions:
         try:
             if action.get("j3d_material") == material.name:
                 add(action)
         except Exception:
             pass
+    try:
+        from . import animation_registry
+
+        for obj in bpy.data.objects:
+            registry = getattr(obj, "j3d_animations", None)
+            if registry is None:
+                continue
+            for entry in registry.animations:
+                for track in entry.tracks:
+                    if (track.format in animation_registry.MATERIAL_FORMATS
+                            and track.target == material.name):
+                        add(bpy.data.actions.get(track.action_name))
+    except Exception:
+        pass
     return actions
 
 
@@ -379,6 +399,59 @@ def reset_matrix(material, index):
 def remove_matrix_values(material, index):
     """Drop the stored vector after its BTK track is removed."""
     bc.clear_btk_values(material, int(index))
+
+
+def move_matrix(material, old, new):
+    """Move one BTK matrix's values and curves to another matrix index."""
+    if material is None:
+        return False
+    old = int(old)
+    new = int(new)
+    if old == new:
+        return True
+    if not (0 <= old < bc.BTK_MATRIX_COUNT
+            and 0 <= new < bc.BTK_MATRIX_COUNT):
+        return False
+    values = value_vector(material, old)
+    old_path = bc.btk_curve_path(old)
+    new_path = bc.btk_curve_path(new)
+    moved_actions = []
+    for action in _material_actions(material):
+        moved = False
+        for curve in list(action.fcurves):
+            if _curve_matrix(curve.data_path) != old:
+                continue
+            try:
+                curve.data_path = new_path
+                curve.update()
+                moved = True
+            except Exception:
+                return False
+        if moved:
+            moved_actions.append(action)
+    animation_data = material.animation_data
+    if animation_data is not None:
+        for driver in animation_data.drivers:
+            if driver.data_path != old_path:
+                continue
+            try:
+                driver.data_path = new_path
+            except Exception:
+                return False
+        action = animation_data.action
+        if action in moved_actions:
+            # Renaming an F-curve path does not rebuild the animation system's
+            # binding to the custom property.  Re-assigning the action makes
+            # the evaluated values update on the next frame change.
+            animation_data.action = None
+            animation_data.action = action
+    bc.set_btk_values(material, new, values)
+    bc.clear_btk_values(material, old)
+    # The track no longer drives the old matrix; restore its preview from the
+    # stored MAT3 values instead of leaving the last animated frame behind.
+    bm.apply_btk_values(material, old, _base_values(material, old))
+    material[ACTIVE_PROP] = 1
+    return True
 
 
 def clear_values(material):

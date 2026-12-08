@@ -202,6 +202,22 @@ def prepare_material(material):
     update_material(material, bpy.context.scene.frame_current)
 
 
+def refresh_material(material):
+    """Reapply the BPK preview after the material graph was rebuilt."""
+    if material is None:
+        return
+    pointer = material.as_pointer()
+    frame = int(bpy.context.scene.frame_current)
+    held = _HOLD.get(pointer)
+    if held is not None and int(held[0]) == frame:
+        set_field(material, held[1])
+        show_color(material, held[1])
+        return
+    _HOLD.pop(pointer, None)
+    if material.get(ACTIVE_PROP):
+        update_material(material, frame)
+
+
 def _restore_held_color(material, values):
     """Write a held colour back after Blender re-evaluates the action."""
     try:

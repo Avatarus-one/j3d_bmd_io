@@ -554,14 +554,16 @@ def update_material(material, frame, full=False):
         except Exception:
             pass
     else:
-        # Per-frame path: refresh only colors with more than one key.  A
-        # constant color was written once by prepare/reset and never changes.
+        # Per-frame path: refresh every keyed color, including single-key
+        # constants.  A constant still has to be applied after a clip switch,
+        # node rebuild or material reset; _LAST_COLOR suppresses redundant
+        # writes.
         items = []
         for item in curves:
             if item not in COLOR_SET:
                 continue
             try:
-                if any(len(curve.keyframe_points) > 1
+                if any(len(curve.keyframe_points) > 0
                        for curve in curves[item].values()):
                     items.append(item)
             except (ReferenceError, RuntimeError):
@@ -607,16 +609,19 @@ def update_material(material, frame, full=False):
                 invalidate_curves(material)
                 return
             color = tuple(values)
+            constant = not any(
+                len(curve.keyframe_points) > 1
+                for curve in channel_curves.values())
             components = ("rgb", "alpha")
             if not full:
                 animated = set()
                 for channel in (0, 1, 2):
                     curve = channel_curves.get(channel)
-                    if curve is not None and len(curve.keyframe_points) > 1:
+                    if curve is not None and len(curve.keyframe_points) > 0:
                         animated.add("rgb")
                         break
                 curve = channel_curves.get(3)
-                if curve is not None and len(curve.keyframe_points) > 1:
+                if curve is not None and len(curve.keyframe_points) > 0:
                     animated.add("alpha")
                 if not animated:
                     continue
@@ -624,7 +629,8 @@ def update_material(material, frame, full=False):
                                    if name in animated)
             cache_key = (material.as_pointer(), table, index)
             quantized = tuple(int(round(value)) for value in color)
-            if not full and _LAST_COLOR.get(cache_key) == (quantized, components):
+            if (not full and not constant
+                    and _LAST_COLOR.get(cache_key) == (quantized, components)):
                 # The displayed color did not change between these frames.
                 continue
             if full and (table, index) in stored_items:
@@ -892,6 +898,207 @@ def _material_actions(material):
         except Exception:
             pass
     return actions
+
+
+def _color_actions(material):
+    """Every action that can contain this material's color curves."""
+    actions = []
+    seen = set()
+
+    def add(action):
+        if action is None:
+            return
+        try:
+            pointer = action.as_pointer()
+        except Exception:
+            return
+        if pointer in seen:
+            return
+        seen.add(pointer)
+        actions.append(action)
+
+    animation_data = material.animation_data
+    if animation_data is not None:
+        add(animation_data.action)
+        try:
+            for nla_track in animation_data.nla_tracks:
+                for strip in nla_track.strips:
+                    add(strip.action)
+        except Exception:
+            pass
+    for action in bpy.data.actions:
+        try:
+            if action.get("j3d_material") == material.name:
+                add(action)
+        except Exception:
+            pass
+    try:
+        from . import animation_registry
+
+        for obj in bpy.data.objects:
+            registry = getattr(obj, "j3d_animations", None)
+            if registry is None:
+                continue
+            for entry in registry.animations:
+                for track in entry.tracks:
+                    if (track.format in animation_registry.MATERIAL_FORMATS
+                            and track.target == material.name):
+                        add(bpy.data.actions.get(track.action_name))
+    except Exception:
+        pass
+    return actions
+
+
+def _color_path(kind, number):
+    """``(path, table, index)`` for a BPK or BRK color target."""
+    if kind == "BPK":
+        from . import bpk_preview
+
+        return bpk_preview.COLOR_PATH, None, None
+    table, index = bc.brk_track_item(int(number))
+    return bc.brk_curve_path(table, index), table, index
+
+
+def _color_curve_value(value, from_kind, from_table, to_kind, to_table,
+                       channel=0, c_base_raw=None, c_base_display=None):
+    """Convert one normalized F-curve value between color track kinds."""
+    value = float(value)
+    if from_kind == "BPK":
+        if to_kind == "BRK" and to_table == "c":
+            base_raw = (c_base_raw or (0.0,) * 4)[channel]
+            base_display = (c_base_display or (0.0,) * 4)[channel]
+            raw = base_raw + (value - base_display) * 255.0
+            return _clamp_raw(raw) / 255.0
+        return value
+    if to_kind == "BPK":
+        return _raw_component(value * 255.0, True)
+    if from_table == "c" and to_table == "k":
+        return _raw_component(value * 255.0, True)
+    if to_table == "c":
+        if from_table == "c":
+            return value
+        base_raw = (c_base_raw or (0.0,) * 4)[channel]
+        base_display = (c_base_display or (0.0,) * 4)[channel]
+        raw = base_raw + (value - base_display) * 255.0
+        return _clamp_raw(raw) / 255.0
+    return value
+
+
+def retarget_color(material, from_kind, from_no, to_kind, to_no):
+    """Move one color track's values and keys to another color register."""
+    if material is None:
+        return False
+    from_path, from_table, from_index = _color_path(from_kind, from_no)
+    to_path, to_table, to_index = _color_path(to_kind, to_no)
+    if from_path == to_path:
+        return True
+
+    from . import bpk_preview
+
+    if from_kind == "BPK":
+        current_unit = tuple(float(value) for value in material.bmd_bpk_color)
+        current_raw = tuple(_clamp_raw(value * 255.0) for value in current_unit)
+    else:
+        current_raw = tuple(
+            float(value)
+            for value in current_color(material, from_table, from_index))
+    c_base_raw = c_base_display = None
+    if to_kind == "BRK" and to_table == "c":
+        c_base_raw = base_colors(material).get(
+            ("c", to_index), (0.0, 0.0, 0.0, 255.0))
+        c_base_display = tuple(_raw_component(value, True)
+                               for value in c_base_raw)
+    if to_kind == "BPK":
+        target_unit = (tuple(_raw_component(value, True)
+                             for value in current_raw)
+                       if from_kind == "BRK" else current_unit)
+        target_raw = tuple(_clamp_raw(value * 255.0)
+                           for value in target_unit)
+    elif to_table == "k":
+        if from_kind == "BPK":
+            target_raw = tuple(_clamp_raw(value * 255.0)
+                               for value in current_unit)
+        elif from_table == "c":
+            target_raw = tuple(_raw_component(value, True) * 255.0
+                               for value in current_raw)
+        else:
+            target_raw = current_raw
+    else:
+        # Target is a TEV C register.  Keep an explicit C source raw value;
+        # otherwise map the source's displayed colour into the target
+        # register's MAT3 local band, like pasting K/Material Color into C.
+        if from_kind == "BRK" and from_table == "c":
+            target_raw = current_raw
+        else:
+            if from_kind == "BPK":
+                source_unit = current_unit
+            else:
+                source_unit = tuple(
+                    max(0.0, min(255.0, value)) / 255.0
+                    for value in current_raw)
+            target_raw = tuple(
+                _clamp_raw(c_base_raw[channel]
+                           + (source_unit[channel]
+                              - c_base_display[channel]) * 255.0)
+                for channel in range(4))
+
+    moved_actions = []
+    for action in _color_actions(material):
+        moved = False
+        for curve in list(action.fcurves):
+            if curve.data_path != from_path:
+                continue
+            for point in curve.keyframe_points:
+                channel = int(curve.array_index)
+                point.co[1] = _color_curve_value(
+                    point.co[1], from_kind, from_table, to_kind, to_table,
+                    channel, c_base_raw, c_base_display)
+                point.handle_left[1] = _color_curve_value(
+                    point.handle_left[1], from_kind, from_table,
+                    to_kind, to_table, channel, c_base_raw, c_base_display)
+                point.handle_right[1] = _color_curve_value(
+                    point.handle_right[1], from_kind, from_table,
+                    to_kind, to_table, channel, c_base_raw, c_base_display)
+            curve.data_path = to_path
+            curve.update()
+            moved = True
+        if moved:
+            moved_actions.append(action)
+    animation_data = material.animation_data
+    if animation_data is not None:
+        for driver in animation_data.drivers:
+            if driver.data_path != from_path:
+                continue
+            try:
+                driver.data_path = to_path
+            except Exception:
+                return False
+        if animation_data.action in moved_actions:
+            action = animation_data.action
+            animation_data.action = None
+            animation_data.action = action
+
+    if to_kind == "BPK":
+        bpk_preview.set_field(material, target_unit)
+        bpk_preview.show_color(material, target_unit)
+        bpk_preview.release_held_color(material)
+    else:
+        set_field(material, to_table, to_index, target_raw)
+
+    if from_kind == "BPK":
+        base = bpk_preview.base_color(material)
+        bpk_preview.set_field(material, base)
+        bpk_preview.show_color(material, base)
+    else:
+        bc.clear_brk_values(material, from_table, from_index)
+        base = base_colors(material).get(
+            (from_table, from_index),
+            (0.0, 0.0, 0.0, 255.0) if from_table == "c"
+            else (255.0, 255.0, 255.0, 255.0))
+        show_color(material, from_table, from_index, base)
+        release_held_color(material, from_table, from_index)
+    invalidate_curves(material)
+    return True
 
 
 def remove_keys(material):

@@ -14,6 +14,7 @@ import re
 
 import bpy
 from bpy.props import (
+    BoolProperty,
     CollectionProperty,
     EnumProperty,
     IntProperty,
@@ -59,6 +60,12 @@ _COLUMN_WIDTHS = {}
 # Formats that animate material properties and therefore share one action per
 # material and clip.  New material formats are added here.
 MATERIAL_FORMATS = {FORMAT_BTP, FORMAT_BPK, FORMAT_BRK, FORMAT_BTK}
+MATERIAL_FORMAT_ORDER = {
+    FORMAT_BTP: 0,
+    FORMAT_BPK: 1,
+    FORMAT_BRK: 2,
+    FORMAT_BTK: 3,
+}
 
 # Blender ID names are limited to 63 bytes. Uniqueness is inserted before the
 # type suffix so it always stays last.
@@ -396,6 +403,24 @@ def _has_keys(action):
                    for fcurve in action.fcurves)
     except Exception:
         return False
+
+
+def ordered_tracks(tracks):
+    """Tracks with material groups ordered by material and format.
+    """
+    others = []
+    material = []
+    for index, track in enumerate(tracks):
+        if track.format in MATERIAL_FORMATS:
+            material.append((index, track))
+        else:
+            others.append(track)
+    material.sort(key=lambda item: (
+        str(item[1].target).casefold(),
+        MATERIAL_FORMAT_ORDER.get(item[1].format, 99),
+        str(item[1].target),
+        item[0]))
+    return others + [track for _index, track in material]
 
 
 def _owner_meshes(owner):
@@ -1438,6 +1463,285 @@ def copy_animation(context, owner, entry):
     return find_animation(registry, new_entry_name) or new_entry
 
 
+def remove_animation_track(context, owner, entry, fmt, target):
+    """Remove one track (format + target) from an animation entry."""
+    registry = registry_for(owner)
+    if registry is None or entry is None:
+        return False
+    track = _track_for(entry, fmt, target)
+    if track is None or not _track_has_keys(track):
+        return False
+    action = _track_action(track)
+    action_name = track.action_name
+    active = _active_entry(registry)
+    was_active = active is not None and active.name == entry.name
+    shared_elsewhere = (
+        action is not None
+        and _action_used_elsewhere(registry, action_name, exclude=entry))
+
+    if fmt in MATERIAL_FORMATS and action is not None:
+        if shared_elsewhere:
+            # The action is used by another clip; editing its curves would
+            # silently change that clip too.
+            return False
+        bc.clear_material_curves(action, fmt)
+        still_used = any(
+            other.action_name == action_name and other.as_pointer() != track.as_pointer()
+            for other in entry.tracks)
+        if not still_used:
+            _clear_track(owner, track, reset_preview=True)
+    else:
+        _clear_track(owner, track)
+
+    index = next(
+        (i for i, item in enumerate(entry.tracks)
+         if item.as_pointer() == track.as_pointer()), -1)
+    if index < 0:
+        return False
+    entry.tracks.remove(index)
+
+    if not shared_elsewhere:
+        _delete_unused_action(registry, action)
+
+    if was_active:
+        activate_animation(context, owner, entry)
+    return True
+
+
+def _delete_unused_action(registry, action):
+    """Remove a free action datablock that no registry track references."""
+    if action is None:
+        return
+    if _action_used_elsewhere(registry, action.name):
+        return
+    if action.users > 1 or _action_is_assigned(action):
+        return
+    try:
+        bpy.data.actions.remove(action)
+    except Exception:
+        pass
+
+
+def _copy_material_curves(source, target, formats, internals=None):
+    """Copy curves of the selected material *formats* into another action.
+
+    *internals* optionally limits copying to the named internal tracks; it is
+    either a set of keys or a ``{format: set(keys)}`` mapping.
+    """
+    if source is None or target is None:
+        return
+    for curve in source.fcurves:
+        fmt = bc.material_curve_format(curve.data_path)
+        if fmt not in formats:
+            continue
+        if internals is not None:
+            allowed = (internals.get(fmt) if isinstance(internals, dict)
+                       else internals)
+            if allowed is not None:
+                key = _material_internal_key(fmt, curve.data_path)
+                if key not in allowed:
+                    continue
+        if target.fcurves.find(curve.data_path,
+                               index=curve.array_index) is not None:
+            continue
+        group = curve.group.name if curve.group is not None else ""
+        new = target.fcurves.new(curve.data_path, index=curve.array_index,
+                                 action_group=group)
+        new.extrapolation = curve.extrapolation
+        for key in curve.keyframe_points:
+            point = new.keyframe_points.insert(
+                key.co.x, key.co.y, options={"FAST"})
+            point.interpolation = key.interpolation
+            point.easing = key.easing
+            point.handle_left_type = key.handle_left_type
+            point.handle_right_type = key.handle_right_type
+            point.handle_left = key.handle_left
+            point.handle_right = key.handle_right
+        new.update()
+
+
+def _keep_material_internals(action, fmt, keep):
+    """Remove the *fmt* curves whose internal track is not in *keep*."""
+    if action is None:
+        return
+    if keep is None:
+        return
+    for curve in list(action.fcurves):
+        if bc.material_curve_format(curve.data_path) != fmt:
+            continue
+        key = _material_internal_key(fmt, curve.data_path)
+        if key not in keep:
+            action.fcurves.remove(curve)
+
+
+def _animation_copy_destination_material(owner, state, name):
+    """Material that should receive copied tracks.
+
+    A material that is still shared with another model is copied for this owner
+    before its first animation track is added; the other model keeps the
+    original material and its own animation.
+    """
+    material = bpy.data.materials.get(str(name))
+    if material is None or owner is None:
+        return str(name)
+    registry = registry_for(owner)
+    if registry is not None:
+        for entry in registry.animations:
+            for track in entry.tracks:
+                if (track.format in MATERIAL_FORMATS
+                        and track.target == material.name
+                        and _track_has_keys(track)):
+                    return material.name
+    from . import blender_mat
+    if blender_mat._other_material_owner(material, owner) is None:
+        return material.name
+    blender_mat.ensure_owner_material_copies(owner, materials={material})
+    for candidate in bc.owner_materials(owner):
+        if candidate is material:
+            return material.name
+        if str(candidate.get(bc.MATERIAL_COPY_OF_PROP) or "") == material.name:
+            return candidate.name
+    return material.name
+
+
+def copy_animation_tracks(context, owner, source_entry, target_entry,
+                          format_targets, new_name=None):
+    """Copy selected tracks into a new/existing clip.
+
+    Each entry of *format_targets* is ``(format, target)`` for a whole track,
+    ``(format, target, internal)`` for one internal material track (a BRK
+    register, a BTK matrix or a BTP slot), or
+    ``(format, source_target, internal, dest_target)`` when a material group is
+    retargeted to another material.
+    """
+    registry = registry_for(owner)
+    if registry is None or source_entry is None or not format_targets:
+        return None
+
+    created = target_entry is None
+    if created:
+        base = str(new_name or "").strip() or copy_name(registry,
+                                                        source_entry.name)
+        target_entry = _new_entry(registry, base, source_entry.frame_start,
+                                  source_entry.frame_end,
+                                  source_entry.loop_mode)
+        target_name = target_entry.name
+        target_entry = find_animation(registry, target_name) or target_entry
+        _apply_loop_mode(target_entry)
+    target_name = target_entry.name
+
+    existing_simple = {(track.format, track.target)
+                       for track in target_entry.tracks
+                       if (_track_has_keys(track)
+                           and track.format not in MATERIAL_FORMATS)}
+    existing_internals = {}
+    for track in target_entry.tracks:
+        if not _track_has_keys(track):
+            continue
+        if track.format not in MATERIAL_FORMATS:
+            continue
+        keys = _track_internal_keys(_track_action(track), track.format)
+        if keys:
+            existing_internals.setdefault(
+                (track.format, track.target), set()).update(keys)
+
+    wanted_simple = []
+    wanted_internal = {}
+    for entry in format_targets:
+        if len(entry) == 2:
+            fmt, source_target = entry
+            internal = None
+            dest_target = source_target
+        elif len(entry) == 3:
+            fmt, source_target, internal = entry
+            dest_target = source_target
+        else:
+            fmt, source_target, internal, dest_target = entry
+        fmt = str(fmt)
+        source_target = str(source_target)
+        dest_target = str(dest_target)
+        if fmt in MATERIAL_FORMATS:
+            if internal is None:
+                track = _track_for(source_entry, fmt, source_target)
+                keys = (_track_internal_keys(_track_action(track), fmt)
+                        if track is not None else set())
+            else:
+                keys = {str(internal)}
+            keys -= existing_internals.get((fmt, dest_target), set())
+            if keys:
+                data = wanted_internal.setdefault(
+                    (fmt, dest_target),
+                    {"source": source_target, "keys": set()})
+                data["keys"].update(keys)
+        elif (fmt, dest_target) not in existing_simple:
+            wanted_simple.append((fmt, source_target, dest_target))
+
+    if not wanted_simple and not wanted_internal:
+        return target_entry if not created else None
+
+    material_groups = {}
+    for fmt, source_target, dest_target in wanted_simple:
+        track = _track_for(source_entry, fmt, source_target)
+        if track is None or not _track_has_keys(track):
+            continue
+        old = _track_action(track)
+        if old is None:
+            continue
+        new = old.copy()
+        new.use_fake_user = True
+        new.name = _unique_action_name(target_entry.name, fmt, new,
+                                       dest_target)
+        _tag_action(new, fmt, dest_target, target_entry.name)
+        _set_track(target_entry, fmt, dest_target, new.name)
+
+    for (fmt, dest_target), data in wanted_internal.items():
+        track = _track_for(source_entry, fmt, data["source"])
+        if track is None or not _track_has_keys(track):
+            continue
+        material_groups.setdefault(
+            (dest_target, track.action_name), {}).setdefault(
+                fmt, set()).update(data["keys"])
+
+    for (target, action_name), formats in material_groups.items():
+        source_action = bpy.data.actions.get(action_name)
+        if source_action is None:
+            continue
+        target_action = None
+        for track in target_entry.tracks:
+            if (track.target == target and track.format in MATERIAL_FORMATS):
+                candidate = _track_action(track)
+                if candidate is not None:
+                    target_action = candidate
+                    break
+        if target_action is None:
+            target_action = source_action.copy()
+            target_action.use_fake_user = True
+            for other in MATERIAL_FORMATS:
+                if other in formats:
+                    _keep_material_internals(target_action, other,
+                                             formats[other])
+                else:
+                    bc.clear_material_curves(target_action, other)
+            target_action.name = _unique_action_name(
+                target_entry.name, next(iter(formats)), target_action, target)
+        else:
+            _copy_material_curves(source_action, target_action, set(formats),
+                                  formats)
+            target_action.use_fake_user = True
+        for fmt in sorted(formats):
+            _set_track(target_entry, fmt, target, target_action.name)
+            _tag_action(target_action, fmt, target, target_entry.name)
+
+    _select_entry(registry, target_entry)
+    if created:
+        sort_animations(registry)
+        result = find_animation(registry, target_name) or target_entry
+        activate_animation(context, owner, result)
+        return result
+    activate_animation(context, owner, target_entry)
+    return target_entry
+
+
 def delete_animation(context, owner, entry):
     migrate_registry(owner)
     registry = registry_for(owner)
@@ -1761,26 +2065,858 @@ class BMD_OT_animation_new(Operator):
         return {"FINISHED"}
 
 
+_ANIMATION_COPY_UPDATING = False
+
+
+def _animation_copy_guarded(func, *args, **kwargs):
+    """Run a state mutation without re-entering the selection callback."""
+    global _ANIMATION_COPY_UPDATING
+    previous = _ANIMATION_COPY_UPDATING
+    _ANIMATION_COPY_UPDATING = True
+    try:
+        return func(*args, **kwargs)
+    finally:
+        _ANIMATION_COPY_UPDATING = previous
+
+
+def _animation_copy_state_from(item):
+    return getattr(getattr(item, "id_data", None), "bmd_anim_copy_state",
+                   None)
+
+
+def _animation_copy_target_entry(state):
+    owner = (bpy.data.objects.get(state.source_owner)
+             if state is not None and state.source_owner else None)
+    registry = registry_for(owner)
+    if registry is None or state.target_entry == "__new__":
+        return None
+    if state.target_entry == "__same__":
+        return find_animation(registry, state.source_entry)
+    return find_animation(registry, state.target_entry)
+
+
+def _animation_copy_target_maps(target):
+    """Internal material tracks and simple tracks present in *target*."""
+    internals = {}
+    simple = set()
+    if target is None:
+        return internals, simple
+    for track in target.tracks:
+        if not _track_has_keys(track):
+            continue
+        if track.format in MATERIAL_FORMATS:
+            keys = _track_internal_keys(_track_action(track), track.format)
+            if keys:
+                internals.setdefault(
+                    (track.format, track.target), set()).update(keys)
+        else:
+            simple.add((track.format, track.target))
+    return internals, simple
+
+
+def _animation_copy_value(row, key):
+    if isinstance(row, dict):
+        return row.get(key)
+    return getattr(row, key, None)
+
+
+def _animation_copy_conflict_state(rows, target_internals):
+    """Internal/group conflicts for ordered copy rows.
+
+    Duplicate destinations are resolved like the destination's own tracks: the
+    first group that targets a material owns a given internal track, later
+    groups with the same track are disabled.
+    """
+    dest_for_group = {}
+    for row in rows:
+        if _animation_copy_value(row, "kind") == "group":
+            fmt = _animation_copy_value(row, "format")
+            target = _animation_copy_value(row, "target")
+            dest_for_group[(fmt, target)] = (
+                _animation_copy_value(row, "dest_material") or target)
+
+    claimed = set()
+    internal_conflict = {}
+    group_children = {}
+    for row in rows:
+        if _animation_copy_value(row, "kind") != "internal":
+            continue
+        fmt = _animation_copy_value(row, "format")
+        parent = (_animation_copy_value(row, "parent_format"),
+                  _animation_copy_value(row, "parent_target"))
+        dest = dest_for_group.get(parent, parent[1])
+        internal = _animation_copy_value(row, "internal")
+        key = (fmt, dest, internal)
+        conflict = internal in target_internals.get((fmt, dest), set())
+        if key in claimed:
+            conflict = True
+        else:
+            claimed.add(key)
+        row_key = (parent[0], parent[1], internal)
+        internal_conflict[row_key] = conflict
+        group_children.setdefault(parent, []).append(conflict)
+
+    group_conflict = {
+        key: bool(conflicts) and all(conflicts)
+        for key, conflicts in group_children.items()}
+    return internal_conflict, group_conflict
+
+
+def _animation_copy_material_items(self, context):
+    """Materials of the current armature for the group's destination menu."""
+    state = _animation_copy_state_from(self)
+    owner = (bpy.data.objects.get(state.source_owner)
+             if state is not None and state.source_owner else None)
+    names = []
+    seen = set()
+    for material in bc.owner_materials(owner):
+        if material.name in seen:
+            continue
+        seen.add(material.name)
+        names.append(material.name)
+    target = str(getattr(self, "target", "") or "")
+    if target and target not in seen:
+        names.append(target)
+    if not names:
+        return [("__none__", "(no materials)", "")]
+    return [(name, name, "") for name in names]
+
+
+def _animation_copy_dest_material_updated(self, context):
+    global _ANIMATION_COPY_UPDATING
+    if _ANIMATION_COPY_UPDATING or self.kind != "group":
+        return
+    state = _animation_copy_state_from(self)
+    if state is None:
+        return
+    target = _animation_copy_target_entry(state)
+    target_internals, _target_simple = _animation_copy_target_maps(target)
+    internal_conflicts, group_conflicts = _animation_copy_conflict_state(
+        list(state.tracks), target_internals)
+    _ANIMATION_COPY_UPDATING = True
+    try:
+        for item in state.tracks:
+            if item.kind != "internal":
+                continue
+            was_conflict = bool(item.conflict)
+            conflict = internal_conflicts.get(
+                (item.parent_format, item.parent_target, item.internal),
+                False)
+            item.conflict = conflict
+            if conflict:
+                item.selected = False
+            elif was_conflict:
+                item.selected = True
+        for item in state.tracks:
+            if item.kind != "group":
+                continue
+            key = (item.format, item.target)
+            item.conflict = group_conflicts.get(key, False)
+            children = [child for child in state.tracks
+                        if child.kind == "internal"
+                        and (child.parent_format, child.parent_target) == key]
+            item.selected = _animation_copy_group_selected(children)
+    finally:
+        _ANIMATION_COPY_UPDATING = False
+    _animation_copy_rebuild_result(state)
+
+
+def _animation_copy_group_selected(children):
+    """True while at least one selectable internal track is checked."""
+    return any(child.selected for child in children if not child.conflict)
+
+
+def _animation_copy_selection_updated(self, context):
+    global _ANIMATION_COPY_UPDATING
+    if _ANIMATION_COPY_UPDATING:
+        return
+    state = getattr(self.id_data, "bmd_anim_copy_state", None)
+    if state is None:
+        return
+    _ANIMATION_COPY_UPDATING = True
+    try:
+        if self.kind == "group":
+            key = (self.format, self.target)
+            value = bool(self.selected)
+            for item in state.tracks:
+                if (item.kind == "internal" and not item.conflict
+                        and (item.parent_format, item.parent_target) == key):
+                    item.selected = value
+            children = [item for item in state.tracks
+                        if item.kind == "internal"
+                        and (item.parent_format, item.parent_target) == key]
+            self.selected = _animation_copy_group_selected(children)
+        elif self.kind == "internal":
+            key = (self.parent_format, self.parent_target)
+            children = [item for item in state.tracks
+                        if item.kind == "internal"
+                        and (item.parent_format, item.parent_target) == key]
+            group = next((item for item in state.tracks
+                          if item.kind == "group"
+                          and (item.format, item.target) == key), None)
+            if group is not None:
+                group.selected = _animation_copy_group_selected(children)
+    finally:
+        _ANIMATION_COPY_UPDATING = False
+    _animation_copy_rebuild_result(state)
+
+
+class BMDAnimationCopyTrack(PropertyGroup):
+    """One dialog row for the Copy Animation lists."""
+
+    kind: StringProperty(default="source")
+    format: StringProperty()
+    target: StringProperty()
+    action_name: StringProperty()
+    parent_format: StringProperty()
+    parent_target: StringProperty()
+    internal: StringProperty()
+    internal_label: StringProperty()
+    origin: StringProperty(default="source")
+    expanded: BoolProperty(default=True)
+    dest_material: EnumProperty(
+        name="Material", items=_animation_copy_material_items,
+        description="Material that receives this group's animation tracks",
+        update=_animation_copy_dest_material_updated)
+    selected: BoolProperty(default=True, update=_animation_copy_selection_updated)
+    conflict: BoolProperty(default=False)
+
+
+def _material_internal_key(fmt, path):
+    """Stable key of one internal material track (BRK register, BTK matrix)."""
+    if fmt == "BPK":
+        return "color" if path == bc.BPK_COLOR_PATH else None
+    if fmt == "BRK":
+        item = bc.brk_curve_item(path)
+        return f"{item[0]}{item[1]}" if item is not None else None
+    if fmt == "BTP":
+        slot = bc.btp_curve_slot_from_path(path)
+        return f"s{slot}" if slot is not None else None
+    if fmt == "BTK":
+        index = bc.btk_curve_index(path)
+        return f"m{index}" if index is not None else None
+    return None
+
+
+def _material_internal_label(fmt, key):
+    try:
+        number = int(key[1:])
+    except (TypeError, ValueError):
+        number = 0
+    if fmt == "BPK":
+        return "Material Color"
+    if fmt == "BRK":
+        return f"TEV Color {bc.brk_track_label(bc.brk_track_number(key[0], number))}"
+    if fmt == "BTP":
+        return f"Texture Index [{number}]"
+    if fmt == "BTK":
+        return f"Tex Mtx {number}"
+    return key
+
+
+def _material_internal_sort(key):
+    if key == "color":
+        return (0, 0)
+    try:
+        number = int(key[1:])
+    except (TypeError, ValueError):
+        number = 0
+    if key[:1] in ("c", "k"):
+        return (1 if key[0] == "c" else 2, number)
+    return (3, number)
+
+
+def _track_internal_items(action, fmt):
+    """``(key, label)`` pairs of the internal tracks present in *action*."""
+    found = {}
+    if action is None:
+        return []
+    try:
+        curves = list(action.fcurves)
+    except Exception:
+        return []
+    for curve in curves:
+        if bc.material_curve_format(curve.data_path) != fmt:
+            continue
+        key = _material_internal_key(fmt, curve.data_path)
+        if key is not None:
+            found[key] = _material_internal_label(fmt, key)
+    return [(key, found[key])
+            for key in sorted(found, key=_material_internal_sort)]
+
+
+def _track_internal_keys(action, fmt):
+    return {key for key, _label in _track_internal_items(action, fmt)}
+
+
+class BMD_UL_animation_copy_source(UIList):
+    """Source tracks of the Copy Animation dialog (scrollable list)."""
+
+    bl_idname = "BMD_UL_animation_copy_source"
+
+    def filter_items(self, context, data, propname):
+        rows = getattr(data, propname)
+        expanded = {(row.format, row.target): bool(row.expanded)
+                    for row in rows if row.kind == "group"}
+        flags = []
+        for row in rows:
+            if row.kind == "internal":
+                visible = expanded.get(
+                    (row.parent_format, row.parent_target), True)
+            else:
+                visible = row.kind in {"group", "simple"}
+            flags.append(self.bitflag_filter_item if visible else 0)
+        return flags, []
+
+    def draw_item(self, context, layout, data, item, icon, active_data,
+                  active_propname, index, flt_flag=0):
+        row = layout.row(align=True)
+        if item.kind == "group":
+            check = row.row(align=True)
+            check.enabled = not item.conflict
+            check.prop(item, "selected", text="")
+            row.prop(item, "expanded", text="",
+                     icon="TRIA_DOWN" if item.expanded else "TRIA_RIGHT",
+                     emboss=False)
+            split = row.split(factor=0.5, align=True)
+            split.label(text=f"{item.format}: {item.target}")
+            split.prop(item, "dest_material", text="")
+            return
+        if item.kind == "simple":
+            row.enabled = not item.conflict
+            row.prop(item, "selected", text="")
+            row.label(text=f"{item.format}: {item.target}",
+                      icon=FORMAT_ICONS.get(item.format, "DOT"))
+            return
+        if item.kind != "internal":
+            return
+        row.label(text="", icon="BLANK1")
+        row.enabled = not item.conflict
+        row.prop(item, "selected", text="")
+        row.label(text=item.internal_label,
+                  icon=FORMAT_ICONS.get(item.format, "DOT"))
+
+
+class BMD_UL_animation_copy_result(UIList):
+    """Result tracks of the Copy Animation dialog (scrollable list)."""
+
+    bl_idname = "BMD_UL_animation_copy_result"
+
+    def filter_items(self, context, data, propname):
+        rows = getattr(data, propname)
+        expanded = {(row.format, row.target): bool(row.expanded)
+                    for row in rows if row.kind == "group"}
+        flags = []
+        for row in rows:
+            if row.kind == "internal":
+                visible = expanded.get(
+                    (row.parent_format, row.parent_target), True)
+            else:
+                visible = row.kind in {"group", "simple"}
+            flags.append(self.bitflag_filter_item if visible else 0)
+        return flags, []
+
+    def draw_item(self, context, layout, data, item, icon, active_data,
+                  active_propname, index, flt_flag=0):
+        row = layout.row(align=True)
+        if item.kind == "group":
+            key = (item.format, item.target)
+            has_source = any(
+                child.kind == "internal" and child.origin != "target"
+                and (child.parent_format, child.parent_target) == key
+                for child in data.result_tracks)
+            row.prop(item, "expanded", text="",
+                     icon="TRIA_DOWN" if item.expanded else "TRIA_RIGHT",
+                     emboss=False)
+            name = row.row()
+            name.enabled = has_source
+            name.label(text=f"{item.format}: {item.target}")
+            return
+        if item.kind == "internal":
+            row.label(text="", icon="BLANK1")
+            row.enabled = item.origin != "target"
+            row.label(text=item.internal_label,
+                      icon=FORMAT_ICONS.get(item.format, "DOT"))
+            return
+        if item.kind == "simple":
+            row.enabled = item.origin != "target"
+            row.label(text=f"{item.format}: {item.target}",
+                      icon=FORMAT_ICONS.get(item.format, "DOT"))
+
+
+_RESULT_ACTIVE_GUARD = False
+
+
+def _animation_copy_result_active_updated(self, context):
+    global _RESULT_ACTIVE_GUARD
+    if _RESULT_ACTIVE_GUARD or self.active_result < 0:
+        return
+    _RESULT_ACTIVE_GUARD = True
+    try:
+        self.active_result = -1
+    finally:
+        _RESULT_ACTIVE_GUARD = False
+
+
+def _animation_copy_source_items(self, context):
+    owner = (bpy.data.objects.get(self.source_owner)
+             if self.source_owner else None)
+    if owner is None:
+        owner = context_owner(context)
+    registry = registry_for(owner)
+    items = []
+    if registry is not None:
+        for entry in registry.animations:
+            items.append((entry.name, entry_display_name(entry),
+                          "Use this animation as the copy source"))
+    return items
+
+
+def _animation_copy_target_items(self, context):
+    owner = (bpy.data.objects.get(self.source_owner)
+             if self.source_owner else None)
+    if owner is None:
+        owner = context_owner(context)
+    registry = registry_for(owner)
+    items = [("__new__", "New Animation", "Create a new animation"),
+             ("__same__", "Same Animation",
+              "Copy tracks inside the source animation")]
+    if registry is not None:
+        for entry in registry.animations:
+            items.append((entry.name, entry_display_name(entry),
+                          "Copy tracks into this animation"))
+    return items
+
+
+def _animation_copy_state_target_updated(self, context):
+    _animation_copy_refresh(self)
+
+
+def _animation_copy_state_source_updated(self, context):
+    owner = (bpy.data.objects.get(self.source_owner)
+             if self.source_owner else None)
+    registry = registry_for(owner)
+    entry = (find_animation(registry, self.source_entry)
+             if registry is not None else None)
+    if entry is not None:
+        self.new_name = entry_display_name(entry)
+    _animation_copy_populate_source(self, context)
+
+
+class BMDAnimationCopyState(PropertyGroup):
+    """Persistent state of the Copy Animation destination dialog."""
+
+    source_owner: StringProperty()
+    source_entry: EnumProperty(
+        name="Source Animation", items=_animation_copy_source_items,
+        update=_animation_copy_state_source_updated)
+    target_entry: EnumProperty(
+        name="Destination", items=_animation_copy_target_items,
+        update=_animation_copy_state_target_updated)
+    new_name: StringProperty(name="Name")
+    tracks: CollectionProperty(type=BMDAnimationCopyTrack)
+    result_tracks: CollectionProperty(type=BMDAnimationCopyTrack)
+    active_source: IntProperty(default=0, min=0)
+    active_result: IntProperty(default=-1, min=-1,
+                               update=_animation_copy_result_active_updated)
+
+
+def _animation_copy_populate_source(self, context):
+    return _animation_copy_guarded(_animation_copy_populate_source_impl,
+                                   self, context)
+
+
+def _animation_copy_populate_source_impl(self, context):
+    owner = (bpy.data.objects.get(self.source_owner)
+             if self.source_owner else None)
+    registry = registry_for(owner)
+    entry = (find_animation(registry, self.source_entry)
+             if registry is not None else None)
+
+    while len(self.tracks):
+        self.tracks.remove(0)
+    while len(self.result_tracks):
+        self.result_tracks.remove(0)
+    if entry is not None:
+        for track in ordered_tracks(entry.tracks):
+            if not _track_has_keys(track):
+                continue
+            fmt = track.format
+            if fmt in MATERIAL_FORMATS:
+                internals = _track_internal_items(
+                    _track_action(track), fmt)
+                if not internals:
+                    continue
+                group = self.tracks.add()
+                group.kind = "group"
+                group.format = fmt
+                group.target = track.target
+                group.action_name = track.action_name
+                group.expanded = True
+                group.dest_material = track.target
+                group.selected = False
+                for key, label in internals:
+                    item = self.tracks.add()
+                    item.kind = "internal"
+                    item.format = fmt
+                    item.target = track.target
+                    item.action_name = track.action_name
+                    item.parent_format = fmt
+                    item.parent_target = track.target
+                    item.internal = key
+                    item.internal_label = label
+                    item.origin = "source"
+                    item.selected = True
+                    item.conflict = False
+                group.selected = True
+            else:
+                item = self.tracks.add()
+                item.kind = "simple"
+                item.format = fmt
+                item.target = track.target
+                item.action_name = track.action_name
+                item.origin = "source"
+                item.selected = True
+                item.conflict = False
+    self.active_source = 0
+    _animation_copy_refresh(self)
+
+
+def _animation_copy_source_updated(self, context):
+    _animation_copy_populate_source(self, context)
+
+
+def _animation_copy_refresh(self):
+    return _animation_copy_guarded(_animation_copy_refresh_impl, self)
+
+
+def _animation_copy_refresh_impl(self):
+    target = _animation_copy_target_entry(self)
+
+    # Keep the expanded state of result groups across destination changes.
+    expanded = {}
+    for item in self.result_tracks:
+        if item.kind == "group":
+            expanded[(item.format, item.target)] = bool(item.expanded)
+
+    rows = []
+    for item in self.tracks:
+        rows.append({
+            "kind": item.kind, "format": item.format,
+            "target": item.target, "action_name": item.action_name,
+            "parent_format": item.parent_format,
+            "parent_target": item.parent_target,
+            "internal": item.internal,
+            "internal_label": item.internal_label,
+            "origin": item.origin, "expanded": bool(item.expanded),
+            "dest_material": item.dest_material,
+            "selected": bool(item.selected),
+            "conflict": bool(item.conflict),
+        })
+
+    target_internals, target_simple = _animation_copy_target_maps(target)
+    internal_conflicts, group_conflict = _animation_copy_conflict_state(
+        rows, target_internals)
+
+    while len(self.tracks):
+        self.tracks.remove(0)
+    while len(self.result_tracks):
+        self.result_tracks.remove(0)
+
+    for row in rows:
+        kind = row["kind"]
+        item = self.tracks.add()
+        item.kind = kind
+        item.format = row["format"]
+        item.target = row["target"]
+        item.action_name = row["action_name"]
+        item.parent_format = row["parent_format"]
+        item.parent_target = row["parent_target"]
+        item.internal = row["internal"]
+        item.internal_label = row["internal_label"]
+        item.origin = row["origin"]
+        item.expanded = row["expanded"]
+        item.dest_material = row["dest_material"]
+        item.selected = row["selected"]
+        item.conflict = row["conflict"]
+        if kind == "group":
+            item.conflict = group_conflict.get(
+                (row["format"], row["target"]), False)
+        elif kind == "internal":
+            conflict = internal_conflicts.get(
+                (row["parent_format"], row["parent_target"],
+                 row["internal"]), False)
+            item.conflict = conflict
+            if conflict:
+                item.selected = False
+            elif row["conflict"]:
+                item.selected = True
+        elif kind == "simple":
+            conflict = (row["format"], row["target"]) in target_simple
+            item.conflict = conflict
+            if conflict:
+                item.selected = False
+            elif row["conflict"]:
+                item.selected = True
+
+    # A group checkbox mirrors its enabled internal tracks.
+    for item in self.tracks:
+        if item.kind != "group":
+            continue
+        key = (item.format, item.target)
+        children = [child for child in self.tracks
+                    if (child.kind == "internal"
+                        and (child.parent_format, child.parent_target) == key)]
+        item.selected = _animation_copy_group_selected(children)
+
+    _animation_copy_rebuild_result(self, target, expanded)
+    self.active_source = 0
+    self.active_result = -1
+
+
+def _animation_copy_rebuild_result(self, target=None, expanded=None):
+    return _animation_copy_guarded(_animation_copy_rebuild_result_impl,
+                                   self, target, expanded)
+
+
+def _animation_copy_rebuild_result_impl(self, target=None, expanded=None):
+    if target is None:
+        target = _animation_copy_target_entry(self)
+    if expanded is None:
+        expanded = {}
+        for item in self.result_tracks:
+            if item.kind == "group":
+                expanded[(item.format, item.target)] = bool(item.expanded)
+
+    while len(self.result_tracks):
+        self.result_tracks.remove(0)
+
+    order = []
+    groups = {}
+    keys = set()
+
+    def add_group(fmt, target_name, origin):
+        key = (fmt, target_name)
+        if key not in groups:
+            groups[key] = {"origin": origin, "children": []}
+            order.append(("group", fmt, target_name))
+        return groups[key]
+
+    def add_simple(fmt, target_name, origin):
+        marker = (fmt, target_name, None)
+        if marker in keys:
+            return
+        keys.add(marker)
+        order.append(("simple", fmt, target_name, origin))
+
+    def add_internal(fmt, target_name, key, label, origin):
+        marker = (fmt, target_name, key)
+        if marker in keys:
+            return
+        keys.add(marker)
+        group = add_group(fmt, target_name, origin)
+        group["children"].append(
+            {"internal": key, "label": label, "origin": origin})
+
+    if target is not None:
+        for track in ordered_tracks(target.tracks):
+            if not _track_has_keys(track):
+                continue
+            fmt = track.format
+            if fmt in MATERIAL_FORMATS:
+                internals = _track_internal_items(
+                    _track_action(track), fmt)
+                if not internals:
+                    continue
+                add_group(fmt, track.target, "target")
+                for key, label in internals:
+                    add_internal(fmt, track.target, key, label, "target")
+            else:
+                add_simple(fmt, track.target, "target")
+
+    dest_for_group = {
+        (item.format, item.target): (item.dest_material or item.target)
+        for item in self.tracks if item.kind == "group"}
+
+    for item in self.tracks:
+        if item.kind == "simple":
+            if item.selected and not item.conflict:
+                add_simple(item.format, item.target, "source")
+        elif (item.kind == "internal" and item.selected
+                and not item.conflict):
+            dest = dest_for_group.get(
+                (item.parent_format, item.parent_target), item.target)
+            add_internal(item.format, dest, item.internal,
+                         item.internal_label, "source")
+
+    for entry in order:
+        if entry[0] == "simple":
+            _, fmt, target_name, origin = entry
+            row = self.result_tracks.add()
+            row.kind = "simple"
+            row.format = fmt
+            row.target = target_name
+            row.origin = origin
+            row.selected = False
+            continue
+        _, fmt, target_name = entry
+        group_data = groups[(fmt, target_name)]
+        group = self.result_tracks.add()
+        group.kind = "group"
+        group.format = fmt
+        group.target = target_name
+        group.origin = group_data["origin"]
+        group.expanded = expanded.get((fmt, target_name), True)
+        group.selected = False
+        for child in group_data["children"]:
+            row = self.result_tracks.add()
+            row.kind = "internal"
+            row.format = fmt
+            row.target = target_name
+            row.parent_format = fmt
+            row.parent_target = target_name
+            row.internal = child["internal"]
+            row.internal_label = child["label"]
+            row.origin = child["origin"]
+            row.selected = False
+    self.active_result = -1
+
+
+def _animation_copy_state(context):
+    scene = getattr(context, "scene", None)
+    return getattr(scene, "bmd_anim_copy_state", None) if scene is not None else None
+
+
 class BMD_OT_animation_copy(Operator):
     bl_idname = "bmd_shape_keys.animation_copy"
     bl_label = "Copy Animation"
-    bl_description = "Duplicate the active animation"
+    bl_description = "Copy selected tracks into another or a new animation"
     bl_options = {"UNDO"}
+
+    def invoke(self, context, event):
+        owner = context_owner(context)
+        registry = registry_for(owner)
+        state = _animation_copy_state(context)
+        if registry is None or state is None:
+            self.report({"ERROR"}, "Select a mesh or armature")
+            return {"CANCELLED"}
+        entry = _active_entry(registry)
+        if entry is None:
+            self.report({"ERROR"}, "No animation to copy")
+            return {"CANCELLED"}
+        source_tracks = [track for track in entry.tracks
+                         if _track_has_keys(track)]
+        if not source_tracks:
+            self.report({"ERROR"}, "The active animation has no tracks")
+            return {"CANCELLED"}
+
+        state.source_owner = owner.name
+        state.source_entry = entry.name
+        state.target_entry = "__new__"
+        state.new_name = entry_display_name(entry)
+        _animation_copy_populate_source(state, context)
+        return context.window_manager.invoke_props_dialog(
+            self, width=650, confirm_text="Copy")
+
+    def draw(self, context):
+        layout = self.layout
+        state = _animation_copy_state(context)
+        if state is None:
+            layout.label(text="Copy settings are unavailable", icon="ERROR")
+            return
+        layout.use_property_split = False
+
+        layout.prop(state, "source_entry", text="Source Animation")
+        destination = layout.row()
+        destination.alert = (state.target_entry == "__new__"
+                             and not state.new_name.strip())
+        destination.prop(state, "target_entry", text="Destination")
+        if state.target_entry == "__new__":
+            layout.prop(state, "new_name")
+
+        split = layout.split(factor=0.66)
+        left = split.column(align=True)
+        right = split.column(align=True)
+        left.label(text="Source Tracks", icon="IMPORT")
+        right.label(text="Result Tracks", icon="EXPORT")
+        left.template_list(
+            "BMD_UL_animation_copy_source", "",
+            state, "tracks", state, "active_source",
+            rows=10, maxrows=20)
+        right.template_list(
+            "BMD_UL_animation_copy_result", "",
+            state, "result_tracks", state, "active_result",
+            rows=10, maxrows=20)
 
     def execute(self, context):
         owner = context_owner(context)
         registry = registry_for(owner)
+        state = _animation_copy_state(context)
+        if registry is None or state is None:
+            self.report({"ERROR"}, "Select a mesh or armature")
+            return {"CANCELLED"}
+        source = find_animation(registry, state.source_entry)
+        target = _animation_copy_target_entry(state)
+        dest_for_group = {
+            (item.format, item.target): (item.dest_material or item.target)
+            for item in state.tracks if item.kind == "group"}
+        simple_selected = []
+        internal_selected = []
+        for item in state.tracks:
+            if item.kind == "simple":
+                if item.selected and not item.conflict:
+                    simple_selected.append((item.format, item.target))
+            elif item.kind == "internal":
+                if not item.selected or item.conflict:
+                    continue
+                dest = dest_for_group.get(
+                    (item.parent_format, item.parent_target), item.target)
+                if not dest or dest == "__none__":
+                    continue
+                internal_selected.append(
+                    (item.format, item.target, item.internal, dest))
+        resolved = {}
+        for _fmt, _source, _internal, dest in internal_selected:
+            if dest not in resolved:
+                resolved[dest] = _animation_copy_destination_material(
+                    owner, state, dest)
+        selected = simple_selected + [
+            (fmt, source_target, internal,
+             resolved.get(dest, dest))
+            for fmt, source_target, internal, dest in internal_selected]
+        if source is None or not selected:
+            self.report({"ERROR"}, "No tracks selected for copying")
+            return {"CANCELLED"}
+        result = copy_animation_tracks(
+            context, owner, source, target, selected,
+            new_name=state.new_name if target is None else None)
+        if result is None:
+            self.report({"ERROR"}, "Could not copy the selected tracks")
+            return {"CANCELLED"}
+        return {"FINISHED"}
 
+
+class BMD_OT_animation_track_remove(Operator):
+    bl_idname = "bmd_shape_keys.animation_track_remove"
+    bl_label = "Remove Animation Data"
+    bl_description = "Remove this track's animation data from the active animation"
+    bl_options = {"UNDO"}
+
+    entry_name: StringProperty()
+    format: StringProperty()
+    target: StringProperty()
+
+    def execute(self, context):
+        owner = context_owner(context)
+        registry = registry_for(owner)
         if registry is None:
             self.report({"ERROR"}, "Select a mesh or armature")
             return {"CANCELLED"}
-
-        entry = _active_entry(registry)
-
-        if entry is None or copy_animation(context, owner, entry) is None:
-            self.report({"ERROR"}, "No animation to copy")
+        entry = find_animation(registry, self.entry_name) or _active_entry(registry)
+        if entry is None or not remove_animation_track(
+                context, owner, entry, self.format, self.target):
+            self.report({"ERROR"}, "Could not remove this animation data")
             return {"CANCELLED"}
-
         return {"FINISHED"}
 
 
@@ -2425,6 +3561,8 @@ def register_properties():
     _SYNC_SCHEDULED = False
     bpy.types.Object.j3d_animations = PointerProperty(
         type=J3DAnimationRegistry)
+    bpy.types.Scene.bmd_anim_copy_state = PointerProperty(
+        type=BMDAnimationCopyState)
 
     if _load_post_ensure_animations not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_load_post_ensure_animations)
@@ -2455,6 +3593,8 @@ def unregister_properties():
 
     if hasattr(bpy.types.Object, "j3d_animations"):
         del bpy.types.Object.j3d_animations
+    if hasattr(bpy.types.Scene, "bmd_anim_copy_state"):
+        del bpy.types.Scene.bmd_anim_copy_state
 
     try:
         if bpy.app.timers.is_registered(_scan_all_registries):
@@ -2484,7 +3624,12 @@ CLASSES = (
     J3DAnimationItem,
     J3DAnimationRegistry,
     BMD_UL_animations,
+    BMDAnimationCopyTrack,
+    BMDAnimationCopyState,
+    BMD_UL_animation_copy_source,
+    BMD_UL_animation_copy_result,
     BMD_OT_animation_new,
     BMD_OT_animation_copy,
+    BMD_OT_animation_track_remove,
     BMD_OT_animation_delete,
 )

@@ -175,7 +175,7 @@ def _layout_node(tree):
 # Node bounds used by the layout.  These are the sizes the node editor draws
 # (``node.width``/``node.height`` are zero outside a redraw).
 _NODE_WIDTHS = {
-    "TEX_IMAGE": 500.0, "BSDF_PRINCIPLED": 240.0,
+    "TEX_IMAGE": 240.0, "BSDF_PRINCIPLED": 240.0,
 }
 _NODE_HEIGHTS = {
     "VALUE": 60.0, "RGB": 160.0, "VERTEX_COLOR": 100.0,
@@ -197,9 +197,10 @@ def _node_extent(node):
     """Width/height of a node as the node editor draws it (the layout spec)."""
     width = _NODE_WIDTHS.get(node.type, NODE_WIDTH)
     height = _NODE_HEIGHTS.get(node.type, NODE_HEIGHT)
-    if node.type == "TEX_IMAGE" and node.get("bmd_simple_texture"):
-        # A simple preview has no "Texture to TEV" group in its slot.
-        width = 240.0
+    if node.type == "TEX_IMAGE":
+        # Blender may grow the node beyond 240 to fit its controls.  Use the
+        # real drawn width when it is available so neighbours keep the gap.
+        width = max(width, float(getattr(node, "width", 0.0) or 0.0))
     if node.type in ("GROUP_INPUT", "GROUP_OUTPUT"):
         # These grow with their sockets; the plain 140 default is too short
         # for a TEV group (9 sockets), which pushed the first branch row into
@@ -403,7 +404,8 @@ def _place_texture_recovery(nodes, tree):
         texture = _recovery_texture(tree, slot)
         if texture is not None:
             node.location.y = texture.location.y
-            node.location.x = texture.location.x + TEXCOL_OFFSET
+            node.location.x = (texture.location.x
+                               + _node_extent(texture)[0] + H_GAP)
 
 
 # TEV stage row: nothing sits between the stages any more, so their origins
@@ -542,8 +544,8 @@ def _layout_stage_blocks(stage_nodes, stage_set, upstream, outgoing,
 
     Inside a block every node is placed one node-width plus ``H_GAP`` to the
     left of the node it feeds, so a chain reads left-to-right with the same
-    spacing everywhere.  A TEV texture occupies its whole 500-wide slot (the
-    conversion is created inside it), so the slot ends exactly at the stage.
+    spacing everywhere.  The "Texture to TEV" conversion is a normal node in
+    that chain, not extra space reserved inside the texture slot.
     """
     blocks = {}
     for node, (distance, index) in upstream.items():
@@ -574,12 +576,6 @@ def _layout_stage_blocks(stage_nodes, stage_set, upstream, outgoing,
                     consumers.append(base)
                 x = (min(consumers) - width[node] - H_GAP if consumers
                      else base - width[node] - H_GAP)
-                if node.type == "TEX_IMAGE" and _is_tev_texture(node):
-                    # The texture slot reserves room for "Texture to TEV"
-                    # inside itself, so the whole 500-wide block ends at the
-                    # block's right edge and its conversion sits 300 to the
-                    # right.
-                    x = base - width[node]
                 node.location.x = x
 
         bottom = _place_stage_block(block, top, outgoing, stage_set,
@@ -755,10 +751,14 @@ def _layout_with_stages(tree, nodes, order, incoming, outgoing, topological,
                          width, height)
     _place_texture_recovery(nodes, tree)
 
-    left = min(node.location.x for node in nodes)
-    if left:
+    # Keep TEV Stage 1 as the anchor.  Adding nodes on the input side may
+    # extend the graph to the left (negative X); output-side nodes extend to
+    # the right.  Do not normalise to the leftmost node or every added branch
+    # would move the stage row.
+    anchor = stage_nodes[0].location.x
+    if anchor:
         for node in nodes:
-            node.location.x -= left
+            node.location.x -= anchor
 
     _update_tev_frames(tree, upstream)
 
@@ -1493,6 +1493,10 @@ def ensure_texture_node(material, slot, image=None, uv_index=None,
         node.name = name
         node.location = texture_node_location(tree, slot)
     node.label = f"tex{slot}"
+    try:
+        node.width = 240.0
+    except Exception:
+        pass
 
     if image is not None and node.image != image:
         node.image = image
@@ -3011,8 +3015,12 @@ def _shader_parameter_differs(params, updates):
     return False
 
 
-def sync_shader_parameters(material, force=False):
-    """Mirror the active MAT3 values into the panel properties."""
+def sync_shader_parameters(material, force=False, only=None):
+    """Mirror the active MAT3 values into the panel properties.
+
+    *only* optionally limits the sync to a subset of property paths, so a
+    texture-matrix edit does not touch colour fields (and their preview nodes).
+    """
     global _SHADER_SYNCING
 
     if _UNDO_BUSY:
@@ -3020,6 +3028,9 @@ def sync_shader_parameters(material, force=False):
     params, updates = _shader_parameter_updates(material)
     if params is None:
         return False
+    if only is not None:
+        updates = {prop: values for prop, values in updates.items()
+                   if only(prop)}
     if not force and not _shader_parameter_differs(params, updates):
         return False
 
@@ -3286,6 +3297,14 @@ def _shader_matrix_entry(data, index):
     return entry if isinstance(entry, dict) else None
 
 
+def _shader_matrix_default(defaults, table, slot):
+    """Captured matrix, or identity for a matrix created after the capture."""
+    entries = (defaults or {}).get(table) or []
+    if 0 <= slot < len(entries) and isinstance(entries[slot], dict):
+        return entries[slot]
+    return _IDENTITY_TEXMTX
+
+
 def _matrix_generator_info(data, index):
     """Texcoord generator that references texture matrix *index*, if any."""
     table, slot = _shader_matrix_table(index)
@@ -3341,9 +3360,9 @@ def write_matrix_generator_source(material, index, kind, uv):
     if not changed:
         return False
     _write_shader_data(material, data)
-    sync_shader_parameters(material, force=True)
-    if not refresh_material_preview(material):
-        update_indirect_preview(material)
+    sync_shader_parameters(material, force=True,
+                            only=lambda prop: prop.startswith("tex"))
+    _refresh_matrix_slots(material, data, index)
     return True
 
 
@@ -3396,9 +3415,8 @@ def add_matrix_generator(material):
     coords[texcoord] = [1, 4, source, 0xFF]
     data["texGenCount"] = sum(1 for entry in coords[:8] if entry)
     _write_shader_data(material, data)
-    sync_shader_parameters(material, force=True)
-    if not refresh_material_preview(material):
-        update_indirect_preview(material)
+    sync_shader_parameters(material, force=True,
+                           only=lambda prop: prop.startswith("tex"))
     return matrix_index
 
 
@@ -3563,6 +3581,11 @@ def refresh_material_preview(material):
             try:
                 from . import brk_preview
                 brk_preview.refresh_material(material)
+            except Exception:
+                pass
+            try:
+                from . import bpk_preview
+                bpk_preview.refresh_material(material)
             except Exception:
                 pass
         return result
@@ -3984,8 +4007,6 @@ def _shader_usage(data):
 
 def shader_color_parameters(material):
     """All colour rows, with a flag telling whether the shader uses them."""
-    if not has_tev_graph(material):
-        return []
     data = material_data(material)
     if not data:
         return []
@@ -4055,8 +4076,6 @@ def texture_matrix_short_label(data, index):
 
 def shader_matrix_parameters(material):
     """Texture matrices used by the shader, in display order."""
-    if not has_tev_graph(material):
-        return []
     data = material_data(material)
     if not data:
         return []
@@ -4072,9 +4091,9 @@ def generator_matrix_parameters(material):
 
     Unlike :func:`shader_matrix_parameters` this ignores TEV usage, so a
     generator keeps its matrix row even while no stage currently reads it.
+    Simple materials created from Blender nodes have no TEV graph yet but still
+    keep a full MAT3 block, so they must list their generators too.
     """
-    if not has_tev_graph(material):
-        return []
     data = material_data(material)
     if not data:
         return []
@@ -4152,6 +4171,16 @@ def set_texture_matrix(material, slot, matrix_index):
     stages = [stage_index for stage_index, _stage in _used_stages(data)
               if (stage_index < len(orders) and orders[stage_index]
                   and int(orders[stage_index][1]) == int(slot))]
+    adopted = []
+    if not stages:
+        # A simple material created before its first texture has one TEV stage
+        # with an empty texture selector.  Let that stage sample the texture
+        # being assigned instead of refusing the matrix; the same path works
+        # for any material that still has an unused stage.
+        adopted = [stage_index for stage_index, _stage in _used_stages(data)
+                   if (stage_index < len(orders) and orders[stage_index]
+                       and int(orders[stage_index][1]) == 0xFF)]
+        stages = adopted
     if not stages:
         return False
     coords = [entry for entry in (data.get("texCoord") or [])]
@@ -4192,14 +4221,30 @@ def set_texture_matrix(material, slot, matrix_index):
         if int(orders[stage_index][0]) != chosen:
             orders[stage_index][0] = chosen
             changed = True
+        if (stage_index in adopted
+                and int(orders[stage_index][1]) != int(slot)):
+            orders[stage_index][1] = int(slot)
+            changed = True
     if not changed:
         return True
     data["texCoord"] = coords
     data["texGenCount"] = sum(1 for entry in coords[:8] if entry)
     _write_shader_data(material, data)
-    sync_shader_parameters(material, force=True)
-    if not refresh_material_preview(material):
-        update_indirect_preview(material)
+    sync_shader_parameters(material, force=True,
+                           only=lambda prop: prop.startswith("tex"))
+    tree = getattr(material, "node_tree", None)
+    node = tree.nodes.get(f"bmd_tex{int(slot)}") if tree is not None else None
+    if identity and tree is not None:
+        # Detaching the matrix removes its Mapping node; an identity matrix
+        # that is still assigned keeps it.
+        stale = tree.nodes.get(f"bmd_btk_tex{int(slot)}")
+        if stale is not None:
+            tree.nodes.remove(stale)
+    if node is not None:
+        owner = _material_preview_owner(material)
+        unit_scale = _material_scale(material, owner) if owner else 1.0
+        _attach_texgen(material, node, int(slot),
+                       _texgen_info(data, chosen), unit_scale=unit_scale)
     return True
 
 
@@ -4256,9 +4301,8 @@ def remove_matrix_generator(material, matrix_index):
     data["texCoord"] = coords
     data["texGenCount"] = sum(1 for entry in coords[:8] if entry)
     _write_shader_data(material, data)
-    sync_shader_parameters(material, force=True)
-    if not refresh_material_preview(material):
-        update_indirect_preview(material)
+    sync_shader_parameters(material, force=True,
+                           only=lambda prop: prop.startswith("tex"))
     return True
 
 
@@ -5107,11 +5151,11 @@ def indirect_effect_is_default(material, tev, info=None):
     tev = int(tev)
     if info is None:
         info = indirect_default_info(material)
+    item = material.bmd.indirect_tevs[tev]
     entries = list(info.get("TevStages") or [])
     if not (0 <= tev < len(entries)):
-        return True
+        return not bool(item.enabled)
     stage = entries[tev] or {}
-    item = material.bmd.indirect_tevs[tev]
     matrix_id = max(0, min(3, _indirect_int(
         stage.get("IndTexMtxId"), 0)))
     return (
@@ -5576,10 +5620,7 @@ def reset_shader_parameter(material, kind, index):
         table, slot = _shader_matrix_table(index)
         if table is None:
             return False
-        entries = defaults.get(table) or []
-        if not (0 <= slot < len(entries)) or not entries[slot]:
-            return False
-        default = entries[slot]
+        default = _shader_matrix_default(defaults, table, slot)
         current = data.setdefault(table, [])
         while len(current) <= slot:
             current.append(None)
@@ -5641,11 +5682,9 @@ def shader_parameter_is_default(material, kind, index, data=None,
         if table is None:
             return True
         entries = data.get(table) or []
-        default_entries = defaults.get(table) or []
         current = entries[slot] if 0 <= slot < len(entries) else None
-        default = (default_entries[slot]
-                   if 0 <= slot < len(default_entries) else None)
-        if not isinstance(current, dict) or not isinstance(default, dict):
+        default = _shader_matrix_default(defaults, table, slot)
+        if not isinstance(current, dict):
             return True
         for key in ("center", "scale", "rotation", "translation",
                     "projection", "type", "matrix"):
@@ -5794,26 +5833,42 @@ def color_clipboard_raw(data):
                  for component in data["unit"])
 
 
-def color_clipboard_raw_for_table(data, table):
+def color_clipboard_raw_for_table(data, table, material=None, index=0):
     """Raw components suitable for a C or K BRK register.
 
     A signed C value previews as a wrapped/damped GX colour (negative -> low
     byte, >255 -> white).  Pasting it into a K register must use that same
     colour instead of the signed integer, which K would clamp to 0 or 255.
+    When the source has no raw C value (Material Color, a K register or a
+    shader colour), the displayed colour is mapped into the target register's
+    MAT3 local band.
     """
     if data is None:
         return None
+    table = "k" if str(table).lower().startswith("k") else "c"
     raw = color_clipboard_raw(data)
     if raw is None:
         return None
-    if str(table).lower().startswith("k"):
+    if table == "k":
         if data.get("kind") == "BRK" and data.get("table") != "k":
             source = data.get("values") or raw
             return tuple(_bmd_component(value, wrap=True) * 255.0
                          for value in source)
         return tuple(max(0.0, min(255.0, float(component)))
                      for component in raw)
-    return raw
+    if data.get("kind") == "BRK" and data.get("table") == "c":
+        return raw
+    unit = data.get("unit")
+    if material is None or unit is None:
+        return raw
+    base = _shader_color_values(material_data(material) or {},
+                                "tevColor", int(index))
+    base_display = tuple(_bmd_component(value, wrap=True) for value in base)
+    return tuple(
+        max(-32768.0, min(32767.0,
+                          base[channel]
+                          + (unit[channel] - base_display[channel]) * 255.0))
+        for channel in range(4))
 
 
 def color_clipboard_unit(data):
@@ -5936,22 +5991,40 @@ def apply_shader_value_text(material, kind, index, text):
         location = data["location"]
         scale = data["scale"]
         rotation = data["rotation"]
-        write_shader_matrix(
-            material, index,
-            (location[0], location[1], math.radians(rotation),
-             scale[0], scale[1]),
-            center=data.get("center"))
-        if data.get("projection") is not None:
-            write_shader_matrix_part(material, index, "projection",
-                                     data["projection"])
-        if data.get("effect") is not None:
-            write_shader_matrix_part(material, index, "effect",
-                                     data["effect"])
-        if data.get("maya") is not None:
-            write_shader_matrix_part(material, index, "maya", data["maya"])
-        if data.get("matrix"):
-            write_shader_matrix_part(material, index, "matrix",
-                                     data["matrix"])
+        center = data.get("center")
+
+        # Explicit pastes must always write, even if a scheduled parameter
+        # sync happens to be running.  The individual part writers below do
+        # not check the sync guard, so leaving it set could apply everything
+        # except the Center/SRT written by write_shader_matrix().
+        global _SHADER_SYNCING
+        was_syncing = _SHADER_SYNCING
+        _SHADER_SYNCING = False
+        try:
+            write_shader_matrix(
+                material, index,
+                (location[0], location[1], math.radians(rotation),
+                 scale[0], scale[1]),
+                center=center)
+            if data.get("projection") is not None:
+                write_shader_matrix_part(material, index, "projection",
+                                         data["projection"])
+            if data.get("effect") is not None:
+                write_shader_matrix_part(material, index, "effect",
+                                         data["effect"])
+            if data.get("maya") is not None:
+                write_shader_matrix_part(material, index, "maya",
+                                         data["maya"])
+            if data.get("matrix"):
+                write_shader_matrix_part(material, index, "matrix",
+                                         data["matrix"])
+            # Keep the pivot as the final write: some part updates may have
+            # rebuilt the node group from the previous MAT3 entry.
+            if center is not None:
+                write_shader_matrix_part(material, index, "center",
+                                         tuple(center))
+        finally:
+            _SHADER_SYNCING = was_syncing
         sync_shader_parameters(material, force=True)
         return True
 
@@ -6954,7 +7027,10 @@ def _vector_texgen(material, tree, node, slot, info, unit_scale):
         group_node.node_tree = group
     group_node.label = f"{kind} texGen {_matrix_label(info)}"
     _tag_btk(group_node, slot, info)
-    group_node.location = (node.location.x - 780.0, node.location.y - 420.0)
+    group_node.parent = node.parent
+    group_node.location = (
+        node.location.x - _node_extent(group_node)[0] - H_GAP,
+        node.location.y)
     group_node.inputs["Unit Scale"].default_value = (
         float(unit_scale) if source == 0 else 1.0)
     return group_node.outputs["UV"]
@@ -7112,10 +7188,8 @@ def _srgb_to_linear_node(tree, color, name="bmd_tev_linear", location=None):
     return node.outputs["Color"]
 
 
-# A TEV texture is laid out as a 500 x 300 slot (see _NODE_WIDTHS) that
-# reserves room for "Texture to TEV" inside it: the 240-wide image, one gap,
-# the 140-wide conversion and one more gap.
-TEXCOL_OFFSET = 300.0
+# A texture node and its "Texture to TEV" conversion are placed as ordinary
+# neighbours: node width plus one horizontal gap.
 _RECOVERY_UPDATING = False
 _RECOVERY_SIGNATURE = {}
 _UNDO_BUSY = False
@@ -7145,8 +7219,9 @@ def _ensure_texture_recovery(tree, texture_node, slot):
         group_node.label = "Linear → sRGB"
         if frame is not None:
             group_node.parent = frame
-        group_node.location = (texture_node.location.x + TEXCOL_OFFSET,
-                               texture_node.location.y)
+        group_node.location = (
+            texture_node.location.x + _node_extent(texture_node)[0] + H_GAP,
+            texture_node.location.y)
     if not group_node.inputs["Color"].is_linked:
         tree.links.new(texture_node.outputs["Color"],
                        group_node.inputs["Color"])
@@ -7247,14 +7322,19 @@ def refresh_texture_recovery(material, slot=None):
     if _is_simple_preview(material):
         # Simple unlit previews sample the sRGB image directly; the TEV
         # Linear -> sRGB helper belongs only to shader previews.
+        changed = False
         for index in range(8):
             group = tree.nodes.get(_texcol_name(index))
             if group is not None:
                 _drop_texture_recovery(tree, group,
                                        tree.nodes.get(f"bmd_tex{index}"))
+                changed = True
+        if changed:
+            layout_material_tree(material)
         return
     keys = bc.material_texture_keys(material)
     key_images = _image_key_map() if keys else {}
+    changed = False
     _RECOVERY_UPDATING = True
     try:
         for index in (range(8) if slot is None else [int(slot)]):
@@ -7263,6 +7343,7 @@ def refresh_texture_recovery(material, slot=None):
             if texture is None:
                 if group is not None:
                     _drop_texture_recovery(tree, group, None)
+                    changed = True
                 continue
             # Keep copied indirect-map textures on the same image/sampler as
             # the material slot they mirror.
@@ -7291,12 +7372,17 @@ def refresh_texture_recovery(material, slot=None):
             if _image_needs_recovery(image):
                 if group is None and not consumers:
                     continue        # nothing samples the colour yet
+                was_missing = group is None
                 group = _ensure_texture_recovery(tree, texture, index)
                 _retarget_texture_links(tree, texture, group)
+                changed = changed or was_missing
             elif group is not None:
                 _drop_texture_recovery(tree, group, texture)
+                changed = True
     finally:
         _RECOVERY_UPDATING = False
+    if changed:
+        layout_material_tree(material)
 
 
 def _recovery_signature(material, key_images=None):
@@ -7757,15 +7843,17 @@ def apply_texture_transfer(owner_name, material_name, items):
     return applied
 
 
-def ensure_owner_material_copies(owner):
+def ensure_owner_material_copies(owner, materials=None):
     """Give *owner* its own copy of BMD materials shared with another model.
 
-    A texture-order change belongs to one model.  Copying the shared material
-    for that model before the indices move keeps the other models (which were
-    not edited) on the original material.
+    A texture-order or animation change belongs to one model.  Copying the
+    shared material for that model keeps the other models (which were not
+    edited) on the original material.  *materials* optionally limits the
+    operation to specific source materials.
     """
     if owner is None:
         return 0
+    only = set(materials) if materials is not None else None
     material_owners = {}
     for obj in bpy.data.objects:
         if obj.type != "MESH" or obj.data is None:
@@ -7784,6 +7872,8 @@ def ensure_owner_material_copies(owner):
         for slot in mesh.material_slots:
             material = slot.material
             if material is None or not _is_material_animation_target(material):
+                continue
+            if only is not None and material not in only:
                 continue
             if len(material_owners.get(material, ())) <= 1:
                 continue
@@ -7887,7 +7977,7 @@ def _animation_home_owner(material, material_entries, active_owner):
 
 def _make_assignment_copy(material, owner):
     """Create the per-model copy used for an assignment."""
-    from . import bpk_preview, brk_preview, btp_preview
+    from . import bpk_preview, brk_preview, btk_preview, btp_preview
 
     target = material.copy()
     target.use_fake_user = True
@@ -7897,6 +7987,7 @@ def _make_assignment_copy(material, owner):
     bpk_preview.strip_animation(target)
     btp_preview.strip_animation(target)
     brk_preview.strip_animation(target)
+    btk_preview.strip_animation(target)
     isolate_material_groups(target)
     bc.retarget_material_texture_slots(owner, target)
     return target
@@ -9058,10 +9149,6 @@ def _btk_node(tree, slot, info):
     if node is not None and node.type != "MAPPING":
         tree.nodes.remove(node)
         node = None
-    if node is not None and identity and not any(
-            output.links for output in node.outputs):
-        tree.nodes.remove(node)
-        return None
     if node is None:
         if identity:
             return None
@@ -9327,6 +9414,23 @@ def _attach_texgen(material, node, slot, info, offset=None, unit_scale=1.0):
     wrap_s, wrap_t = _wrap_modes(node)
     apply_wrap_to_node(node, wrap_s, wrap_t, material)
     _remove_stale_texgen_nodes(tree, slot)
+
+
+def _refresh_matrix_slots(material, data, index):
+    """Reattach only the texture nodes driven by one texture matrix."""
+    tree = getattr(material, "node_tree", None)
+    if tree is None:
+        return False
+    owner = _material_preview_owner(material)
+    unit_scale = _material_scale(material, owner) if owner else 1.0
+    changed = False
+    for slot, info in _matrix_slots(data, index):
+        node = tree.nodes.get(f"bmd_tex{slot}")
+        if node is None:
+            continue
+        _attach_texgen(material, node, slot, info, unit_scale=unit_scale)
+        changed = True
+    return changed
 
 
 def _remove_indirect_branch(tree):
@@ -9691,9 +9795,6 @@ def update_indirect_preview(material):
     """Update only the indirect branch after an Indirect edit."""
     data = material_data(material)
     if data is None:
-        return False
-    if not has_tev_graph(material):
-        # Simple previews have no TEV graph and therefore no indirect branch.
         return False
     tree = getattr(material, "node_tree", None)
     if tree is None:
@@ -10318,12 +10419,28 @@ def _build_simple_nodes(material, data, images, samplers=None):
         uv_index = tex_coord[main_coord][1] - 4
 
     slot_nodes = {}
+    orders = data.get("tevOrder") or []
     for slot in sorted(images_by_slot):
         texture_name = tex_names[slot]
-        slot_nodes[slot] = ensure_texture_node(
+        coord = main_coord
+        for order in orders:
+            if (order and len(order) > 1 and int(order[1]) == slot
+                    and 0 <= int(order[0]) < 8):
+                coord = int(order[0])
+                break
+        node = ensure_texture_node(
             material, slot, images_by_slot[slot], uv_index=uv_index,
-            attach_uv=(slot == main_slot),
+            attach_uv=False,
             sampler=(samplers or {}).get(texture_name))
+        if node is not None:
+            _attach_texgen(material, node, slot,
+                           _texgen_info(data, coord), unit_scale=1.0)
+        slot_nodes[slot] = node
+
+    stages = _used_stages(data)
+    if stages:
+        _apply_indirect_offsets(material, data, stages, slot_nodes,
+                                unit_scale=1.0)
 
     color_source = alpha_source = None
     if main_slot is not None:

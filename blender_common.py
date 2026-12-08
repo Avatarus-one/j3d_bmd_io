@@ -1065,15 +1065,26 @@ def brk_values(material, table, index):
 
 
 def set_brk_values(material, table, index, values):
-    """Store one BRK color; the property appears only for real tracks."""
+    """Store one BRK color; the property appears only for real tracks.
+
+    C registers keep their signed s16 range so a negative component survives
+    key insertion; the color widget wraps it to the engine byte for display.
+    K registers go through GXColor and stay clamped to 0..1.
+    """
     if material is None:
         return
+    table = "k" if str(table).lower().startswith("k") else "c"
     result = [0.0, 0.0, 0.0, 1.0]
     for slot, value in enumerate(list(values)[:4]):
         try:
-            result[slot] = max(0.0, min(1.0, float(value)))
+            value = float(value)
         except (TypeError, ValueError):
-            pass
+            continue
+        if table == "k":
+            result[slot] = max(0.0, min(1.0, value))
+        else:
+            result[slot] = max(-32768.0 / 255.0,
+                               min(32767.0 / 255.0, value))
     material[brk_color_path(table, index)] = result
 
 
