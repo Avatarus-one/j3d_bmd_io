@@ -8,6 +8,7 @@ Editor tabs, and the File/Image/Node menus.
 from __future__ import annotations
 
 import json
+import math
 import os
 
 import bpy
@@ -16,8 +17,47 @@ from bpy.props import (BoolProperty, CollectionProperty, EnumProperty,
                        StringProperty)
 from bpy.types import Menu, Operator, Panel, PropertyGroup, UIList
 from bpy_extras.io_utils import ExportHelper, ImportHelper
+from mathutils import Euler, Matrix, Vector
 
 from . import blender_common as bc
+from .blender_utility import (
+    _ATTACH_OFFSET_PRESETS,
+    _attach_offset_owner,
+    _attach_pre_matrix,
+    _attach_preset,
+    _attach_preset_label,
+    _auto_attach_bone,
+    _preset_bone,
+    _attach_sources,
+    _attach_target_info,
+    _armature_is_attached,
+    _attach_armature_to_bone,
+    _attach_chain_contains,
+    _attach_constraint,
+    _bmd_attach_targets,
+    _bone_joint_matrix,
+    _collection_visible,
+    _custom_kcl_meshes,
+    _custom_meshes,
+    _detach_armature_object,
+    _detach_attached_armatures,
+    _is_bmd_attach_constraint,
+    _local_attach_offset,
+    _model_target,
+    _normalize_attach_offset,
+    _preset_offset_matrix,
+    _scene_bmd_armatures,
+    _screen_segment_distance,
+    _selected_bmd_armature,
+    _selected_bmd_armatures,
+    _set_attach_preset,
+    _sync_model_active,
+    _sync_models_active,
+    _update_view_layer,
+    initialize_bmd_meshes,
+    scene_fps_needs_update,
+    set_scene_30_fps,
+)
 
 MATERIAL_TABS = (
     ("TEXTURES", "Textures", "Textures used by this material"),
@@ -325,9 +365,8 @@ def _draw_shader_xy_row(layout, group, prop, label):
     split = row.split(factor=0.42)
     _shader_param_label(split, label)
     values = split.row(align=True)
-    halves = values.split(factor=0.5)
-    halves.prop(group, prop, index=0, text="X")
-    halves.prop(group, prop, index=1, text="Y")
+    values.prop(group, prop, index=0, text="X")
+    values.prop(group, prop, index=1, text="Y")
 
 
 def _draw_shader_xyz_row(layout, group, prop, label):
@@ -335,11 +374,9 @@ def _draw_shader_xyz_row(layout, group, prop, label):
     split = row.split(factor=0.42)
     _shader_param_label(split, label)
     values = split.row(align=True)
-    thirds = values.split(factor=1.0 / 3.0)
-    thirds.prop(group, prop, index=0, text="X")
-    rest = thirds.split(factor=0.5)
-    rest.prop(group, prop, index=1, text="Y")
-    rest.prop(group, prop, index=2, text="Z")
+    values.prop(group, prop, index=0, text="X")
+    values.prop(group, prop, index=1, text="Y")
+    values.prop(group, prop, index=2, text="Z")
 
 
 def _matrix_texture_image(material, owner, index):
@@ -1212,22 +1249,6 @@ class BMD_PT_j3d(Panel):
         ))
 
 
-def _custom_meshes(context):
-    """Selected meshes that do not belong to a BMD model yet."""
-    return [obj for obj in (getattr(context, "selected_objects", ()) or ())
-            if obj.type == "MESH"
-            and not bc.is_bmd_object(obj)
-            and not any(str(key).startswith("kcl_") for key in obj.keys())]
-
-
-def _custom_kcl_meshes(context):
-    """Selected custom meshes that can be initialized as KCL."""
-    return [obj for obj in (getattr(context, "selected_objects", ()) or ())
-            if obj.type == "MESH"
-            and not bc.is_bmd_object(obj)
-            and not bc.is_kcl_object(obj)]
-
-
 class BMD_OT_initialize_bmd(Operator):
     bl_idname = "bmd.initialize_bmd"
     bl_label = "Initialize as BMD"
@@ -1240,19 +1261,8 @@ class BMD_OT_initialize_bmd(Operator):
         return bool(_custom_meshes(context))
 
     def execute(self, context):
-        meshes = _custom_meshes(context)
-
-        if not meshes:
-            self.report({"ERROR"}, "Select a custom mesh first")
-            return {"CANCELLED"}
-
-        for mesh in meshes:
-            try:
-                bc.initialize_as_bmd(context, mesh)
-            except Exception as exc:
-                self.report({"ERROR"}, f"{mesh.name}: {exc}")
-
-        return {"FINISHED"}
+        return ({"FINISHED"} if initialize_bmd_meshes(context, self.report)
+                else {"CANCELLED"})
 
 
 class BMD_OT_initialize_kcl(Operator):
@@ -1292,17 +1302,375 @@ class BMD_OT_set_30_fps(Operator):
 
     @classmethod
     def poll(cls, context):
-        scene = getattr(context, "scene", None)
-        if scene is None:
-            return False
-        render = scene.render
-        return not (int(render.fps) == 30
-                    and abs(float(render.fps_base) - 1.0) < 1e-6)
+        return scene_fps_needs_update(context)
 
     def execute(self, context):
-        context.scene.render.fps = 30
-        context.scene.render.fps_base = 1.0
+        return ({"FINISHED"} if set_scene_30_fps(context)
+                else {"CANCELLED"})
+
+
+def _selection_snapshot(context):
+    view_layer = getattr(context, "view_layer", None)
+    if view_layer is None:
+        return None
+    selected = []
+    for obj in view_layer.objects:
+        try:
+            if obj.select_get():
+                selected.append(obj)
+        except Exception:
+            pass
+    return selected, view_layer.objects.active
+
+
+def _restore_selection(context, snapshot):
+    if snapshot is None:
+        return
+    selected, active = snapshot
+    view_layer = getattr(context, "view_layer", None)
+    if view_layer is None:
+        return
+    for obj in view_layer.objects:
+        try:
+            obj.select_set(False)
+        except Exception:
+            pass
+    for obj in selected:
+        try:
+            obj.select_set(True)
+        except Exception:
+            pass
+    try:
+        view_layer.objects.active = active
+    except Exception:
+        pass
+
+
+class BMD_OT_attach_armature_pick_bone(Operator):
+    bl_idname = "bmd.attach_armature_pick_bone"
+    bl_label = "Attach Armature"
+    bl_description = "Pick a bone in the target armature"
+    bl_options = {"REGISTER", "UNDO"}
+
+    source_name: StringProperty(options={"HIDDEN"})
+    source_names: StringProperty(options={"HIDDEN"})
+    target_name: StringProperty(options={"HIDDEN"})
+
+    # View navigation must keep working while the bone is being picked.
+    _NAVIGATION_EVENTS = frozenset({
+        "MIDDLEMOUSE", "WHEELUPMOUSE", "WHEELDOWNMOUSE",
+        "TRACKPADPAN", "TRACKPADZOOM",
+        "NDOF_MOTION", "NDOF_BUTTON_MENU", "NDOF_BUTTON_FIT",
+        "NDOF_BUTTON_VIEW", "NDOF_BUTTON_PERSP_ORTH", "NDOF_BUTTON_ZOOM",
+    })
+
+    def _read_sources(self):
+        names = []
+        if self.source_names:
+            try:
+                names = [str(name) for name in json.loads(self.source_names)]
+            except (TypeError, ValueError):
+                names = []
+        if not names and self.source_name:
+            names = [self.source_name]
+        sources = []
+        for name in names:
+            obj = bpy.data.objects.get(name)
+            if obj is None or obj.type != "ARMATURE" or obj is self._target:
+                continue
+            if obj not in sources:
+                sources.append(obj)
+        return sources
+
+    def _source_label(self):
+        if len(self._sources) == 1:
+            return self._sources[0].name
+        return f"{len(self._sources)} armatures"
+
+    def invoke(self, context, event):
+        self._target = bpy.data.objects.get(self.target_name)
+        if self._target is None or self._target.type != "ARMATURE":
+            return {"CANCELLED"}
+        self._sources = self._read_sources()
+        if not self._sources:
+            return {"CANCELLED"}
+        self._source = self._sources[0]
+        self._selection = _selection_snapshot(context)
+        auto_bone = _auto_attach_bone(self._target)
+        if auto_bone:
+            return self._confirm(context, auto_bone, snap=True)
+        # The button lives in the sidebar, so ``context.region`` is the narrow
+        # UI region.  Screen positions must be measured against the 3D view
+        # WINDOW region instead, otherwise every projection is off.
+        area = getattr(context, "area", None)
+        space = getattr(context, "space_data", None)
+        self._region = None
+        self._rv3d = getattr(space, "region_3d", None)
+        if area is not None:
+            for region in area.regions:
+                if region.type == "WINDOW":
+                    self._region = region
+                    break
+        if self._region is None or self._rv3d is None:
+            return {"CANCELLED"}
+        if not self._target.data.bones:
+            self.report({"WARNING"}, "The target armature has no bones")
+            return {"CANCELLED"}
+        self._hover_bone = None
+        self._reveal_target(context)
+        _sync_models_active(context, [self._target])
+        self._status(context)
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def _reveal_target(self, context):
+        """Show the target armature while picking, even if it was hidden."""
+        target = self._target
+        self._target_state = (bool(target.hide_get()),
+                              bool(target.hide_viewport),
+                              bool(target.show_in_front))
+        target.hide_set(False)
+        target.hide_viewport = False
+        target.show_in_front = True
+        context.view_layer.update()
+        try:
+            visible = target.visible_get()
+        except Exception:
+            visible = True
+        if not visible:
+            self.report({"WARNING"},
+                        "The target armature is not visible in the current view")
+
+    def _restore_target(self):
+        state = getattr(self, "_target_state", None)
+        self._target_state = None
+        if state is None or self._target is None:
+            return
+        hidden, hidden_viewport, show_in_front = state
+        try:
+            self._target.hide_set(hidden)
+        except Exception:
+            pass
+        self._target.hide_viewport = hidden_viewport
+        self._target.show_in_front = show_in_front
+
+    def _window_xy(self, event):
+        region = self._region
+        return (event.mouse_x - region.x, event.mouse_y - region.y)
+
+    def _inside_view(self, x, y):
+        region = self._region
+        return 0 <= x < region.width and 0 <= y < region.height
+
+    def _bone_at(self, context, x, y):
+        region = self._region
+        rv3d = self._rv3d
+        target = self._target
+        from bpy_extras.view3d_utils import location_3d_to_region_2d
+
+        best = None
+        best_distance = 1e9
+        matrix = target.matrix_world
+        for bone in target.pose.bones:
+            if bone.bone.hide:
+                continue
+            head = location_3d_to_region_2d(region, rv3d,
+                                           matrix @ bone.head)
+            tail = location_3d_to_region_2d(region, rv3d,
+                                           matrix @ bone.tail)
+            if head is None or tail is None:
+                continue
+            distance = _screen_segment_distance(
+                x, y, head.x, head.y, tail.x, tail.y)
+            if distance < best_distance:
+                best_distance = distance
+                best = bone.name
+        return best if best_distance <= 70.0 else None
+
+    def _status(self, context, bone=None, warning=None):
+        label = self._source_label()
+        if warning:
+            text = warning
+        elif bone:
+            text = (f"Attach {label} to {self._target.name} / "
+                    f"{bone}  |  Click to attach (Alt: keep transform)"
+                    "  |  Enter to attach  |  Esc to cancel")
+        else:
+            text = (f"Attach {label}: click a bone in "
+                    f"{self._target.name}  |  Esc to cancel")
+        context.workspace.status_text_set(text)
+
+    def _cancel(self, context):
+        self._restore_target()
+        context.workspace.status_text_set(None)
+        if getattr(self, "_selection", None) is not None:
+            _restore_selection(context, self._selection)
+        else:
+            _sync_models_active(context, self._sources)
+        return {"CANCELLED"}
+
+    def _confirm(self, context, bone, snap=True):
+        if bone is None:
+            self.report({"WARNING"}, "No armature bone under the cursor")
+            return None
+        attached = _attach_sources(self._sources, self._target, bone,
+                                   snap=snap)
+        if not attached:
+            self.report({"WARNING"}, "Could not attach the armature")
+            return self._cancel(context)
+        self._restore_target()
+        context.workspace.status_text_set(None)
+        if getattr(self, "_selection", None) is not None:
+            _restore_selection(context, self._selection)
+        else:
+            _sync_models_active(context, self._sources)
         return {"FINISHED"}
+
+    def modal(self, context, event):
+        if event.type in self._NAVIGATION_EVENTS:
+            return {"PASS_THROUGH"}
+        if event.type in {"ESC", "RIGHTMOUSE"}:
+            return self._cancel(context)
+        if event.type == "MOUSEMOVE":
+            x, y = self._window_xy(event)
+            bone = (self._bone_at(context, x, y)
+                    if self._inside_view(x, y) else None)
+            if bone != self._hover_bone:
+                self._hover_bone = bone
+                self._status(context, bone)
+            return {"RUNNING_MODAL"}
+        if event.type == "LEFTMOUSE":
+            if event.value != "PRESS":
+                return {"RUNNING_MODAL"}
+            x, y = self._window_xy(event)
+            if not self._inside_view(x, y):
+                return {"RUNNING_MODAL"}
+            result = self._confirm(context, self._bone_at(context, x, y),
+                                   snap=not event.alt)
+            return result or {"RUNNING_MODAL"}
+        if (event.type in {"RET", "NUMPAD_ENTER"}
+                and event.value == "PRESS"):
+            result = self._confirm(context, self._hover_bone)
+            return result or {"RUNNING_MODAL"}
+        return {"RUNNING_MODAL"}
+
+
+class BMD_OT_detach_armature(Operator):
+    bl_idname = "bmd.detach_armature"
+    bl_label = "Detach Armature"
+    bl_description = "Detach the selected armature and reset it to the origin"
+    bl_options = {"REGISTER", "UNDO"}
+
+    armature_name: StringProperty(options={"HIDDEN"})
+    armature_names: StringProperty(options={"HIDDEN"})
+
+    def _read_armatures(self, context):
+        names = []
+        if self.armature_names:
+            try:
+                names = [str(name) for name in json.loads(self.armature_names)]
+            except (TypeError, ValueError):
+                names = []
+        if not names and self.armature_name:
+            names = [self.armature_name]
+        armatures = []
+        for name in names:
+            obj = bpy.data.objects.get(name)
+            if obj is not None and obj.type == "ARMATURE":
+                armatures.append(obj)
+        if not armatures:
+            armatures = _selected_bmd_armatures(context)
+        return armatures
+
+    def execute(self, context):
+        selection = _selection_snapshot(context)
+        armatures = self._read_armatures(context)
+        detached = _detach_attached_armatures(armatures)
+        if not detached:
+            return {"CANCELLED"}
+        if selection is not None:
+            _restore_selection(context, selection)
+        else:
+            _sync_models_active(context, armatures)
+        return {"FINISHED"}
+
+
+class BMD_MT_attach_armature(Menu):
+    bl_label = "Attach Armature"
+    bl_description = "Attach the selected model to another armature"
+
+    def draw(self, context):
+        sources = _selected_bmd_armatures(context)
+        layout = self.layout
+        if not sources:
+            layout.label(text="Select one or more BMD armatures", icon="INFO")
+            return
+        candidates = [arm for arm in _scene_bmd_armatures(context)
+                      if arm not in sources]
+        if not candidates:
+            layout.label(text="No available BMD armatures", icon="INFO")
+            return
+        candidates = [arm for arm in candidates
+                      if not _attach_chain_contains(arm, sources)]
+        if not candidates:
+            layout.label(text="No available BMD armatures", icon="INFO")
+            return
+        names = json.dumps([arm.name for arm in sources])
+        for target in candidates:
+            visible = _collection_visible(target, context)
+            row = layout.row()
+            row.enabled = visible
+            op = row.operator(
+                "bmd.attach_armature_pick_bone",
+                text=target.name if visible else f"{target.name} (hidden)",
+                icon="ARMATURE_DATA")
+            op.source_names = names
+            op.source_name = sources[0].name if len(sources) == 1 else ""
+            op.target_name = target.name
+
+
+class BMD_OT_attach_offset_preset(Operator):
+    bl_idname = "bmd.attach_offset_preset"
+    bl_label = "Attachment Offset"
+    bl_description = "Apply an attachment offset preset"
+    bl_options = {"REGISTER", "UNDO"}
+
+    armature_name: StringProperty(options={"HIDDEN"})
+    preset: StringProperty(options={"HIDDEN"})
+
+    def execute(self, context):
+        owner = (bpy.data.objects.get(self.armature_name)
+                 if self.armature_name else None)
+        if owner is None:
+            owner = _attach_offset_owner(context)
+        if owner is None or owner.type != "ARMATURE":
+            return {"CANCELLED"}
+        if not _set_attach_preset(owner, self.preset):
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class BMD_MT_attach_offset_preset(Menu):
+    bl_label = "Offsets"
+    bl_description = "Attachment offset presets"
+
+    def draw(self, context):
+        owner = _attach_offset_owner(context)
+        target = None
+        if owner is not None and _armature_is_attached(owner):
+            target, _bone_name = _attach_target_info(owner)
+        current = _attach_preset(owner)
+        for identifier, label in _ATTACH_OFFSET_PRESETS:
+            bone = _preset_bone(identifier)
+            enabled = (target is None or not bone
+                       or bone in target.pose.bones)
+            row = self.layout.row()
+            row.enabled = enabled
+            op = row.operator(
+                "bmd.attach_offset_preset", text=label,
+                icon="CHECKMARK" if identifier == current else "NONE")
+            op.armature_name = owner.name if owner is not None else ""
+            op.preset = identifier
 
 
 class BMD_PT_utility(Panel):
@@ -1330,6 +1698,63 @@ class BMD_PT_utility(Panel):
 
         column.operator(BMD_OT_set_30_fps.bl_idname, text="Set 30 FPS",
                         icon="TIME")
+
+        column.separator()
+
+        header, body = column.panel("bmd_utility_attachment",
+                                    default_closed=False)
+        header.label(text="Attachment")
+        if body:
+            source = _selected_bmd_armature(context)
+            sources = _selected_bmd_armatures(context)
+            targets = _bmd_attach_targets(context, sources)
+            attached = [arm for arm in sources if _armature_is_attached(arm)]
+
+            active_owner = _attach_offset_owner(context)
+            parent_target, parent_bone = (
+                _attach_target_info(active_owner)
+                if active_owner is not None else (None, None))
+            parent_row = body.row(align=True)
+            parent_row.label(
+                text=(f"Parent: {parent_target.name} · {parent_bone}"
+                      if parent_target is not None else "Parent: None"),
+                icon="OUTLINER_DATA_ARMATURE")
+
+            action_row = body.row(align=True)
+            attach_cell = action_row.row(align=True)
+            attach_cell.enabled = bool(sources and targets)
+            attach_cell.menu("BMD_MT_attach_armature",
+                             text="Attach Armature", icon="LINKED")
+            detach_cell = action_row.row(align=True)
+            detach_cell.ui_units_x = 1.2
+            detach_cell.enabled = bool(attached)
+            op = detach_cell.operator(BMD_OT_detach_armature.bl_idname,
+                                      text="", icon="UNLINKED")
+            op.armature_names = json.dumps([arm.name for arm in sources])
+            op.armature_name = source.name if source is not None else ""
+
+            offset_owner = _attach_offset_owner(context)
+            attached_owner = bool(offset_owner is not None
+                                  and _armature_is_attached(offset_owner))
+            offset = body.column(align=True)
+            offset.enabled = offset_owner is not None
+            preset_row = offset.row(align=True)
+            preset_label = _attach_preset_label(offset_owner)
+            preset_row.menu(
+                "BMD_MT_attach_offset_preset",
+                text=f"Offsets: {preset_label}",
+                icon="TRIA_DOWN")
+            if attached_owner and _attach_preset(offset_owner) == "CUSTOM":
+                offset.label(text="Location")
+                location_row = offset.row(align=True)
+                for index, axis in enumerate(("X", "Y", "Z")):
+                    location_row.prop(offset_owner, "location",
+                                      index=index, text=axis)
+                offset.label(text="Rotation")
+                rotation_row = offset.row(align=True)
+                for index, axis in enumerate(("X", "Y", "Z")):
+                    rotation_row.prop(offset_owner, "rotation_euler",
+                                      index=index, text=axis)
 
 
 class BMD_PT_animations(Panel):
@@ -1433,20 +1858,6 @@ def _valid_model(obj):
             return obj
     except ReferenceError:
         pass
-    return None
-
-
-def _model_target(obj):
-    """BMD owner shown by the panels for *obj* (armature for a skinned mesh)."""
-    if obj is None:
-        return None
-    if obj.type == "ARMATURE":
-        return obj if bc.is_bmd_object(obj) else None
-    if obj.type == "MESH":
-        arm = bc.target_armature(obj)
-        if arm is not None and bc.is_bmd_object(arm):
-            return arm
-        return obj if bc.is_bmd_object(obj) else None
     return None
 
 
@@ -4665,6 +5076,11 @@ CLASSES = (
     BMD_OT_initialize_bmd,
     BMD_OT_initialize_kcl,
     BMD_OT_set_30_fps,
+    BMD_OT_attach_armature_pick_bone,
+    BMD_OT_detach_armature,
+    BMD_MT_attach_armature,
+    BMD_OT_attach_offset_preset,
+    BMD_MT_attach_offset_preset,
     BMD_OT_material_create,
     BMD_OT_material_shader_import,
     BMD_OT_material_shader_apply,
