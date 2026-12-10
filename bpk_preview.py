@@ -405,37 +405,37 @@ def auto_key(material, rgba, context=None):
     if owner is None:
         return
     try:
-        from . import animation_registry
-        registry = animation_registry.registry_for(owner)
+        from . import anim_registry
+        registry = anim_registry.registry_for(owner)
         if registry is None:
             return
-        entry = animation_registry._active_entry(registry)
+        entry = anim_registry._active_entry(registry)
         if entry is None:
-            entry = animation_registry.ensure_default_animation(
+            entry = anim_registry.ensure_default_animation(
                 context, owner, select=False)
         if entry is not None:
-            animation_registry._attach_active_actions(entry, owner, registry)
-        animation_registry.sort_animations(registry)
+            anim_registry._attach_active_actions(entry, owner, registry)
+        anim_registry.sort_animations(registry)
     except Exception:
         pass
 
 
 def owner_for_material(material, context=None):
     try:
-        from . import animation_registry
+        from . import anim_registry
     except Exception:
         return None
     context = context or bpy.context
     obj = getattr(context, "active_object", None)
     if obj is not None:
-        owner = animation_registry.owner_for(obj)
+        owner = anim_registry.owner_for(obj)
         if owner is not None:
             return owner
     for obj in bpy.data.objects:
         if obj.type not in {"MESH", "ARMATURE"}:
             continue
         if any(slot.material is material for slot in obj.material_slots):
-            owner = animation_registry.owner_for(obj)
+            owner = anim_registry.owner_for(obj)
             if owner is not None:
                 return owner
     return None

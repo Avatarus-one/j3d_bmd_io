@@ -7940,21 +7940,21 @@ def _animation_home_owner(material, material_entries, active_owner):
                 break
 
     try:
-        from . import animation_registry
+        from . import anim_registry
     except Exception:
-        animation_registry = None
+        anim_registry = None
 
     homes = []
-    if animation_registry is not None:
+    if anim_registry is not None:
         for owner in owners:
-            registry = animation_registry.registry_for(owner)
+            registry = anim_registry.registry_for(owner)
             if registry is None:
                 continue
             for entry in registry.animations:
                 for track in entry.tracks:
-                    if (track.format in animation_registry.MATERIAL_FORMATS
+                    if (track.format in anim_registry.MATERIAL_FORMATS
                             and track.target == material.name
-                            and animation_registry._track_has_keys(track)):
+                            and anim_registry._track_has_keys(track)):
                         homes.append(owner)
                         break
                 if owner in homes:
@@ -9431,40 +9431,6 @@ def _refresh_matrix_slots(material, data, index):
         _attach_texgen(material, node, slot, info, unit_scale=unit_scale)
         changed = True
     return changed
-
-
-def _remove_indirect_branch(tree):
-    """Remove the indirect branch, including untagged nodes from older builds."""
-    branch = {}
-    queue = []
-    for node in list(tree.nodes):
-        if (node.get(ANIM_PROP) == "indirect"
-                or node.name.startswith("bmd_indirect_uv")):
-            branch[node.as_pointer()] = node
-            queue.append(node)
-    allowed = {"MATH", "VECT_MATH", "SEPARATE_COLOR", "COMBXYZ",
-               "MIX", "MIX_RGB", "INVERT"}
-    while queue:
-        node = queue.pop()
-        for socket in node.inputs:
-            for link in socket.links:
-                source = link.from_node
-                marker = source.as_pointer()
-                if marker in branch or source.get(ANIM_PROP):
-                    continue
-                if source.type not in allowed:
-                    continue
-                targets = [item.to_node for output in source.outputs
-                           for item in output.links]
-                if targets and all(target.as_pointer() in branch
-                                   for target in targets):
-                    branch[marker] = source
-                    queue.append(source)
-    for node in branch.values():
-        try:
-            tree.nodes.remove(node)
-        except Exception:
-            pass
 
 
 def _tag_indirect_node(node, stage_id):

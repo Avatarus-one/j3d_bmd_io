@@ -15,7 +15,7 @@ from bpy.props import (
 from bpy.types import Operator, PropertyGroup, UIList
 from bpy_extras.io_utils import ImportHelper
 
-from . import animation_registry
+from . import anim_registry
 from . import bck_import
 from . import blender_common as bc
 from . import blk_import
@@ -228,7 +228,7 @@ def _file_source(filepath):
 
 def _target_track_actions(owner, fmt, target_name):
     """Actions registered in *owner*'s registry for this format and target."""
-    registry = animation_registry.registry_for(owner)
+    registry = anim_registry.registry_for(owner)
 
     if registry is None:
         return []
@@ -265,7 +265,7 @@ def _already_imported_for_target(item, arm, mesh):
         if animation_data is not None and animation_data.action is not None:
             actions.append(animation_data.action)
     elif item.kind in {"BTP", "BPK", "BRK", "BTK"}:
-        owner = animation_registry.owner_for(arm or mesh)
+        owner = anim_registry.owner_for(arm or mesh)
         if owner is None:
             return False
         module = {"BTP": btp_import, "BPK": bpk_import,
@@ -444,7 +444,7 @@ def _refresh_impl(settings):
                 incompatible += 1
                 continue
 
-            owner = animation_registry.owner_for(target) or target
+            owner = anim_registry.owner_for(target) or target
             session_item = _session_for(item.filepath)
             animation = session_item[1] if session_item is not None else None
 
@@ -633,7 +633,7 @@ def _is_relevant_target(context, obj, has_bck, has_blk, has_btp=False,
             return True
 
     if has_btp or has_bpk or has_brk or has_btk:
-        owner = animation_registry.owner_for(obj)
+        owner = anim_registry.owner_for(obj)
         if owner is not None and bc.is_bmd_object(owner):
             return True
 
@@ -869,7 +869,7 @@ def import_animations_for_bmd(context, arm, bmd_path, scale=0.01, report=None,
         return 0
 
     mesh = _mesh_for_target(context, arm)
-    owner = animation_registry.owner_for(arm) or arm
+    owner = anim_registry.owner_for(arm) or arm
     joints = bck_import._armature_joint_count(arm)
     imported = 0
     registries = {}
@@ -1055,40 +1055,40 @@ def import_animations_for_bmd(context, arm, bmd_path, scale=0.01, report=None,
                         report=report, target=arm, bck=item["animation"])
                     if action is None:
                         continue
-                    entry = animation_registry.register_armature_action(
+                    entry = anim_registry.register_armature_action(
                         arm, action, item["base"], 0, item["frame_end"],
                         item["loop"], select=False, sort=False)
-                    registry = animation_registry.registry_for(arm)
+                    registry = anim_registry.registry_for(arm)
                 elif item["format"] == "BLK":
                     action = blk_import.apply_blk_animation(
                         context, mesh, item["animation"], item["mapping"],
                         filepath=path, set_scene_range=False, report=report)
                     if action is None:
                         continue
-                    entry = animation_registry.register_shape_action(
+                    entry = anim_registry.register_shape_action(
                         mesh, action, item["base"], 0, item["frame_end"],
                         item["loop"], select=False, sort=False)
-                    registry = animation_registry.registry_for(mesh)
+                    registry = anim_registry.registry_for(mesh)
                 elif item["format"] == "BTP":
                     entry = btp_import.import_btp(
                         context, owner, item["animation"], path,
                         report=report, name=item["base"])
-                    registry = animation_registry.registry_for(owner)
+                    registry = anim_registry.registry_for(owner)
                 elif item["format"] == "BRK":
                     entry = brk_import.import_brk(
                         context, owner, item["animation"], path,
                         report=report, name=item["base"])
-                    registry = animation_registry.registry_for(owner)
+                    registry = anim_registry.registry_for(owner)
                 elif item["format"] == "BTK":
                     entry = btk_import.import_btk(
                         context, owner, item["animation"], path,
                         report=report, name=item["base"])
-                    registry = animation_registry.registry_for(owner)
+                    registry = anim_registry.registry_for(owner)
                 else:
                     entry = bpk_import.import_bpk(
                         context, owner, item["animation"], path,
                         report=report, name=item["base"])
-                    registry = animation_registry.registry_for(owner)
+                    registry = anim_registry.registry_for(owner)
             except Exception as exc:
                 failed(path, exc)
                 continue
@@ -1099,17 +1099,17 @@ def import_animations_for_bmd(context, arm, bmd_path, scale=0.01, report=None,
             imported += 1
 
     for registry in registries.values():
-        animation_registry.sort_animations(registry)
+        anim_registry.sort_animations(registry)
 
     # Importing several actions leaves the last one assigned to the armature
     # and materials.  Make the list selection and the assigned actions agree.
     if registries:
-        active_owner = animation_registry.owner_for(arm) or arm
-        registry = animation_registry.registry_for(active_owner)
-        entry = (animation_registry._active_entry(registry)
+        active_owner = anim_registry.owner_for(arm) or arm
+        registry = anim_registry.registry_for(active_owner)
+        entry = (anim_registry._active_entry(registry)
                  if registry is not None else None)
         if entry is not None:
-            animation_registry.activate_animation(
+            anim_registry.activate_animation(
                 context, active_owner, entry)
 
     return imported
@@ -1362,13 +1362,13 @@ class BMD_ANIM_OT_settings(Operator):
                 last_action = action
                 base = os.path.splitext(os.path.basename(item.filepath))[0]
                 frame_end = int(action.get("bmd_duration", 0))
-                entry = animation_registry.register_armature_action(
+                entry = anim_registry.register_armature_action(
                     arm, action, base, 0, frame_end,
-                    animation_registry.loop_mode_name(action),
+                    anim_registry.loop_mode_name(action),
                     select=False, sort=False)
 
                 if entry is not None:
-                    registry = animation_registry.registry_for(arm)
+                    registry = anim_registry.registry_for(arm)
                     last_entry = entry
                     last_registry = registry
 
@@ -1431,13 +1431,13 @@ class BMD_ANIM_OT_settings(Operator):
                 base = os.path.splitext(os.path.basename(item.filepath))[0]
                 frame_end = int(action.get("bmd_duration",
                                            animation.duration))
-                entry = animation_registry.register_shape_action(
+                entry = anim_registry.register_shape_action(
                     mesh, action, base, 0, frame_end,
-                    animation_registry.loop_mode_name(action),
+                    anim_registry.loop_mode_name(action),
                     select=False, sort=False)
 
                 if entry is not None:
-                    registry = animation_registry.registry_for(mesh)
+                    registry = anim_registry.registry_for(mesh)
                     last_entry = entry
                     last_registry = registry
 
@@ -1446,7 +1446,7 @@ class BMD_ANIM_OT_settings(Operator):
 
             imported += 1
 
-        owner = (animation_registry.owner_for(settings.target)
+        owner = (anim_registry.owner_for(settings.target)
                  or settings.target)
 
         for item in selected:
@@ -1480,7 +1480,7 @@ class BMD_ANIM_OT_settings(Operator):
                 continue
 
             if entry is not None:
-                registry = animation_registry.registry_for(owner)
+                registry = anim_registry.registry_for(owner)
                 last_entry = entry
                 last_registry = registry
 
@@ -1490,16 +1490,16 @@ class BMD_ANIM_OT_settings(Operator):
                 imported += 1
 
         for registry in registries.values():
-            animation_registry.sort_animations(registry)
+            anim_registry.sort_animations(registry)
 
         if last_entry is not None and last_registry is not None:
-            animation_registry._select_entry(last_registry, last_entry)
-            owner = (animation_registry.owner_for(settings.target)
+            anim_registry._select_entry(last_registry, last_entry)
+            owner = (anim_registry.owner_for(settings.target)
                      or settings.target)
             # Always apply the selected clip.  An earlier BCK/BTP/BLK file may
             # otherwise leave its action attached while another clip is
             # selected in the list.
-            animation_registry.activate_animation(
+            anim_registry.activate_animation(
                 context, owner, last_entry)
         elif last_action is not None:
             context.scene.frame_start = 0

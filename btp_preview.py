@@ -375,19 +375,19 @@ def set_step_interpolation(action):
 
 def _owner_for_material(material, context):
     try:
-        from . import animation_registry
+        from . import anim_registry
     except Exception:
         return None
     obj = getattr(context, "active_object", None)
     if obj is not None:
-        owner = animation_registry.owner_for(obj)
+        owner = anim_registry.owner_for(obj)
         if owner is not None:
             return owner
     for obj in bpy.data.objects:
         if obj.type not in {"MESH", "ARMATURE"}:
             continue
         if any(slot.material is material for slot in obj.material_slots):
-            owner = animation_registry.owner_for(obj)
+            owner = anim_registry.owner_for(obj)
             if owner is not None:
                 return owner
     return None
@@ -543,17 +543,17 @@ def auto_key(material, value, tex_no=0, context=None, force=False):
     if owner is None:
         return
     try:
-        from . import animation_registry
-        registry = animation_registry.registry_for(owner)
+        from . import anim_registry
+        registry = anim_registry.registry_for(owner)
         if registry is None:
             return
-        entry = animation_registry._active_entry(registry)
+        entry = anim_registry._active_entry(registry)
         if entry is None:
-            entry = animation_registry.ensure_default_animation(
+            entry = anim_registry.ensure_default_animation(
                 context, owner, select=False)
         if entry is not None:
-            animation_registry._attach_active_actions(entry, owner, registry)
-        animation_registry.sort_animations(registry)
+            anim_registry._attach_active_actions(entry, owner, registry)
+        anim_registry.sort_animations(registry)
     except Exception:
         pass
 
@@ -829,7 +829,7 @@ def _btp_actions_for_material(material):
 
     # Legacy registries without the material tag.
     try:
-        from . import animation_registry
+        from . import anim_registry
         owners = []
         for obj in bpy.data.objects:
             if obj.type == "MESH":
@@ -838,22 +838,22 @@ def _btp_actions_for_material(material):
                     continue
             elif obj.type != "ARMATURE":
                 continue
-            owner = animation_registry.owner_for(obj)
+            owner = anim_registry.owner_for(obj)
             if owner is not None and owner not in owners:
                 owners.append(owner)
             elif obj.type == "ARMATURE" and obj not in owners:
                 owners.append(obj)
         for owner in owners:
-            registry = animation_registry.registry_for(owner)
+            registry = anim_registry.registry_for(owner)
             if registry is None:
                 continue
             for entry in registry.animations:
                 for track in entry.tracks:
-                    if track.format != animation_registry.FORMAT_BTP:
+                    if track.format != anim_registry.FORMAT_BTP:
                         continue
                     if track.target != material.name:
                         continue
-                    _add(animation_registry._track_action(track))
+                    _add(anim_registry._track_action(track))
     except Exception:
         pass
     return actions

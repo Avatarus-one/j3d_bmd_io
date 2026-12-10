@@ -2,7 +2,7 @@
 ``.bpk``, ``.brk`` and ``.btk``).
 
 The dialog lists every mesh of the scene with the animations stored in its
-:mod:`animation_registry` registry.  BCK, BLK, BTP, BPK, BRK and BTK can be
+:mod:`anim_registry` registry.  BCK, BLK, BTP, BPK, BRK and BTK can be
 exported in one batch, optionally into ``bck`` / ``blk`` / ``btp`` / ``bpk`` /
 ``brk`` / ``btk`` sub-folders of an ``.arc`` hierarchy.
 """
@@ -21,7 +21,7 @@ from bpy.props import (
 )
 from bpy.types import Operator, PropertyGroup, UIList
 
-from . import animation_registry as registry_data
+from . import anim_registry as registry_data
 from . import bck_export
 from . import blk_export
 from . import blender_common as bc

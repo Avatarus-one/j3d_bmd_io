@@ -1031,7 +1031,7 @@ def _draw_indirect_content(layout, mat, owner=None):
 
 
 def _draw_animation_content(layout, mat, owner):
-    from . import animation_registry as anim
+    from . import anim_registry as anim
     from . import blender_mat as bm
 
     # The tab content already lives in the shared tab group; no extra box.
@@ -1771,7 +1771,7 @@ class BMD_PT_animations(Panel):
         return True
 
     def draw(self, context):
-        from . import animation_registry as anim
+        from . import anim_registry as anim
         from . import anim_export_ui
 
         layout = self.layout
@@ -1803,14 +1803,17 @@ class BMD_PT_animations(Panel):
         column = row.column(align=True)
         column.operator("bmd_shape_keys.animation_new", text="", icon="ADD")
         entry = anim._active_entry(registry)
+        column.operator("bmd_shape_keys.animation_delete", text="",
+                        icon="REMOVE")
+        column.separator()
         copy_row = column.row(align=True)
         copy_row.enabled = bool(
             entry is not None
             and any(anim._track_has_keys(track) for track in entry.tracks))
         copy_row.operator("bmd_shape_keys.animation_copy", text="",
                           icon="DUPLICATE")
-        column.operator("bmd_shape_keys.animation_delete", text="",
-                        icon="REMOVE")
+        column.operator("bmd_shape_keys.animation_retarget", text="",
+                        icon="ARMATURE_DATA")
         column.separator()
         column.operator("import_anim.j3d", text="", icon="IMPORT")
         export_row = column.row(align=True)
@@ -3957,7 +3960,7 @@ def _btk_matrix_rows(material, post):
 
 
 def _draw_btk_add_matrices(layout, context, post):
-    from . import animation_registry as anim
+    from . import anim_registry as anim
 
     material = _active_material(context)
     owner = _texture_owner(context)
@@ -4035,7 +4038,7 @@ def _make_color_retarget_menu(from_kind, from_no):
         bl_description = "Re-target this color track to another register"
 
         def draw(self, context):
-            from . import animation_registry as anim
+            from . import anim_registry as anim
 
             material = _active_material(context)
             layout = self.layout
@@ -4076,7 +4079,7 @@ class BMD_MT_brk_add_colors(Menu):
     bl_description = "BRK animation: TEV register or konst color"
 
     def draw(self, context):
-        from . import animation_registry as anim
+        from . import anim_registry as anim
 
         material = _active_material(context)
         owner = _texture_owner(context)
@@ -4142,7 +4145,7 @@ class BMD_MT_btp_add_track(Menu):
     bl_label = "Add Track"
 
     def draw(self, context):
-        from . import animation_registry as anim
+        from . import anim_registry as anim
 
         material = _active_material(context)
         owner = _texture_owner(context)
@@ -4814,18 +4817,18 @@ def _restore_material_action(owner, registry, material):
     Removing one format can unassign an action that is shared with another
     material format (BTP, BPK and BRK all use the same material action).
     """
-    from . import animation_registry
+    from . import anim_registry
 
     if owner is None or registry is None or material is None:
         return
-    entry = animation_registry._active_entry(registry)
+    entry = anim_registry._active_entry(registry)
 
     if entry is None:
         return
 
     for track in entry.tracks:
         if track.target == material.name:
-            animation_registry._assign_track(owner, track)
+            anim_registry._assign_track(owner, track)
 
 
 class BMD_OT_material_track_remove(Operator):
@@ -4838,7 +4841,7 @@ class BMD_OT_material_track_remove(Operator):
     material_name: StringProperty(options={"HIDDEN"})
 
     def execute(self, context):
-        from . import animation_registry
+        from . import anim_registry
 
         material = (bpy.data.materials.get(self.material_name)
                     if self.material_name else context.material)
@@ -4860,11 +4863,11 @@ class BMD_OT_material_track_remove(Operator):
             btp_preview.remove_slot_keys(material, tex_no)
             # Drop animation tracks that no longer have any BTP keys.
             owner = btp_preview._owner_for_material(material, context)
-            registry = (animation_registry.registry_for(owner)
+            registry = (anim_registry.registry_for(owner)
                         if owner is not None else None)
             if registry is not None:
                 for entry in registry.animations:
-                    animation_registry._prune_tracks(entry, registry, owner)
+                    anim_registry._prune_tracks(entry, registry, owner)
                 _restore_material_action(owner, registry, material)
             if not any(track.type == "BTP" for track in tracks):
                 # Nothing left to preview: stop the frame handler from touching
@@ -4874,11 +4877,11 @@ class BMD_OT_material_track_remove(Operator):
             from . import bpk_preview
             owner = bpk_preview.owner_for_material(material, context)
             bpk_preview.remove_keys(material)
-            registry = (animation_registry.registry_for(owner)
+            registry = (anim_registry.registry_for(owner)
                         if owner is not None else None)
             if registry is not None:
                 for entry in registry.animations:
-                    animation_registry._prune_tracks(entry, registry, owner)
+                    anim_registry._prune_tracks(entry, registry, owner)
                 _restore_material_action(owner, registry, material)
         elif track_type == "BRK":
             from . import brk_preview
@@ -4888,11 +4891,11 @@ class BMD_OT_material_track_remove(Operator):
                 # No TEV color track is left: the material keeps no BRK data,
                 # so drop the remaining constant keys as well.
                 brk_preview.remove_keys(material)
-            registry = (animation_registry.registry_for(owner)
+            registry = (anim_registry.registry_for(owner)
                         if owner is not None else None)
             if registry is not None:
                 for entry in registry.animations:
-                    animation_registry._prune_tracks(entry, registry, owner)
+                    anim_registry._prune_tracks(entry, registry, owner)
                 _restore_material_action(owner, registry, material)
         elif track_type == "BTK":
             from . import btk_preview
@@ -4902,11 +4905,11 @@ class BMD_OT_material_track_remove(Operator):
             if not any(track.type == "BTK" for track in tracks):
                 btk_preview.reset_material(material)
             btk_preview.remove_matrix_values(material, btk_no)
-            registry = (animation_registry.registry_for(owner)
+            registry = (anim_registry.registry_for(owner)
                         if owner is not None else None)
             if registry is not None:
                 for entry in registry.animations:
-                    animation_registry._prune_tracks(entry, registry, owner)
+                    anim_registry._prune_tracks(entry, registry, owner)
                 _restore_material_action(owner, registry, material)
         return {"FINISHED"}
 
@@ -4921,12 +4924,12 @@ class BMD_OT_btp_insert_key(Operator):
     material_name: StringProperty(options={"HIDDEN"})
 
     def execute(self, context):
-        from . import animation_registry, btp_preview
+        from . import anim_registry, btp_preview
         material = (bpy.data.materials.get(self.material_name)
                     if self.material_name else context.material)
         owner = _texture_owner(context)
         if owner is None and context.active_object is not None:
-            owner = animation_registry.owner_for(context.active_object)
+            owner = anim_registry.owner_for(context.active_object)
         if material is None:
             self.report({"ERROR"}, "No active material")
             return {"CANCELLED"}
@@ -4950,16 +4953,16 @@ class BMD_OT_btp_insert_key(Operator):
             btp_preview.set_step_interpolation(animation_data.action)
 
         if owner is not None:
-            registry = animation_registry.registry_for(owner)
+            registry = anim_registry.registry_for(owner)
             if registry is not None:
-                entry = animation_registry._active_entry(registry)
+                entry = anim_registry._active_entry(registry)
                 if entry is None:
-                    entry = animation_registry.ensure_default_animation(
+                    entry = anim_registry.ensure_default_animation(
                         context, owner, select=False)
                 if entry is not None:
-                    animation_registry._attach_active_actions(
+                    anim_registry._attach_active_actions(
                         entry, owner, registry)
-                animation_registry.sort_animations(registry)
+                anim_registry.sort_animations(registry)
         return {"FINISHED"}
 
 
@@ -5146,19 +5149,26 @@ CLASSES = (
 
 
 def _register_child_ui():
-    from . import (animation_registry, anim_export_ui, anim_import_ui,
+    from . import (anim_registry, anim_copy_ui, anim_export_ui, anim_import_ui,
+                   anim_retarget_ui,
                    bti_export_ui, bti_import_ui,
                    bls_import_ui, bls_export_ui)
 
-    for c in animation_registry.CLASSES:
+    for c in anim_registry.CLASSES:
         bpy.utils.register_class(c)
-    animation_registry.register_properties()
+    anim_registry.register_properties()
+    for c in anim_copy_ui.CLASSES:
+        bpy.utils.register_class(c)
+    anim_copy_ui.register_properties()
     for c in anim_import_ui.CLASSES:
         bpy.utils.register_class(c)
     anim_import_ui.register_properties()
     for c in anim_export_ui.CLASSES:
         bpy.utils.register_class(c)
     anim_export_ui.register_properties()
+    for c in anim_retarget_ui.CLASSES:
+        bpy.utils.register_class(c)
+    anim_retarget_ui.register_properties()
     for c in bti_import_ui.CLASSES:
         bpy.utils.register_class(c)
     for c in bti_export_ui.CLASSES:
@@ -5174,13 +5184,20 @@ def _register_child_ui():
 
 
 def _unregister_child_ui():
-    from . import (animation_registry, anim_export_ui, anim_import_ui,
+    from . import (anim_registry, anim_copy_ui, anim_export_ui, anim_import_ui,
+                   anim_retarget_ui,
                    bti_export_ui, bti_import_ui,
                    bls_import_ui, bls_export_ui)
 
-    animation_registry.unregister_properties()
+    anim_registry.unregister_properties()
+    anim_copy_ui.unregister_properties()
     anim_import_ui.unregister_properties()
     anim_export_ui.unregister_properties()
+    anim_retarget_ui.unregister_properties()
+    for c in reversed(anim_retarget_ui.CLASSES):
+        bpy.utils.unregister_class(c)
+    for c in reversed(anim_copy_ui.CLASSES):
+        bpy.utils.unregister_class(c)
     for c in reversed(anim_export_ui.CLASSES):
         bpy.utils.unregister_class(c)
     for c in reversed(anim_import_ui.CLASSES):
@@ -5197,7 +5214,7 @@ def _unregister_child_ui():
         bpy.utils.unregister_class(c)
     for c in reversed(bls_import_ui.CLASSES):
         bpy.utils.unregister_class(c)
-    for c in reversed(animation_registry.CLASSES):
+    for c in reversed(anim_registry.CLASSES):
         bpy.utils.unregister_class(c)
 
 

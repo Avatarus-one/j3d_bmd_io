@@ -6,7 +6,7 @@ import os
 
 import bpy
 
-from . import animation_registry as registry_data
+from . import anim_registry as registry_data
 from . import blender_common as bc
 from . import btp_preview
 from .j3d import anim
