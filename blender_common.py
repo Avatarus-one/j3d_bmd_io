@@ -7,9 +7,9 @@ from dataclasses import dataclass
 
 import numpy as np
 import bpy
-from bpy.props import (BoolProperty, CollectionProperty, EnumProperty,
-                       FloatProperty, FloatVectorProperty, IntProperty,
-                       PointerProperty, StringProperty)
+from bpy.props import (BoolProperty, BoolVectorProperty, CollectionProperty,
+                       EnumProperty, FloatProperty, FloatVectorProperty,
+                       IntProperty, PointerProperty, StringProperty)
 from bpy.types import PropertyGroup
 
 from .j3d import gx_texture as gx
@@ -1458,6 +1458,36 @@ def _material_nbt_changed(self, context):
         pass
 
 
+def _material_color_channels_changed(self, context):
+    try:
+        from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        blender_mat.write_color_channel_props(self.id_data)
+    except Exception:
+        pass
+
+
+def _material_ambient_changed(self, context):
+    try:
+        from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        blender_mat.write_ambient_props(self.id_data)
+    except Exception:
+        pass
+
+
+def _material_lights_changed(self, context):
+    try:
+        from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        blender_mat.write_light_props(self.id_data)
+    except Exception:
+        pass
+
+
 def _material_indirect_changed(self, context):
     try:
         from . import blender_mat
@@ -1880,6 +1910,20 @@ BLEND_LOGIC_ITEMS = [
     ("13", "Nand", "NOT (source AND destination)"),
     ("14", "Set", "Set"),
 ]
+COLOR_SOURCE_ITEMS = [
+    ("0", "Register", "Use the material or ambient register color"),
+    ("1", "Vertex", "Use the vertex color"),
+]
+DIFFUSE_FUNCTION_ITEMS = [
+    ("0", "None", "No diffuse lighting"),
+    ("1", "Signed", "Signed diffuse lighting"),
+    ("2", "Clamped", "Clamped diffuse lighting"),
+]
+ATTENUATION_FUNCTION_ITEMS = [
+    ("0", "Specular", "Specular attenuation"),
+    ("1", "Spot", "Spot-light attenuation"),
+    ("2", "None", "No attenuation"),
+]
 
 
 def tex_effect_used_rows(effect):
@@ -1974,9 +2018,14 @@ class BMDShaderParams(PropertyGroup):
     """
 
     mat_color: FloatVectorProperty(
-        name="Material Color", size=4, subtype="COLOR", min=0.0, max=1.0,
+        name="Material Color 0", size=4, subtype="COLOR", min=0.0, max=1.0,
         default=(1.0, 1.0, 1.0, 1.0),
         update=_shader_color_update("mat_color", "matColor", 0), options=set())
+    mat_color_1: FloatVectorProperty(
+        name="Material Color 1", size=4, subtype="COLOR", min=0.0, max=1.0,
+        default=(1.0, 1.0, 1.0, 1.0),
+        update=_shader_color_update("mat_color_1", "matColor", 1),
+        options=set())
     c0: FloatVectorProperty(
         name="C0", size=4, subtype="COLOR", min=0.0, max=1.0, default=(0.0, 0.0, 0.0, 1.0),
         update=_shader_color_update("c0", "tevColor", 0), options=set())
@@ -2232,6 +2281,160 @@ class BMDMaterialProps(PropertyGroup):
         soft_min=0.0, soft_max=4.0,
         description="Normal/binormal/tangent scale used by GX lighting",
         update=_material_nbt_changed, options=set())
+    color_chan_count: IntProperty(
+        name="Color Channels", default=1, min=0, max=2,
+        description="Number of GX color channels",
+        update=_material_color_channels_changed, options=set())
+    color_chan_0_enable: BoolProperty(
+        name="Enable", default=False,
+        description="Enable GX color channel 0",
+        update=_material_color_channels_changed, options=set())
+    color_chan_0_material_src: EnumProperty(
+        name="Material Source", items=COLOR_SOURCE_ITEMS, default="0",
+        description="Color source for the material color of channel 0",
+        update=_material_color_channels_changed, options=set())
+    color_chan_0_lights: BoolVectorProperty(
+        name="Lights", size=8, subtype="LAYER", default=(False,) * 8,
+        description="GX lights that affect channel 0",
+        update=_material_color_channels_changed, options=set())
+    color_chan_0_diffuse: EnumProperty(
+        name="Diffuse Function", items=DIFFUSE_FUNCTION_ITEMS, default="2",
+        description="Diffuse lighting function of channel 0",
+        update=_material_color_channels_changed, options=set())
+    color_chan_0_attenuation: EnumProperty(
+        name="Attenuation", items=ATTENUATION_FUNCTION_ITEMS, default="1",
+        description="Light attenuation function of channel 0",
+        update=_material_color_channels_changed, options=set())
+    color_chan_0_ambient_src: EnumProperty(
+        name="Ambient Source", items=COLOR_SOURCE_ITEMS, default="0",
+        description="Color source for the ambient color of channel 0",
+        update=_material_color_channels_changed, options=set())
+    color_chan_1_enable: BoolProperty(
+        name="Enable", default=False,
+        description="Enable GX color channel 1",
+        update=_material_color_channels_changed, options=set())
+    color_chan_1_material_src: EnumProperty(
+        name="Material Source", items=COLOR_SOURCE_ITEMS, default="0",
+        description="Color source for the material color of channel 1",
+        update=_material_color_channels_changed, options=set())
+    color_chan_1_lights: BoolVectorProperty(
+        name="Lights", size=8, subtype="LAYER", default=(False,) * 8,
+        description="GX lights that affect channel 1",
+        update=_material_color_channels_changed, options=set())
+    color_chan_1_diffuse: EnumProperty(
+        name="Diffuse Function", items=DIFFUSE_FUNCTION_ITEMS, default="2",
+        description="Diffuse lighting function of channel 1",
+        update=_material_color_channels_changed, options=set())
+    color_chan_1_attenuation: EnumProperty(
+        name="Attenuation", items=ATTENUATION_FUNCTION_ITEMS, default="1",
+        description="Light attenuation function of channel 1",
+        update=_material_color_channels_changed, options=set())
+    color_chan_1_ambient_src: EnumProperty(
+        name="Ambient Source", items=COLOR_SOURCE_ITEMS, default="0",
+        description="Color source for the ambient color of channel 1",
+        update=_material_color_channels_changed, options=set())
+    color_chan_2_enable: BoolProperty(
+        name="Enable", default=False,
+        description="Enable GX color channel 2",
+        update=_material_color_channels_changed, options=set())
+    color_chan_2_material_src: EnumProperty(
+        name="Material Source", items=COLOR_SOURCE_ITEMS, default="0",
+        description="Color source for the material color of channel 2",
+        update=_material_color_channels_changed, options=set())
+    color_chan_2_lights: BoolVectorProperty(
+        name="Lights", size=8, subtype="LAYER", default=(False,) * 8,
+        description="GX lights that affect channel 2",
+        update=_material_color_channels_changed, options=set())
+    color_chan_2_diffuse: EnumProperty(
+        name="Diffuse Function", items=DIFFUSE_FUNCTION_ITEMS, default="2",
+        description="Diffuse lighting function of channel 2",
+        update=_material_color_channels_changed, options=set())
+    color_chan_2_attenuation: EnumProperty(
+        name="Attenuation", items=ATTENUATION_FUNCTION_ITEMS, default="1",
+        description="Light attenuation function of channel 2",
+        update=_material_color_channels_changed, options=set())
+    color_chan_2_ambient_src: EnumProperty(
+        name="Ambient Source", items=COLOR_SOURCE_ITEMS, default="0",
+        description="Color source for the ambient color of channel 2",
+        update=_material_color_channels_changed, options=set())
+    color_chan_3_enable: BoolProperty(
+        name="Enable", default=False,
+        description="Enable GX color channel 3",
+        update=_material_color_channels_changed, options=set())
+    color_chan_3_material_src: EnumProperty(
+        name="Material Source", items=COLOR_SOURCE_ITEMS, default="0",
+        description="Color source for the material color of channel 3",
+        update=_material_color_channels_changed, options=set())
+    color_chan_3_lights: BoolVectorProperty(
+        name="Lights", size=8, subtype="LAYER", default=(False,) * 8,
+        description="GX lights that affect channel 3",
+        update=_material_color_channels_changed, options=set())
+    color_chan_3_diffuse: EnumProperty(
+        name="Diffuse Function", items=DIFFUSE_FUNCTION_ITEMS, default="2",
+        description="Diffuse lighting function of channel 3",
+        update=_material_color_channels_changed, options=set())
+    color_chan_3_attenuation: EnumProperty(
+        name="Attenuation", items=ATTENUATION_FUNCTION_ITEMS, default="1",
+        description="Light attenuation function of channel 3",
+        update=_material_color_channels_changed, options=set())
+    color_chan_3_ambient_src: EnumProperty(
+        name="Ambient Source", items=COLOR_SOURCE_ITEMS, default="0",
+        description="Color source for the ambient color of channel 3",
+        update=_material_color_channels_changed, options=set())
+    ambient_0: FloatVectorProperty(
+        name="Ambient 0", size=4, subtype="COLOR", min=0.0, max=1.0,
+        default=(1.0, 1.0, 1.0, 1.0),
+        description="First GX ambient color",
+        update=_material_ambient_changed, options=set())
+    ambient_1: FloatVectorProperty(
+        name="Ambient 1", size=4, subtype="COLOR", min=0.0, max=1.0,
+        default=(0.0, 0.0, 0.0, 1.0),
+        description="Second GX ambient color",
+        update=_material_ambient_changed, options=set())
+    light_enabled: BoolVectorProperty(
+        name="Lights", size=8, subtype="LAYER", default=(False,) * 8,
+        description="Enable the MAT3 light objects",
+        update=_material_lights_changed, options=set())
+    light_0_color: FloatVectorProperty(
+        name="Light 0", size=4, subtype="COLOR", min=0.0, max=1.0,
+        default=(1.0, 1.0, 1.0, 1.0),
+        description="Color of MAT3 light 0",
+        update=_material_lights_changed, options=set())
+    light_1_color: FloatVectorProperty(
+        name="Light 1", size=4, subtype="COLOR", min=0.0, max=1.0,
+        default=(1.0, 1.0, 1.0, 1.0),
+        description="Color of MAT3 light 1",
+        update=_material_lights_changed, options=set())
+    light_2_color: FloatVectorProperty(
+        name="Light 2", size=4, subtype="COLOR", min=0.0, max=1.0,
+        default=(1.0, 1.0, 1.0, 1.0),
+        description="Color of MAT3 light 2",
+        update=_material_lights_changed, options=set())
+    light_3_color: FloatVectorProperty(
+        name="Light 3", size=4, subtype="COLOR", min=0.0, max=1.0,
+        default=(1.0, 1.0, 1.0, 1.0),
+        description="Color of MAT3 light 3",
+        update=_material_lights_changed, options=set())
+    light_4_color: FloatVectorProperty(
+        name="Light 4", size=4, subtype="COLOR", min=0.0, max=1.0,
+        default=(1.0, 1.0, 1.0, 1.0),
+        description="Color of MAT3 light 4",
+        update=_material_lights_changed, options=set())
+    light_5_color: FloatVectorProperty(
+        name="Light 5", size=4, subtype="COLOR", min=0.0, max=1.0,
+        default=(1.0, 1.0, 1.0, 1.0),
+        description="Color of MAT3 light 5",
+        update=_material_lights_changed, options=set())
+    light_6_color: FloatVectorProperty(
+        name="Light 6", size=4, subtype="COLOR", min=0.0, max=1.0,
+        default=(1.0, 1.0, 1.0, 1.0),
+        description="Color of MAT3 light 6",
+        update=_material_lights_changed, options=set())
+    light_7_color: FloatVectorProperty(
+        name="Light 7", size=4, subtype="COLOR", min=0.0, max=1.0,
+        default=(1.0, 1.0, 1.0, 1.0),
+        description="Color of MAT3 light 7",
+        update=_material_lights_changed, options=set())
     indirect_use: BoolProperty(
         name="Use Indirect", default=False,
         description="Enable the MAT3 indirect texture block",

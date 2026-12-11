@@ -241,9 +241,74 @@ def _draw_material_settings(layout, mat):
         for index in range(10):
             grid.prop(mat.bmd, "fog_adjust", index=index, text=str(index))
 
+    body = settings_panel("bmd_material_color_channels", "Color Channels",
+                          "color_channels")
+    if body:
+        _draw_color_channels(body, mat.bmd)
+
+    body = settings_panel("bmd_material_ambient", "Ambient Colors", "ambient")
+    if body:
+        _draw_ambient_colors(body, mat.bmd)
+
+    body = settings_panel("bmd_material_light_colors", "Light Colors",
+                          "light_colors")
+    if body:
+        _draw_light_colors(body, mat.bmd)
+
     body = settings_panel("bmd_material_misc", "Misc", "dither")
     if body:
         _draw_settings_field(body, mat.bmd, "dither", "Dither")
+
+
+def _draw_color_channels(layout, bmd):
+    """GX color-channel controls (MAT3 ``colorChan``)."""
+    _draw_settings_field(layout, bmd, "color_chan_count", "Color Channels")
+    count = max(0, min(2, int(bmd.color_chan_count)))
+    labels = ("Color 0", "Alpha 0", "Color 1", "Alpha 1")
+    for index in range(4):
+        active = index < 2 * count
+        box = layout.box()
+        header = box.row(align=True)
+        label = labels[index] if active else f"{labels[index]} (unused)"
+        header.prop(bmd, f"color_chan_{index}_enable", text=label)
+        body = box.column(align=True)
+        _draw_settings_field(body, bmd, f"color_chan_{index}_material_src",
+                             "Material Source")
+        light_row = body.row(align=True)
+        light_split = light_row.split(factor=0.42)
+        _shader_param_label(light_split, "Lights")
+        light_cells = light_split.row(align=True)
+        for bit in range(8):
+            light_cells.prop(bmd, f"color_chan_{index}_lights",
+                             index=bit, text=str(bit), toggle=True)
+        _draw_settings_field(body, bmd, f"color_chan_{index}_diffuse",
+                             "Diffuse Function")
+        _draw_settings_field(body, bmd, f"color_chan_{index}_attenuation",
+                             "Attenuation")
+        _draw_settings_field(body, bmd, f"color_chan_{index}_ambient_src",
+                             "Ambient Source")
+
+
+def _draw_ambient_colors(layout, bmd):
+    """GX ambient colors (MAT3 ``ambColor``)."""
+    for index in range(2):
+        row = layout.row(align=True)
+        split = row.split(factor=0.42)
+        _shader_param_label(split, f"Ambient {index}")
+        split.prop(bmd, f"ambient_{index}", text="")
+
+
+def _draw_light_colors(layout, bmd):
+    """MAT3 light object colors (``light``)."""
+    for index in range(8):
+        row = layout.row(align=True)
+        split = row.split(factor=0.42)
+        _shader_param_label(split, f"Light {index}")
+        cells = split.row(align=True)
+        cells.prop(bmd, "light_enabled", index=index, text="", toggle=True)
+        color_cell = cells.row(align=True)
+        color_cell.enabled = bool(bmd.light_enabled[index])
+        color_cell.prop(bmd, f"light_{index}_color", text="")
 
 
 def _draw_textures_content(layout, mat, owner):
@@ -429,11 +494,15 @@ def _draw_colors_content(layout, mat, colors=None):
         return
 
     params, data, defaults, clipboard = _shader_param_context(mat)
-    mat_color = next((row for row in colors if row[0] == "matColor"), None)
-    if mat_color is not None:
-        _draw_shader_color_row(layout, mat, params, *mat_color,
-                               clipboard=clipboard, data=data,
-                               defaults=defaults)
+    mat_colors = [row for row in colors if row[0] == "matColor"]
+    if mat_colors:
+        color_split = layout.split(factor=0.5)
+        color_columns = (color_split.column(align=True),
+                         color_split.column(align=True))
+        for index, row in enumerate(mat_colors[:2]):
+            _draw_shader_color_row(color_columns[index], mat, params, *row,
+                                   clipboard=clipboard, data=data,
+                                   defaults=defaults)
 
     split = layout.split(factor=0.5)
     c_column = split.column(align=True)
@@ -716,24 +785,6 @@ def _indirect_used_tev(mat):
 
     data = bm.material_data(mat) or {}
     return sorted(index for index, _stage in bm._used_stages(data))
-
-
-def _indirect_texture_label(mat, owner, slot):
-    from . import blender_common as bc
-
-    slots = bc.material_texture_slots(mat)
-    index = slots[slot] if slot < len(slots) else None
-    if index is not None and owner is not None:
-        try:
-            texture = owner.bmd_texture_list[index]
-            name = str(texture.name or "")
-            if not name and texture.image is not None:
-                name = texture.image.name
-            if name:
-                return f"{slot}: {name}"
-        except Exception:
-            pass
-    return f"Slot {slot}"
 
 
 def _indirect_effect_data(mat, owner):
@@ -2095,41 +2146,6 @@ class BMD_OT_material_remove_texture(Operator):
         return {"FINISHED"}
 
 
-def _set_j3d_category(area):
-    for region in area.regions:
-        if region.type != "UI":
-            continue
-        try:
-            region.active_panel_category = "J3D"
-            area.tag_redraw()
-            return True
-        except Exception:
-            pass
-    return False
-
-
-def _activate_j3d_sidebar(area):
-    """Open the sidebar and switch it to J3D after the UI region exists."""
-    area.spaces.active.show_region_ui = True
-    pointer = area.as_pointer()
-    attempts = [0]
-
-    def apply_category():
-        screen = getattr(bpy.context, "screen", None)
-        target = None
-        if screen is not None:
-            target = next((a for a in screen.areas
-                           if a.as_pointer() == pointer), None)
-            if target is None:
-                target = next((a for a in screen.areas if a.type == "VIEW_3D"), None)
-        if target is not None and _set_j3d_category(target):
-            return None
-        attempts[0] += 1
-        return 0.05 if attempts[0] < 10 else None
-
-    bpy.app.timers.register(apply_category, first_interval=0.05)
-
-
 class BMD_OT_texture_focus(Operator):
     bl_idname = "bmd.texture_focus"
     bl_label = "Texture Settings"
@@ -2897,7 +2913,8 @@ class BMD_OT_shader_param_reset(Operator):
         if material is None:
             return {"CANCELLED"}
         if (self.kind in {"blend", "alpha_compare", "depth", "culling",
-                          "dither"}
+                          "dither", "color_channels", "ambient",
+                          "light_colors"}
                 and bm.shader_group_is_default(material, self.kind)):
             return {"CANCELLED"}
         if not bm.reset_shader_parameter(material, self.kind, int(self.index)):

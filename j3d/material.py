@@ -150,6 +150,23 @@ def _pk_light(o):
     return bytes.fromhex(o)
 
 
+# Opaque 48-byte tail of a MAT3 light object, matching the template SuperBMD
+# writes when only the light colour is provided.  The colour is the first four
+# bytes; the tail keeps the light position/direction/attenuation fields intact.
+LIGHT_DEFAULT_TAIL = bytes.fromhex(
+    "034d6f6401041eff010121ff010424ff0100ffff"
+    "3f0000003f0000003f0000003f0000003f000000"
+    "0000ffff00000000")
+
+
+def default_light(color=(255, 255, 255, 255)):
+    """One 52-byte MAT3 light object (hex) with *color* and the default tail."""
+    values = list(color or (255, 255, 255, 255))[:4]
+    values += [255] * (4 - len(values))
+    return (bytes(max(0, min(255, int(value))) for value in values)
+            + LIGHT_DEFAULT_TAIL).hex()
+
+
 _ENTRY = {
     "cull": _un_int("I"),
     "matColor": _un_list("4B"),

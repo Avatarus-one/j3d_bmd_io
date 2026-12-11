@@ -482,10 +482,6 @@ def _animation_copy_populate_source_impl(self, context):
     _animation_copy_refresh(self)
 
 
-def _animation_copy_source_updated(self, context):
-    _animation_copy_populate_source(self, context)
-
-
 def _animation_copy_refresh(self):
     return _animation_copy_guarded(_animation_copy_refresh_impl, self)
 

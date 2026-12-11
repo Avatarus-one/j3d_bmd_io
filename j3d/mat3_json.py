@@ -85,6 +85,38 @@ def _colors_in(values, count, default=None):
     return result
 
 
+def _light_colors_out(values, count):
+    """MAT3 light objects (52-byte hex) -> SuperBMD ``LightingColors``."""
+    values = list(values or [])
+    result = []
+    for i in range(count):
+        entry = values[i] if i < len(values) else None
+        if not entry:
+            result.append(None)
+            continue
+        if isinstance(entry, str):
+            try:
+                entry = bytes.fromhex(entry)
+            except ValueError:
+                result.append(None)
+                continue
+        result.append(_color_out(list(entry)[:4]))
+    return result
+
+
+def _lights_in(values, count):
+    """SuperBMD ``LightingColors`` -> MAT3 light objects (52-byte hex)."""
+    values = list(values or [])
+    result = []
+    for i in range(count):
+        entry = values[i] if i < len(values) else None
+        if entry is None:
+            result.append(None)
+            continue
+        result.append(mat3.default_light(_color_in(entry)))
+    return result
+
+
 def _bool(value):
     return bool(int(value)) if value is not None else False
 
@@ -385,7 +417,7 @@ def to_superbmd(data, name=None, texture_names=None):
         "ChannelControls": [channel(color_chans[i]) if i < len(color_chans) else None
                             for i in range(4)],
         "AmbientColors": _colors_out(data.get("ambColor"), 2),
-        "LightingColors": _colors_out(data.get("light"), 8),
+        "LightingColors": _light_colors_out(data.get("light"), 8),
         "TexCoord1Gens": [tex_coord(coords[i]) if i < len(coords) else None
                           for i in range(TEX_COORDS)],
         "PostTexCoordGens": [tex_coord(coords2[i]) if i < len(coords2) else None
@@ -565,7 +597,7 @@ def from_superbmd(obj, texture_indices=None):
         "colorChan": [channel(channels[i]) if i < len(channels) else None
                       for i in range(4)],
         "ambColor": _colors_in(obj.get("AmbientColors"), 2),
-        "light": _colors_in(obj.get("LightingColors"), 8),
+        "light": _lights_in(obj.get("LightingColors"), 8),
         "texGenCount": sum(1 for entry in coords[:TEX_COORDS] if entry),
         "texCoord": [tex_coord(coords[i]) if i < len(coords) else None
                      for i in range(TEX_COORDS)],

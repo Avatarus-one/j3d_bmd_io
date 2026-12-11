@@ -216,34 +216,11 @@ def _clamp_raw(value):
 
 
 def _c_band(value):
-    """256-wide signed C band: -256..-1 -> -1, 0..255 -> 0, etc."""
-    try:
-        return int(float(value) // 256.0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _c_band(value):
     """Signed 256-wide byte band of one raw C component.
 
     ``-256..-1`` is band -1, ``0..255`` is band 0, ``256..511`` is band 1.
     """
     return int(round(_clamp_raw(value))) // 256
-
-
-def _c_retarget_raw(value, source_base, target_base):
-    """Keep a C value in the target MAT3 C register's local byte band.
-
-    Values already in the same band are copied unchanged.  When the MAT3 bases
-    are in different bands, shift by whole 256-byte bands so the low byte (the
-    displayed TEV colour) is preserved.
-    """
-    value = _clamp_raw(value)
-    source_band = _c_band(source_base)
-    target_band = _c_band(target_base)
-    if source_band != target_band:
-        value += (target_band - source_band) * 256.0
-    return _clamp_raw(value)
 
 
 def _clamp_register(value, table):

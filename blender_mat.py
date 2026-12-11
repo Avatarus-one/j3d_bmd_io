@@ -74,6 +74,9 @@ PANEL_SYNC_INDIRECT = 32
 # build store nothing for the new StringProperty, so they need one resync.
 PANEL_SYNC_INDIRECT_TEXCOORD = 64
 PANEL_SYNC_NBT = 128
+PANEL_SYNC_COLOR_CHANNELS = 256
+PANEL_SYNC_AMBIENT = 512
+PANEL_SYNC_LIGHTS = 1024
 WRAP_EXT = {0: "EXTEND", 1: "REPEAT", 2: "MIRROR"}
 
 _SUPPRESS = 0
@@ -2881,7 +2884,8 @@ def _used_stages(data):
 SHADER_DEFAULTS_PROP = "bmd_param_defaults"
 SHADER_DEFAULT_KEYS = ("matColor", "tevColor", "kColor", "texMtx",
                        "postTexMtx", "alphaComp", "cull", "blend",
-                       "flags", "zMode", "zCompLoc", "dither", "fog")
+                       "flags", "zMode", "zCompLoc", "dither", "fog",
+                       "colorChanCount", "colorChan", "ambColor", "light")
 _SHADER_SYNCING = False
 _SHADER_SYNC_PENDING = set()
 
@@ -2951,7 +2955,8 @@ def _shader_parameter_updates(material):
     if not data:
         return None, None
 
-    updates = {"mat_color": _shader_color_value(data, "matColor", 0)}
+    updates = {"mat_color": _shader_color_value(data, "matColor", 0),
+               "mat_color_1": _shader_color_value(data, "matColor", 1)}
     for index in range(4):
         updates[f"c{index}"] = _shader_color_value(data, "tevColor", index)
         updates[f"k{index}"] = _shader_color_value(data, "kColor", index)
@@ -3170,7 +3175,8 @@ def ensure_indirect_defaults(material):
 def _shader_color_values(data, kind, index):
     if kind == "matColor":
         entries = data.get("matColor") or []
-        raw = entries[0] if entries else [255, 255, 255, 255]
+        raw = (entries[index] if 0 <= index < len(entries) and entries[index]
+               else [255, 255, 255, 255])
     elif kind == "kColor":
         entries = data.get("kColor") or []
         raw = (entries[index] if 0 <= index < len(entries) and entries[index]
@@ -3232,10 +3238,9 @@ def write_shader_color_local(material, kind, index, value):
         values.append(value)
     _shader_defaults(material, data)
     if kind == "matColor":
-        index = 0
         values = [max(0, min(255, value)) for value in values]
         entries = data.setdefault("matColor", [])
-        if not entries:
+        while len(entries) <= index:
             entries.append([255, 255, 255, 255])
     elif kind == "kColor":
         values = [max(0, min(255, value)) for value in values]
@@ -3797,7 +3802,7 @@ def _update_shader_parameter_nodes(material, kind, index, data):
             continue
 
         if kind == "matColor":
-            if role != ANIM_BPK or table != "mat" or node_index != 0:
+            if role != ANIM_BPK or table != "mat" or node_index != index:
                 continue
             wrap = True
         elif kind == "tevColor":
@@ -4025,8 +4030,18 @@ def shader_color_parameters(material):
         return []
 
     uses_material_color, used_c, used_k, _used_matrices = _shader_usage(data)
-    rows = [("matColor", 0, "Material Color", "mat_color",
-             uses_material_color)]
+    count = max(0, min(2, int(data.get("colorChanCount", 1) or 0)))
+    channels = data.get("colorChan") or []
+    second_used = False
+    if count >= 2 and len(channels) > 2 and channels[2]:
+        entry = list(channels[2])
+        if len(entry) >= 2:
+            second_used = bool(int(entry[0])) and int(entry[1]) != 1
+    rows = [
+        ("matColor", 0, "Mat. Color 0", "mat_color",
+         uses_material_color),
+        ("matColor", 1, "Mat. Color 1", "mat_color_1", second_used),
+    ]
     for index in range(4):
         rows.append(("tevColor", index, f"C{index}", f"c{index}",
                      index in used_c))
@@ -4632,6 +4647,331 @@ def reset_nbt(material):
     """Reset NBT Scale to the imported MAT3 values."""
     _set_nbt_props(material, _default_nbt(material))
     write_nbt_props(material)
+    return True
+
+
+COLOR_CHANNEL_COUNT = 4
+AMBIENT_COLOR_COUNT = 2
+
+
+def _clamped_int(value, low, high, default=0):
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        value = default
+    return max(low, min(high, value))
+
+
+def _normalized_color_channels(data):
+    """Four ``(enable, mat_src, lit_mask, diffuse, atten, amb_src)`` tuples."""
+    channels = data.get("colorChan") if isinstance(data, dict) else None
+    channels = list(channels or [])
+    result = []
+    for index in range(COLOR_CHANNEL_COUNT):
+        entry = channels[index] if index < len(channels) else None
+        values = [_clamped_int(value, -32768, 32767)
+                  for value in (entry or [])[:8]]
+        values += [0] * (8 - len(values))
+        result.append((
+            1 if values[0] else 0,
+            _clamped_int(values[1], 0, 1),
+            _clamped_int(values[2], 0, 255),
+            _clamped_int(values[3], 0, 2),
+            _clamped_int(values[4], 0, 2),
+            _clamped_int(values[5], 0, 1),
+        ))
+    return result
+
+
+def _set_color_channel_props(material, channels):
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return
+    begin_sync()
+    try:
+        for index, values in enumerate(channels[:COLOR_CHANNEL_COUNT]):
+            enable, mat_src, lit_mask, diffuse, atten, amb_src = values
+            setattr(bmd, f"color_chan_{index}_enable", bool(enable))
+            setattr(bmd, f"color_chan_{index}_material_src", str(mat_src))
+            setattr(bmd, f"color_chan_{index}_lights",
+                    tuple(bool(int(lit_mask) & (1 << bit))
+                          for bit in range(8)))
+            setattr(bmd, f"color_chan_{index}_diffuse", str(diffuse))
+            setattr(bmd, f"color_chan_{index}_attenuation", str(atten))
+            setattr(bmd, f"color_chan_{index}_ambient_src", str(amb_src))
+    finally:
+        end_sync()
+
+
+def _color_channel_props(material):
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return None
+    result = []
+    for index in range(COLOR_CHANNEL_COUNT):
+        try:
+            lights = tuple(getattr(bmd, f"color_chan_{index}_lights"))
+            lit_mask = 0
+            for bit, enabled in enumerate(lights[:8]):
+                if enabled:
+                    lit_mask |= 1 << bit
+            result.append((
+                1 if getattr(bmd, f"color_chan_{index}_enable") else 0,
+                int(getattr(bmd, f"color_chan_{index}_material_src")),
+                lit_mask,
+                int(getattr(bmd, f"color_chan_{index}_diffuse")),
+                int(getattr(bmd, f"color_chan_{index}_attenuation")),
+                int(getattr(bmd, f"color_chan_{index}_ambient_src")),
+            ))
+        except (AttributeError, TypeError, ValueError):
+            return None
+    return result
+
+
+def sync_color_channel_properties(material, data=None):
+    """Populate the Color Channels group from MAT3 ``colorChan``."""
+    data = _property_data(material, data)
+    _set_color_channel_props(material, _normalized_color_channels(data))
+    bmd = getattr(material, "bmd", None)
+    if bmd is not None:
+        begin_sync()
+        try:
+            bmd.color_chan_count = _clamped_int(
+                (data or {}).get("colorChanCount", 1), 0, 2, 1)
+        finally:
+            end_sync()
+    _mark_panel_synced(material, PANEL_SYNC_COLOR_CHANNELS)
+
+
+def write_color_channel_props(material):
+    """Write the Color Channels group back into MAT3 ``colorChan``."""
+    if sync_suppressed():
+        return False
+    data = material_data(material)
+    channels = _color_channel_props(material)
+    bmd = getattr(material, "bmd", None)
+    if data is None or channels is None or bmd is None:
+        return False
+    _shader_defaults(material, data)
+    entries = list(data.get("colorChan") or [])
+    while len(entries) < COLOR_CHANNEL_COUNT:
+        entries.append(None)
+    for index, values in enumerate(channels):
+        original = entries[index]
+        entry = list(original or [])
+        while len(entry) < 8:
+            entry.append(0)
+        if len(original or []) < 7:
+            entry[6] = 255
+        if len(original or []) < 8:
+            entry[7] = 255
+        entry[0:6] = list(values)
+        entries[index] = entry
+    data["colorChan"] = entries
+    data["colorChanCount"] = int(bmd.color_chan_count)
+    _write_shader_data(material, data)
+    _mark_panel_synced(material, PANEL_SYNC_COLOR_CHANNELS)
+    return True
+
+
+def _default_color_channels(material):
+    return _normalized_color_channels(
+        {"colorChan": _material_defaults(material).get("colorChan")})
+
+
+def reset_color_channels(material):
+    """Reset Color Channels to the imported MAT3 values."""
+    _set_color_channel_props(material, _default_color_channels(material))
+    write_color_channel_props(material)
+    return True
+
+
+def _normalized_ambient(data):
+    """Two RGBA byte tuples from MAT3 ``ambColor``."""
+    colors = data.get("ambColor") if isinstance(data, dict) else None
+    colors = list(colors or [])
+    result = []
+    for index in range(AMBIENT_COLOR_COUNT):
+        entry = colors[index] if index < len(colors) else None
+        values = [_clamped_int(value, 0, 255)
+                  for value in (entry or [])[:4]]
+        values += [0] * (4 - len(values))
+        result.append(tuple(values))
+    return result
+
+
+def _set_ambient_props(material, colors):
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return
+    begin_sync()
+    try:
+        for index, values in enumerate(colors[:AMBIENT_COLOR_COUNT]):
+            setattr(bmd, f"ambient_{index}",
+                    tuple(float(value) / 255.0 for value in values))
+    finally:
+        end_sync()
+
+
+def _ambient_props(material):
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return None
+    result = []
+    for index in range(AMBIENT_COLOR_COUNT):
+        try:
+            values = tuple(getattr(bmd, f"ambient_{index}"))
+        except (AttributeError, TypeError):
+            return None
+        result.append(tuple(
+            _clamped_int(round(float(value) * 255.0), 0, 255)
+            for value in values[:4]))
+    return result
+
+
+def sync_ambient_properties(material, data=None):
+    """Populate the Ambient colors from MAT3 ``ambColor``."""
+    data = _property_data(material, data)
+    _set_ambient_props(material, _normalized_ambient(data))
+    _mark_panel_synced(material, PANEL_SYNC_AMBIENT)
+
+
+def write_ambient_props(material):
+    """Write the Ambient colors back into MAT3 ``ambColor``."""
+    if sync_suppressed():
+        return False
+    data = material_data(material)
+    colors = _ambient_props(material)
+    if data is None or colors is None:
+        return False
+    _shader_defaults(material, data)
+    data["ambColor"] = [list(values) for values in colors]
+    _write_shader_data(material, data)
+    _mark_panel_synced(material, PANEL_SYNC_AMBIENT)
+    return True
+
+
+def _default_ambient(material):
+    return _normalized_ambient(
+        {"ambColor": _material_defaults(material).get("ambColor")})
+
+
+def reset_ambient(material):
+    """Reset Ambient to the imported MAT3 values."""
+    _set_ambient_props(material, _default_ambient(material))
+    write_ambient_props(material)
+    return True
+
+
+LIGHT_COUNT = 8
+
+
+def _normalized_lights(data):
+    """Eight ``(enabled, (r, g, b, a))`` tuples from MAT3 ``light``."""
+    entries = data.get("light") if isinstance(data, dict) else None
+    entries = list(entries or [])
+    result = []
+    for index in range(LIGHT_COUNT):
+        entry = entries[index] if index < len(entries) else None
+        if not entry:
+            result.append((0, (255, 255, 255, 255)))
+            continue
+        try:
+            raw = (bytes.fromhex(entry) if isinstance(entry, str)
+                   else bytes(entry))
+        except (TypeError, ValueError):
+            result.append((0, (255, 255, 255, 255)))
+            continue
+        values = [max(0, min(255, int(value))) for value in raw[:4]]
+        values += [255] * (4 - len(values))
+        result.append((1, tuple(values[:4])))
+    return result
+
+
+def _set_light_props(material, lights):
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return
+    begin_sync()
+    try:
+        bmd.light_enabled = tuple(bool(enabled) for enabled, _ in lights)
+        for index, (_enabled, color) in enumerate(lights[:LIGHT_COUNT]):
+            setattr(bmd, f"light_{index}_color",
+                    tuple(float(value) / 255.0 for value in color))
+    finally:
+        end_sync()
+
+
+def _light_props(material):
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return None
+    try:
+        enabled = tuple(getattr(bmd, "light_enabled"))
+    except (AttributeError, TypeError):
+        return None
+    result = []
+    for index in range(LIGHT_COUNT):
+        try:
+            color = tuple(getattr(bmd, f"light_{index}_color"))
+        except (AttributeError, TypeError):
+            return None
+        result.append((
+            1 if index < len(enabled) and enabled[index] else 0,
+            tuple(_clamped_int(round(float(value) * 255.0), 0, 255)
+                  for value in color[:4])))
+    return result
+
+
+def sync_light_properties(material, data=None):
+    """Populate the Light Colors panel from MAT3 ``light``."""
+    data = _property_data(material, data)
+    _set_light_props(material, _normalized_lights(data))
+    _mark_panel_synced(material, PANEL_SYNC_LIGHTS)
+
+
+def write_light_props(material):
+    """Write the Light Colors panel back into MAT3 ``light``."""
+    if sync_suppressed():
+        return False
+    data = material_data(material)
+    lights = _light_props(material)
+    if data is None or lights is None:
+        return False
+    _shader_defaults(material, data)
+    entries = list(data.get("light") or [])
+    while len(entries) < LIGHT_COUNT:
+        entries.append(None)
+    for index, (enabled, color) in enumerate(lights):
+        if not enabled:
+            entries[index] = None
+            continue
+        existing = entries[index]
+        if isinstance(existing, str):
+            try:
+                raw = bytearray(bytes.fromhex(existing))
+            except ValueError:
+                raw = bytearray()
+            if len(raw) == 52:
+                raw[0:4] = bytes(color)
+                entries[index] = raw.hex()
+                continue
+        entries[index] = mat3.default_light(color)
+    data["light"] = entries
+    _write_shader_data(material, data)
+    _mark_panel_synced(material, PANEL_SYNC_LIGHTS)
+    return True
+
+
+def _default_lights(material):
+    return _normalized_lights(
+        {"light": _material_defaults(material).get("light")})
+
+
+def reset_lights(material):
+    """Reset Light Colors to the imported MAT3 values."""
+    _set_light_props(material, _default_lights(material))
+    write_light_props(material)
     return True
 
 
@@ -5606,6 +5946,18 @@ def shader_group_is_default(material, kind):
         current = _nbt_props(material)
         return (current is not None
                 and current == _default_nbt(material))
+    if kind == "color_channels":
+        current = _color_channel_props(material)
+        return (current is not None
+                and list(current) == list(_default_color_channels(material)))
+    if kind == "ambient":
+        current = _ambient_props(material)
+        return (current is not None
+                and list(current) == list(_default_ambient(material)))
+    if kind == "light_colors":
+        current = _light_props(material)
+        return (current is not None
+                and list(current) == list(_default_lights(material)))
     return False
 
 
@@ -5624,6 +5976,12 @@ def reset_shader_parameter(material, kind, index):
         return reset_fog(material)
     if kind == "nbt":
         return reset_nbt(material)
+    if kind == "color_channels":
+        return reset_color_channels(material)
+    if kind == "ambient":
+        return reset_ambient(material)
+    if kind == "light_colors":
+        return reset_lights(material)
     data = material_data(material)
     if data is None:
         return False
@@ -5647,13 +6005,12 @@ def reset_shader_parameter(material, kind, index):
                     entry[key] = copy.deepcopy(default[key])
     elif kind == "matColor":
         entries = defaults.get("matColor") or []
-        if not entries or not entries[0]:
+        if not (0 <= index < len(entries)) or not entries[index]:
             return False
         target = data.setdefault("matColor", [])
-        if not target:
+        while len(target) <= index:
             target.append([255, 255, 255, 255])
-        target[0] = copy.deepcopy(entries[0])
-        index = 0
+        target[index] = copy.deepcopy(entries[index])
     elif kind == "kColor":
         entries = defaults.get("kColor") or []
         if not (0 <= index < len(entries)) or not entries[index]:
@@ -5725,8 +6082,8 @@ def shader_parameter_is_default(material, kind, index, data=None,
         return True
 
     if kind == "matColor":
-        current = (data.get("matColor") or [None])[0]
-        default = (defaults.get("matColor") or [None])[0]
+        current = _shader_color_entry(data, "matColor", index)
+        default = _shader_color_entry(defaults, "matColor", index)
     elif kind == "tevColor":
         current = _shader_color_entry(data, "tevColor", index)
         default = _shader_color_entry(defaults, "tevColor", index)
@@ -5981,7 +6338,7 @@ def _shader_clipboard_prop(material, kind, index):
     if params is None:
         return None, None
     if kind == "matColor":
-        return params, "mat_color"
+        return params, ("mat_color" if int(index) == 0 else "mat_color_1")
     if kind == "tevColor":
         return params, f"c{int(index)}"
     if kind == "kColor":
@@ -8592,6 +8949,20 @@ def _migrate_material_defaults(material):
             fog = _fog_props(material)
             if fog is not None:
                 snapshot["fog"] = fog
+            channels = _color_channel_props(material)
+            if channels is not None:
+                snapshot["colorChan"] = [list(values) + [255, 255]
+                                         for values in channels]
+            ambient = _ambient_props(material)
+            if ambient is not None:
+                snapshot["ambColor"] = [list(values) for values in ambient]
+            lights = _light_props(material)
+            if lights is not None:
+                snapshot["light"] = [
+                    (mat3.default_light(color) if enabled else None)
+                    for enabled, color in lights]
+            if bmd is not None:
+                snapshot["colorChanCount"] = int(bmd.color_chan_count)
             try:
                 material[SIMPLE_DATA_PROP] = json.dumps(
                     snapshot, separators=(",", ":"))
@@ -8603,6 +8974,9 @@ def _migrate_material_defaults(material):
                 sync_depth_properties(material, snapshot)
                 sync_dither_properties(material, snapshot)
                 sync_fog_properties(material, snapshot)
+                sync_color_channel_properties(material, snapshot)
+                sync_ambient_properties(material, snapshot)
+                sync_light_properties(material, snapshot)
         return True
     return False
 
@@ -8627,6 +9001,12 @@ def sync_material_property_groups():
                 sync_fog_properties(material)
             if not _panel_synced(material, PANEL_SYNC_NBT):
                 sync_nbt_properties(material)
+            if not _panel_synced(material, PANEL_SYNC_COLOR_CHANNELS):
+                sync_color_channel_properties(material)
+            if not _panel_synced(material, PANEL_SYNC_AMBIENT):
+                sync_ambient_properties(material)
+            if not _panel_synced(material, PANEL_SYNC_LIGHTS):
+                sync_light_properties(material)
             if (not _panel_synced(material, PANEL_SYNC_INDIRECT)
                     or not _panel_synced(
                         material, PANEL_SYNC_INDIRECT_TEXCOORD)):
@@ -9855,19 +10235,17 @@ def _build_raster(material, data, with_alpha=True, with_color=True,
         return None, None
     index = int(stage_index)
     suffix = "" if index == 0 else str(index)
-    block = index + 1
     channels = data.get("colorChan") or []
     channel = channels[0] if channels else None
     values = data.get("matColor") or []
     value = values[0] if values else [255, 255, 255, 255]
     x = anchor.location.x - 380.0
     y = anchor.location.y + 260.0
-    label_suffix = "" if index == 0 else f" {block}"
     rgb = (_bpk_rgb(tree, "mat", value, (x, y), suffix,
-                    f"Material Color{label_suffix}")
+                    "Material Color 0")
            if with_color else None)
     alpha = (_bpk_alpha(tree, "mat", value, (x, y + 120.0), suffix,
-                        f"Material Color alpha{label_suffix}")
+                        "Material Color alpha 0")
              if with_alpha else None)
     vertex_source = bool(channel and len(channel) > 1 and channel[1] == 1)
 
@@ -10380,6 +10758,9 @@ def build_simple_import_material(material, data, images, samplers=None):
     sync_depth_properties(material, data)
     sync_dither_properties(material, data)
     sync_fog_properties(material, data)
+    sync_color_channel_properties(material, data)
+    sync_ambient_properties(material, data)
+    sync_light_properties(material, data)
     sync_indirect_properties(material, data)
 
     material.use_backface_culling = (data.get("cull") in (2, 3))
@@ -10649,6 +11030,9 @@ def create_material(material, owner, mode):
         sync_depth_properties(material, data)
         sync_dither_properties(material, data)
         sync_fog_properties(material, data)
+        sync_color_channel_properties(material, data)
+        sync_ambient_properties(material, data)
+        sync_light_properties(material, data)
         sync_indirect_properties(material, data)
         capture_shader_defaults(material)
 
@@ -11332,6 +11716,9 @@ def _apply_data_settings(material, data):
     sync_depth_properties(material, data)
     sync_dither_properties(material, data)
     sync_fog_properties(material, data)
+    sync_color_channel_properties(material, data)
+    sync_ambient_properties(material, data)
+    sync_light_properties(material, data)
     sync_indirect_properties(material, data)
 
 
