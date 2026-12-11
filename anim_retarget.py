@@ -761,7 +761,8 @@ def _prepare_material_preview(action, material, fmt):
 # Curve transfer
 # ---------------------------------------------------------------------------
 
-def _copy_curve(source_curve, target_action, data_path, array_index=None):
+def _copy_curve(source_curve, target_action, data_path, array_index=None,
+                value_converter=None):
     index = (source_curve.array_index
              if array_index is None else int(array_index))
     existing = target_action.fcurves.find(data_path, index=index)
@@ -773,16 +774,34 @@ def _copy_curve(source_curve, target_action, data_path, array_index=None):
     new.extrapolation = source_curve.extrapolation
     new.mute = source_curve.mute
     for key in source_curve.keyframe_points:
-        point = new.keyframe_points.insert(key.co.x, key.co.y,
+        value = (key.co.y if value_converter is None
+                 else value_converter(key.co.y))
+        point = new.keyframe_points.insert(key.co.x, value,
                                            options={"FAST"})
         point.interpolation = key.interpolation
         point.easing = key.easing
         point.handle_left_type = key.handle_left_type
         point.handle_right_type = key.handle_right_type
-        point.handle_left = key.handle_left
-        point.handle_right = key.handle_right
+        if value_converter is None:
+            point.handle_left = key.handle_left
+            point.handle_right = key.handle_right
+        else:
+            point.handle_left = (
+                key.handle_left[0], value_converter(key.handle_left[1]))
+            point.handle_right = (
+                key.handle_right[0], value_converter(key.handle_right[1]))
     new.update()
     return new
+
+
+def _material_curve_converter(fmt, source_material, target_material,
+                              source_key, target_key, channel):
+    """Value converter shared with Copy Animation and BMD Material."""
+    from . import brk_preview
+
+    return brk_preview.material_curve_converter(
+        fmt, source_material, target_material,
+        source_key, target_key, channel)
 
 
 def _target_material_path(fmt, source_path, target_key):
@@ -1551,6 +1570,7 @@ def _retarget_materials(context, source_entry, target_arm, formats,
         target_name = material_map.get(source_material_name)
         if not target_name:
             continue
+        source_material = bpy.data.materials.get(source_material_name)
         target_name = reg._animation_copy_destination_material(
             target_arm, None, target_name)
         target_material = bpy.data.materials.get(target_name)
@@ -1604,7 +1624,11 @@ def _retarget_materials(context, source_entry, target_arm, formats,
                     target_key = internal
                 data_path = _target_material_path(fmt, curve.data_path,
                                                   target_key)
-                _copy_curve(curve, action, data_path)
+                converter = _material_curve_converter(
+                    fmt, source_material, target_material, internal,
+                    target_key, curve.array_index)
+                _copy_curve(curve, action, data_path,
+                            value_converter=converter)
                 used_tracks.add((fmt, target_key))
                 copied += 1
 

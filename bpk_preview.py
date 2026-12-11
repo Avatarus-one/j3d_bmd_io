@@ -8,11 +8,14 @@ while this handler mirrors the evaluated colour to the generated
 
 from __future__ import annotations
 
+import json
+
 import bpy
 
 from . import blender_common as bc
 
 ACTIVE_PROP = "bmd_bpk_active"
+HOLD_PROP = "bmd_bpk_hold"
 COLOR_PATH = bc.BPK_COLOR_PATH
 CHANNELS = ("R", "G", "B", "A")
 _HANDLER = None
@@ -186,16 +189,18 @@ def _evaluated_color(material, frame):
     return tuple(values)
 
 
-def prepare_material(material):
-    """Enable the BPK preview and show the colour at the current frame."""
+def prepare_material(material, keep_holds=False):
+    """Enable the BPK preview and show the colour at the current frame.
+
+    *keep_holds* preserves a manually edited colour already held on this
+    frame; adding another track must not discard it.
+    """
     if material is None:
         return
     material[ACTIVE_PROP] = 1
     _index_material(material)
-    try:
-        _HOLD.pop(material.as_pointer(), None)
-    except Exception:
-        pass
+    if not keep_holds:
+        _clear_hold(material)
     if not _find_curves(_action_for(material)):
         # No keys yet: start from the material's stored colour.
         set_field(material, base_color(material))
@@ -206,27 +211,29 @@ def refresh_material(material):
     """Reapply the BPK preview after the material graph was rebuilt."""
     if material is None:
         return
-    pointer = material.as_pointer()
     frame = int(bpy.context.scene.frame_current)
-    held = _HOLD.get(pointer)
+    held = _hold_state(material)
     if held is not None and int(held[0]) == frame:
         set_field(material, held[1])
         show_color(material, held[1])
         return
-    _HOLD.pop(pointer, None)
+    if held is not None:
+        _clear_hold(material)
     if material.get(ACTIVE_PROP):
         update_material(material, frame)
 
 
 def _restore_held_color(material, values):
-    """Write a held colour back after Blender re-evaluates the action."""
+    """Write a held colour back to both the field and preview nodes."""
     try:
         current = tuple(float(value) for value in material.bmd_bpk_color)
     except Exception:
-        return
-    if current == tuple(values):
-        return
-    set_field(material, values)
+        current = None
+    if current != tuple(values):
+        set_field(material, values)
+    # The field may already match while the node output still shows the
+    # evaluated action colour after undo/redo.
+    show_color(material, values)
 
 
 def update_material(material, frame):
@@ -235,15 +242,14 @@ def update_material(material, frame):
         return
     if not material.get(ACTIVE_PROP):
         return
-    pointer = material.as_pointer()
-    held = _HOLD.get(pointer)
+    held = _hold_state(material)
     if held is not None:
         if int(held[0]) == int(frame):
             # Blender's animation evaluation overwrote the animated property;
             # put the edited colour back until the frame or clip changes.
             _restore_held_color(material, held[1])
             return
-        _HOLD.pop(pointer, None)
+        _clear_hold(material)
     _UPDATING = True
     try:
         color = _evaluated_color(material, frame)
@@ -288,6 +294,64 @@ def has_keys(material):
                for curve in _find_curves(_action_for(material)).values())
 
 
+def _read_hold(material):
+    """Persistent hold state restored from the material's undo data."""
+    try:
+        raw = material.get(HOLD_PROP)
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        data = json.loads(str(raw))
+        color = data.get("color")
+        if not isinstance(color, list):
+            return None
+        return (int(data.get("frame", 0)),
+                tuple(float(value) for value in color[:4]))
+    except (TypeError, ValueError):
+        return None
+
+
+def _write_hold(material, state):
+    if material is None:
+        return
+    try:
+        if not state or not state[1]:
+            material.pop(HOLD_PROP, None)
+            return
+        material[HOLD_PROP] = json.dumps(
+            {"frame": int(state[0]), "color": list(state[1])},
+            separators=(",", ":"))
+    except Exception:
+        pass
+
+
+def _clear_hold(material):
+    if material is None:
+        return
+    try:
+        _HOLD.pop(material.as_pointer(), None)
+    except Exception:
+        pass
+    try:
+        material.pop(HOLD_PROP, None)
+    except Exception:
+        pass
+
+
+def _hold_state(material):
+    if material is None:
+        return None
+    pointer = material.as_pointer()
+    state = _HOLD.get(pointer)
+    if state is None:
+        state = _read_hold(material)
+        if state is not None:
+            _HOLD[pointer] = state
+    return state
+
+
 def hold_frame(material, frame, rgba=None):
     """Keep a manually edited colour until the frame or clip changes."""
     if material is None:
@@ -295,13 +359,14 @@ def hold_frame(material, frame, rgba=None):
     try:
         pointer = material.as_pointer()
         frame = int(frame)
-        state = _HOLD.get(pointer)
+        state = _hold_state(material)
         if state is None or state[0] != frame:
             state = (frame, ())
             _HOLD[pointer] = state
         if rgba is not None:
             state = (frame, tuple(float(value) for value in rgba))
             _HOLD[pointer] = state
+        _write_hold(material, state)
     except Exception:
         pass
 
@@ -313,7 +378,7 @@ def held_color(material, frame=None):
     if frame is None:
         frame = bpy.context.scene.frame_current
     try:
-        state = _HOLD.get(material.as_pointer())
+        state = _hold_state(material)
         if state is None or int(state[0]) != int(frame) or not state[1]:
             return None
         return state[1]
@@ -329,6 +394,10 @@ def release_held_color(material):
         _HOLD.pop(material.as_pointer(), None)
     except Exception:
         pass
+    try:
+        material.pop(HOLD_PROP, None)
+    except Exception:
+        pass
 
 
 def has_hold(material, frame=None):
@@ -338,7 +407,7 @@ def has_hold(material, frame=None):
     if frame is None:
         frame = bpy.context.scene.frame_current
     try:
-        state = _HOLD.get(material.as_pointer())
+        state = _hold_state(material)
         return bool(state and int(state[0]) == int(frame) and state[1])
     except Exception:
         return False
@@ -491,10 +560,7 @@ def reset_material(material):
     """Stop the BPK preview and restore the stored material colour."""
     if material is None:
         return
-    try:
-        _HOLD.pop(material.as_pointer(), None)
-    except Exception:
-        pass
+    _clear_hold(material)
     show_color(material, base_color(material))
     set_field(material, base_color(material))
     try:
@@ -626,14 +692,13 @@ def _depsgraph_update(scene, _depsgraph=None):
         scene = bpy.context.scene
     frame = int(scene.frame_current)
     for material in _active_materials():
-        pointer = material.as_pointer()
-        held = _HOLD.get(pointer)
+        held = _hold_state(material)
         if held is None:
             continue
         if int(held[0]) == frame:
             _restore_held_color(material, held[1])
         else:
-            _HOLD.pop(pointer, None)
+            _clear_hold(material)
 
 
 def install():

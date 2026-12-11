@@ -3593,9 +3593,12 @@ class BMD_OT_material_track_value_copy(Operator):
             table, index = bc.brk_track_item(self.brk_no)
             raw_values = [int(round(float(value))) for value in
                           brk_preview.current_color(material, table, index)]
+            base_values = brk_preview.base_colors(material).get(
+                (table, index),
+                (0, 0, 0, 255) if table == "c" else (255, 255, 255, 255))
             text = bm.color_clipboard_text(
                 bm._bmd_rgba(raw_values, wrap=True), "BRK", raw_values,
-                track_table=table)
+                track_table=table, track_base=base_values)
         else:
             values = [float(value) for value in material.bmd_bpk_color]
             text = bm.color_clipboard_text(values, "BPK", values)
@@ -3806,9 +3809,9 @@ def _run_material_track_add(operator, context, track_type):
         # Build the BTP texture mapping as soon as the field is added.
         btp_preview.prepare_preview(material, owner, None, tex_no)
     elif track_type == "BPK":
-        bpk_preview.prepare_material(material)
+        bpk_preview.prepare_material(material, keep_holds=True)
     elif track_type == "BRK":
-        brk_preview.prepare_material(material)
+        brk_preview.prepare_material(material, keep_holds=True)
     elif track_type == "BTK":
         btk_preview.initialize_track(material, btk_no)
     return {"FINISHED"}
@@ -4719,7 +4722,7 @@ class BMD_OT_color_track_retarget(Operator):
     bl_idname = "bmd.color_track_retarget"
     bl_label = "Move Color Track"
     bl_description = "Move this color track to another color register"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options = {"REGISTER"}
 
     material_name: StringProperty(options={"HIDDEN"})
     from_kind: StringProperty(default="BPK")
@@ -4767,6 +4770,10 @@ class BMD_OT_color_track_retarget(Operator):
                             "Cannot move the track: the target color already "
                             "has animation")
                 return {"CANCELLED"}
+        try:
+            bpy.ops.ed.undo_push(message="Re-target Track")
+        except Exception:
+            pass
         if not brk_preview.retarget_color(
                 material, from_kind, from_no, to_kind, to_no):
             self.report({"WARNING"}, "Could not move the color track")

@@ -2567,18 +2567,16 @@ def _bmd_component(value, wrap=True):
     """One BMD colour component (0..1).
 
     The TEV registers are s16 in the file; GX wraps an A/B/C input to 8 bits,
-    so a negative component is the low byte of the colour (``-130`` is
-    ``126``).  ``wrap=False`` keeps the signed value, which is what the D
-    input sees (it may subtract from the result).
+    so both negative components and values above 255 use their low byte
+    (``-130`` is ``126``, ``300`` is ``44``).  ``wrap=False`` keeps the signed
+    value, which is what the D input sees (it may subtract from the result).
     """
     try:
         value = int(round(float(value)))
     except (TypeError, ValueError):
         return 0.0
     if wrap:
-        if value < 0:
-            value &= 0xFF
-        value = max(0, min(255, value))
+        value &= 0xFF
     else:
         value = max(-255, min(255, value))
     return value / 255.0
@@ -2889,6 +2887,7 @@ _SHADER_SYNC_PENDING = set()
 
 
 def _shader_color_value(data, kind, index):
+    """Engine-visible 0..1 preview of a MAT3 color."""
     values = _shader_color_values(data, kind, index)
     return tuple(_bmd_component(value, wrap=True) for value in values)
 
@@ -3187,36 +3186,50 @@ def _shader_color_values(data, kind, index):
     return values
 
 
+def _signed_band(value):
+    """256-wide signed C band: -256..-1 -> -1, 0..255 -> 0, etc."""
+    try:
+        return int(float(value) // 256.0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def write_shader_color_local(material, kind, index, value):
     """Store a colour-field edit inside the component's local raw band.
 
     The colour widget works in 0..1, but C registers can store signed s16
-    values.  The widget delta is added to the raw component instead of
-    replacing it with ``widget * 255``: ``-130`` previews as ``126/255`` and
-    moving the widget to ``0.6`` produces ``-103``, not ``153``.
+    values.  The widget maps 0..1 onto the current 256-wide C band instead of
+    replacing the raw value with ``widget * 255``.  For example, band ``-1``
+    maps 0.0/0.5/1.0 to -256/-128/-1, while band ``1`` maps 0.5 to 384.
     """
+    # sync_shader_parameters() writes MAT3 values into the panel properties.
+    # Their update callbacks must not write those values back into MAT3: a
+    # stale callback value would undo a raw-band edit made in the meantime.
+    if _SHADER_SYNCING:
+        return
     data = material_data(material)
     if data is None:
         return
     old_values = _shader_color_values(data, kind, index)
-    display = _shader_color_value(data, kind, index)
     incoming = [float(component) for component in list(value)[:4]]
     while len(incoming) < 4:
-        channel = len(incoming)
-        incoming.append(float(display[channel])
-                        if channel < len(display) else 1.0)
+        incoming.append(1.0)
+    target = []
+    for channel in range(4):
+        try:
+            new = max(0.0, min(1.0, float(incoming[channel])))
+        except (TypeError, ValueError):
+            new = 1.0
+        target.append(int(round(new * 255.0)))
+
     values = []
     for channel in range(4):
         old = (float(old_values[channel])
                if channel < len(old_values) else 255.0)
-        shown = float(display[channel]) if channel < len(display) else 1.0
-        try:
-            new = float(incoming[channel])
-        except (TypeError, ValueError):
-            new = shown
-        # Shift the raw value by the same delta as the widget inside its local
-        # preview range, so a signed C component keeps its band.
-        values.append(int(round(old + (new - shown) * 255.0)))
+        value = target[channel]
+        if kind == "tevColor":
+            value += _signed_band(old) * 256
+        values.append(value)
     _shader_defaults(material, data)
     if kind == "matColor":
         index = 0
@@ -5743,7 +5756,7 @@ SHADER_CLIP_FORMAT = "bmd-shader-v1"
 
 
 def color_clipboard_text(value, track_kind=None, track_values=None,
-                         track_table=None):
+                         track_table=None, track_base=None):
     """Serialise one color for Shader Colors and material-track paste."""
     payload = {"bmd_shader": SHADER_CLIP_FORMAT, "kind": "color",
                "value": [float(component) for component in value]}
@@ -5756,16 +5769,21 @@ def color_clipboard_text(value, track_kind=None, track_values=None,
                                        for component in track_values]
         if track_table:
             payload["track_table"] = str(track_table)
+        if track_base is not None:
+            payload["track_base"] = [float(component)
+                                     for component in track_base]
     return json.dumps(payload, separators=(",", ":"))
 
 
 def color_clipboard_data(text):
     """Normalised 0..1 color from any Shader Colors / track copy, or None.
 
-    Returns ``{"kind": "SHADER"|"BRK"|"BPK", "values": [...], "unit": [...]}``.
-    ``values`` keeps the source representation (raw s16 for BRK) and ``unit``
-    is the 0..1 color used by shader fields.  ``table`` is the source BRK
-    register table (``"c"``/``"k"``) when the payload records it.
+    Returns ``{"kind": "SHADER"|"BRK"|"BPK", "values": [...], "unit": [...],
+    "table": ..., "base": ...}``.  ``values`` keeps the source representation
+    (raw s16 for BRK) and ``unit`` is the 0..1 color used by shader fields.
+    ``table`` is the source BRK register table (``"c"``/``"k"``) when the
+    payload records it; ``base`` is the source MAT3 C register base used to
+    preserve its local range on C -> C paste.
     """
     try:
         payload = json.loads(text or "")
@@ -5777,6 +5795,7 @@ def color_clipboard_data(text):
     values = None
     unit = None
     table = None
+    base = None
     if payload.get("bmd") == "material_track" and payload.get("version") == 1:
         kind = payload.get("track_kind") or payload.get("kind")
         table = payload.get("track_table")
@@ -5791,6 +5810,14 @@ def color_clipboard_data(text):
             return None
         if len(values) != 4:
             return None
+        stored_base = payload.get("track_base")
+        if isinstance(stored_base, list):
+            try:
+                base = [float(component) for component in stored_base[:4]]
+            except (TypeError, ValueError):
+                base = None
+            if base is not None and len(base) != 4:
+                base = None
         display = payload.get("value")
         if isinstance(display, list):
             try:
@@ -5819,7 +5846,8 @@ def color_clipboard_data(text):
                     for component in values]
         else:
             unit = [max(0.0, min(1.0, component)) for component in values]
-    return {"kind": kind, "values": values, "unit": unit, "table": table}
+    return {"kind": kind, "values": values, "unit": unit, "table": table,
+            "base": base}
 
 
 def color_clipboard_raw(data):
@@ -5839,6 +5867,8 @@ def color_clipboard_raw_for_table(data, table, material=None, index=0):
     A signed C value previews as a wrapped/damped GX colour (negative -> low
     byte, >255 -> white).  Pasting it into a K register must use that same
     colour instead of the signed integer, which K would clamp to 0 or 255.
+    A C -> C paste keeps the raw value while both MAT3 bases are in the same
+    256-wide signed band; crossing a band shifts the value by whole bands.
     When the source has no raw C value (Material Color, a K register or a
     shader colour), the displayed colour is mapped into the target register's
     MAT3 local band.
@@ -5857,7 +5887,21 @@ def color_clipboard_raw_for_table(data, table, material=None, index=0):
         return tuple(max(0.0, min(255.0, float(component)))
                      for component in raw)
     if data.get("kind") == "BRK" and data.get("table") == "c":
-        return raw
+        source_base = data.get("base")
+        if material is None or source_base is None:
+            return raw
+        source_values = data.get("values") or raw
+        base = _shader_color_values(material_data(material) or {},
+                                    "tevColor", int(index))
+        result = []
+        for channel in range(4):
+            source_band = int(float(source_base[channel]) // 256.0)
+            target_band = int(float(base[channel]) // 256.0)
+            value = float(source_values[channel])
+            if source_band != target_band:
+                value += (target_band - source_band) * 256.0
+            result.append(max(-32768.0, min(32767.0, value)))
+        return tuple(result)
     unit = data.get("unit")
     if material is None or unit is None:
         return raw

@@ -9,11 +9,14 @@ properties shown by the panel.
 
 from __future__ import annotations
 
+import json
+
 import bpy
 
 from . import blender_common as bc
 
 ACTIVE_PROP = "bmd_brk_active"
+HOLD_PROP = "bmd_brk_hold"
 COLOR_ITEMS = tuple((table, index)
                     for table in ("c", "k") for index in range(4))
 COLOR_SET = frozenset(COLOR_ITEMS)
@@ -212,6 +215,37 @@ def _clamp_raw(value):
         return 0.0
 
 
+def _c_band(value):
+    """256-wide signed C band: -256..-1 -> -1, 0..255 -> 0, etc."""
+    try:
+        return int(float(value) // 256.0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _c_band(value):
+    """Signed 256-wide byte band of one raw C component.
+
+    ``-256..-1`` is band -1, ``0..255`` is band 0, ``256..511`` is band 1.
+    """
+    return int(round(_clamp_raw(value))) // 256
+
+
+def _c_retarget_raw(value, source_base, target_base):
+    """Keep a C value in the target MAT3 C register's local byte band.
+
+    Values already in the same band are copied unchanged.  When the MAT3 bases
+    are in different bands, shift by whole 256-byte bands so the low byte (the
+    displayed TEV colour) is preserved.
+    """
+    value = _clamp_raw(value)
+    source_band = _c_band(source_base)
+    target_band = _c_band(target_base)
+    if source_band != target_band:
+        value += (target_band - source_band) * 256.0
+    return _clamp_raw(value)
+
+
 def _clamp_register(value, table):
     """Clamp one animated TEV component like the game.
 
@@ -330,9 +364,7 @@ def _raw_component(value, wrap):
     except (TypeError, ValueError):
         return 0.0
     if wrap:
-        if value < 0:
-            value &= 0xFF
-        value = max(0, min(255, value))
+        value &= 0xFF
     else:
         value = max(-255, min(255, value))
     return value / 255.0
@@ -486,33 +518,46 @@ def current_color(material, table, index, frame=None):
             else (255.0, 255.0, 255.0, 255.0))
 
 
-def prepare_material(material):
-    """Enable the BRK preview and show the colors at the current frame."""
+def prepare_material(material, keep_holds=False):
+    """Enable the BRK preview and show the colors at the current frame.
+
+    *keep_holds* preserves manually edited colors already held on this frame;
+    adding another track must not discard edits of the existing colors.
+    """
     if material is None:
         return
     material[ACTIVE_PROP] = 1
     _index_material(material)
-    try:
-        _HOLD.pop(material.as_pointer(), None)
-    except Exception:
-        pass
+    if not keep_holds:
+        _clear_hold(material)
     update_material(material, bpy.context.scene.frame_current, full=True)
 
 
 def _restore_held_colors(material, colors):
-    """Write held colors back after Blender re-evaluates the action."""
+    """Write held colors back to both fields and preview nodes."""
     for (table, index), raw in colors.items():
         current = _field(material, table, index)
         target = _prop_color(raw, table)
-        if tuple(float(value) for value in current) == target:
-            continue
-        begin_update()
+        if tuple(float(value) for value in current) != target:
+            begin_update()
+            try:
+                bc.set_brk_values(material, table, index, target)
+            except Exception:
+                pass
+            finally:
+                end_update()
+        # The field can already hold the restored value while the node output
+        # still shows the evaluated action color.
+        show_color(material, table, index, raw)
         try:
-            bc.set_brk_values(material, table, index, target)
+            # Keep the redundant-write cache in sync with what is displayed;
+            # otherwise the next frame would skip re-applying the evaluated
+            # color and leave the held color on the nodes.
+            _LAST_COLOR[(material.as_pointer(), table, index)] = (
+                tuple(int(round(float(value))) for value in raw),
+                ("rgb", "alpha"))
         except Exception:
             pass
-        finally:
-            end_update()
 
 
 def update_material(material, frame, full=False):
@@ -527,17 +572,19 @@ def update_material(material, frame, full=False):
         return
     if not material.get(ACTIVE_PROP):
         return
-    if not full:
-        pointer = material.as_pointer()
-        held = _HOLD.get(pointer)
-        if held is not None:
-            if int(held[0]) == int(frame):
-                # Blender's animation evaluation overwrote the animated
-                # properties at this frame; put the edited values back so the
-                # fields and the preview stay unchanged until the frame moves.
-                _restore_held_colors(material, held[1])
-                return
-            _HOLD.pop(pointer, None)
+    held = _hold_state(material)
+    if held is not None:
+        if int(held[0]) != int(frame):
+            _clear_hold(material)
+            held = None
+        elif not full:
+            # Blender's animation evaluation overwrote the animated properties
+            # at this frame; put the edited values back so the fields and the
+            # preview stay unchanged until the frame moves.
+            _restore_held_colors(material, held[1])
+            return
+        # A full refresh (including undo/redo) restores the held color after
+        # the regular per-color update below.
     if not full and not _material_visible(material):
         # Hidden meshes do not need node updates; the next visible frame
         # refreshes them.
@@ -646,6 +693,8 @@ def update_material(material, frame, full=False):
             _LAST_COLOR[cache_key] = (quantized, components)
     finally:
         _UPDATING = False
+    if full and held is not None:
+        _restore_held_colors(material, held[1])
 
 
 def set_track_value(material, table, index, raw):
@@ -696,6 +745,70 @@ def has_keys(material, table, index):
     return any(len(curve.keyframe_points) for curve in curves.values())
 
 
+def _read_hold(material):
+    """Persistent hold state restored from the material's undo data."""
+    try:
+        raw = material.get(HOLD_PROP)
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        data = json.loads(str(raw))
+        frame = int(data.get("frame", 0))
+        colors = {}
+        for key, value in (data.get("colors") or {}).items():
+            item = _internal_key_parts(key)
+            if item is None or not isinstance(value, list):
+                continue
+            colors[item] = tuple(float(component)
+                                 for component in list(value)[:4])
+        return (frame, colors) if colors else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _write_hold(material, state):
+    if material is None:
+        return
+    try:
+        if not state or not state[1]:
+            material.pop(HOLD_PROP, None)
+            return
+        colors = {f"{table}{index}": list(values)
+                  for (table, index), values in state[1].items()}
+        material[HOLD_PROP] = json.dumps(
+            {"frame": int(state[0]), "colors": colors},
+            separators=(",", ":"))
+    except Exception:
+        pass
+
+
+def _clear_hold(material):
+    if material is None:
+        return
+    try:
+        _HOLD.pop(material.as_pointer(), None)
+    except Exception:
+        pass
+    try:
+        material.pop(HOLD_PROP, None)
+    except Exception:
+        pass
+
+
+def _hold_state(material):
+    if material is None:
+        return None
+    pointer = material.as_pointer()
+    state = _HOLD.get(pointer)
+    if state is None:
+        state = _read_hold(material)
+        if state is not None:
+            _HOLD[pointer] = state
+    return state
+
+
 def hold_frame(material, frame, table=None, index=None, raw=None):
     """Keep manually edited colors until the frame or clip changes."""
     if material is None:
@@ -703,13 +816,14 @@ def hold_frame(material, frame, table=None, index=None, raw=None):
     try:
         pointer = material.as_pointer()
         frame = int(frame)
-        state = _HOLD.get(pointer)
+        state = _hold_state(material)
         if state is None or state[0] != frame:
             state = (frame, {})
             _HOLD[pointer] = state
         if table is not None and raw is not None:
             state[1][(table, int(index))] = tuple(float(value)
                                                    for value in raw)
+        _write_hold(material, state)
     except Exception:
         pass
 
@@ -721,7 +835,7 @@ def held_color(material, table, index, frame=None):
     if frame is None:
         frame = bpy.context.scene.frame_current
     try:
-        state = _HOLD.get(material.as_pointer())
+        state = _hold_state(material)
         if state is None or int(state[0]) != int(frame):
             return None
         return state[1].get((table, int(index)))
@@ -735,11 +849,12 @@ def release_held_color(material, table, index):
         return
     try:
         pointer = material.as_pointer()
-        state = _HOLD.get(pointer)
+        state = _hold_state(material)
         if state is not None:
             state[1].pop((table, int(index)), None)
             if not state[1]:
                 _HOLD.pop(pointer, None)
+            _write_hold(material, state)
     except Exception:
         pass
 
@@ -751,7 +866,7 @@ def has_hold(material, frame=None):
     if frame is None:
         frame = bpy.context.scene.frame_current
     try:
-        state = _HOLD.get(material.as_pointer())
+        state = _hold_state(material)
         return bool(state and int(state[0]) == int(frame) and state[1])
     except Exception:
         return False
@@ -960,8 +1075,15 @@ def _color_path(kind, number):
 
 
 def _color_curve_value(value, from_kind, from_table, to_kind, to_table,
-                       channel=0, c_base_raw=None, c_base_display=None):
-    """Convert one normalized F-curve value between color track kinds."""
+                       channel=0, c_base_raw=None, c_base_display=None,
+                       source_c_base_raw=None):
+    """Convert one normalized F-curve value between color track kinds.
+
+    ``c_base_raw`` is the target C register's MAT3 base.  ``source_c_base_raw``
+    is the source C register's base.  For C -> C, a value is kept unchanged
+    while both MAT3 bases are in the same 256-wide signed band (for example
+    -256..-1); crossing a band shifts the value by whole bands only.
+    """
     value = float(value)
     if from_kind == "BPK":
         if to_kind == "BRK" and to_table == "c":
@@ -976,12 +1098,64 @@ def _color_curve_value(value, from_kind, from_table, to_kind, to_table,
         return _raw_component(value * 255.0, True)
     if to_table == "c":
         if from_table == "c":
-            return value
+            if source_c_base_raw is None or c_base_raw is None:
+                return value
+            source_band = _c_band(source_c_base_raw[channel])
+            target_band = _c_band(c_base_raw[channel])
+            if source_band == target_band:
+                return value
+            source_raw = _clamp_raw(value * 255.0)
+            target_raw = source_raw + (target_band - source_band) * 256.0
+            return _clamp_raw(target_raw) / 255.0
         base_raw = (c_base_raw or (0.0,) * 4)[channel]
         base_display = (c_base_display or (0.0,) * 4)[channel]
         raw = base_raw + (value - base_display) * 255.0
         return _clamp_raw(raw) / 255.0
     return value
+
+
+def _internal_key_parts(key):
+    """``(table, index)`` for an internal BRK key such as ``c2``/``k3``."""
+    text = str(key or "")
+    if (len(text) >= 2 and text[0] in ("c", "k")
+            and text[1:].isdigit()):
+        return text[0], int(text[1:])
+    return None
+
+
+def material_curve_converter(fmt, source_material, target_material,
+                             source_key, target_key, channel):
+    """Value converter shared by Copy Animation and Retarget Animations."""
+    if fmt == "BPK":
+        return lambda value: value
+    if fmt != "BRK":
+        return None
+    source_parts = _internal_key_parts(source_key)
+    target_parts = _internal_key_parts(target_key)
+    if source_parts is None or target_parts is None:
+        return None
+    from_table, from_index = source_parts
+    to_table, to_index = target_parts
+
+    source_base_raw = None
+    if from_table == "c" and to_table == "c":
+        if source_material is None:
+            return None
+        source_base_raw = base_colors(source_material).get(
+            ("c", from_index), (0.0, 0.0, 0.0, 255.0))
+    target_base_raw = target_base_display = None
+    if to_table == "c":
+        target_base_raw = base_colors(target_material).get(
+            ("c", to_index), (0.0, 0.0, 0.0, 255.0))
+        target_base_display = tuple(
+            _raw_component(value, True) for value in target_base_raw)
+
+    def convert(value):
+        return _color_curve_value(
+            value, "BRK", from_table, "BRK", to_table, channel,
+            target_base_raw, target_base_display, source_base_raw)
+
+    return convert
 
 
 def retarget_color(material, from_kind, from_no, to_kind, to_no):
@@ -1003,44 +1177,28 @@ def retarget_color(material, from_kind, from_no, to_kind, to_no):
             float(value)
             for value in current_color(material, from_table, from_index))
     c_base_raw = c_base_display = None
+    source_c_base_raw = None
     if to_kind == "BRK" and to_table == "c":
         c_base_raw = base_colors(material).get(
             ("c", to_index), (0.0, 0.0, 0.0, 255.0))
         c_base_display = tuple(_raw_component(value, True)
                                for value in c_base_raw)
-    if to_kind == "BPK":
-        target_unit = (tuple(_raw_component(value, True)
-                             for value in current_raw)
-                       if from_kind == "BRK" else current_unit)
-        target_raw = tuple(_clamp_raw(value * 255.0)
-                           for value in target_unit)
-    elif to_table == "k":
-        if from_kind == "BPK":
-            target_raw = tuple(_clamp_raw(value * 255.0)
-                               for value in current_unit)
-        elif from_table == "c":
-            target_raw = tuple(_raw_component(value, True) * 255.0
-                               for value in current_raw)
-        else:
-            target_raw = current_raw
-    else:
-        # Target is a TEV C register.  Keep an explicit C source raw value;
-        # otherwise map the source's displayed colour into the target
-        # register's MAT3 local band, like pasting K/Material Color into C.
-        if from_kind == "BRK" and from_table == "c":
-            target_raw = current_raw
-        else:
-            if from_kind == "BPK":
-                source_unit = current_unit
-            else:
-                source_unit = tuple(
-                    max(0.0, min(255.0, value)) / 255.0
-                    for value in current_raw)
-            target_raw = tuple(
-                _clamp_raw(c_base_raw[channel]
-                           + (source_unit[channel]
-                              - c_base_display[channel]) * 255.0)
-                for channel in range(4))
+    if from_kind == "BRK" and from_table == "c":
+        source_c_base_raw = base_colors(material).get(
+            ("c", from_index), (0.0, 0.0, 0.0, 255.0))
+    source_unit = (current_unit if from_kind == "BPK"
+                   else tuple(float(value) / 255.0
+                              for value in current_raw))
+    target_kind = "BPK" if to_kind == "BPK" else "BRK"
+    target_table = None if target_kind == "BPK" else to_table
+    target_unit = tuple(
+        _color_curve_value(
+            source_unit[channel], from_kind, from_table,
+            target_kind, target_table, channel,
+            c_base_raw, c_base_display, source_c_base_raw)
+        for channel in range(4))
+    target_raw = tuple(_clamp_raw(value * 255.0)
+                       for value in target_unit)
 
     moved_actions = []
     for action in _color_actions(material):
@@ -1052,13 +1210,16 @@ def retarget_color(material, from_kind, from_no, to_kind, to_no):
                 channel = int(curve.array_index)
                 point.co[1] = _color_curve_value(
                     point.co[1], from_kind, from_table, to_kind, to_table,
-                    channel, c_base_raw, c_base_display)
+                    channel, c_base_raw, c_base_display,
+                    source_c_base_raw)
                 point.handle_left[1] = _color_curve_value(
                     point.handle_left[1], from_kind, from_table,
-                    to_kind, to_table, channel, c_base_raw, c_base_display)
+                    to_kind, to_table, channel, c_base_raw, c_base_display,
+                    source_c_base_raw)
                 point.handle_right[1] = _color_curve_value(
                     point.handle_right[1], from_kind, from_table,
-                    to_kind, to_table, channel, c_base_raw, c_base_display)
+                    to_kind, to_table, channel, c_base_raw, c_base_display,
+                    source_c_base_raw)
             curve.data_path = to_path
             curve.update()
             moved = True
@@ -1148,6 +1309,7 @@ def reset_color(material, table, index):
         return
     value = base_colors(material)[(table, index)]
     _LAST_COLOR.pop((material.as_pointer(), table, index), None)
+    release_held_color(material, table, index)
     show_color(material, table, index, value)
     set_field(material, table, index, value)
 
@@ -1168,10 +1330,7 @@ def reset_material(material):
     """Stop the BRK preview and restore the stored TEV colors."""
     if material is None:
         return
-    try:
-        _HOLD.pop(material.as_pointer(), None)
-    except Exception:
-        pass
+    _clear_hold(material)
     _clear_last_colors(material.as_pointer())
     base = base_colors(material)
     for table, index in COLOR_ITEMS:
@@ -1297,14 +1456,13 @@ def _undo_finished(*_args):
 def _restore_holds(frame):
     """Put manually edited colors back even while TEV preview is hidden."""
     for material in _active_materials():
-        pointer = material.as_pointer()
-        held = _HOLD.get(pointer)
+        held = _hold_state(material)
         if held is None:
             continue
         if int(held[0]) == int(frame):
             _restore_held_colors(material, held[1])
         else:
-            _HOLD.pop(pointer, None)
+            _clear_hold(material)
 
 
 @bpy.app.handlers.persistent

@@ -1468,42 +1468,87 @@ def _delete_unused_action(registry, action):
         pass
 
 
-def _copy_material_curves(source, target, formats, internals=None):
+def _copy_material_curves(source, target, formats, internals=None,
+                          source_material=None, target_material=None):
     """Copy curves of the selected material *formats* into another action.
 
     *internals* optionally limits copying to the named internal tracks; it is
-    either a set of keys or a ``{format: set(keys)}`` mapping.
+    either a set of keys or a ``{format: set(keys)}`` mapping.  BRK/BPK values
+    are converted with the same helper used by BMD Material and Retarget
+    Animations.
     """
     if source is None or target is None:
         return
+    converter = None
+    if source_material is not None and target_material is not None:
+        from . import brk_preview
+
+        converter = brk_preview.material_curve_converter
     for curve in source.fcurves:
         fmt = bc.material_curve_format(curve.data_path)
         if fmt not in formats:
             continue
+        internal_key = _material_internal_key(fmt, curve.data_path)
         if internals is not None:
             allowed = (internals.get(fmt) if isinstance(internals, dict)
                        else internals)
-            if allowed is not None:
-                key = _material_internal_key(fmt, curve.data_path)
-                if key not in allowed:
-                    continue
+            if allowed is not None and internal_key not in allowed:
+                continue
         if target.fcurves.find(curve.data_path,
                                index=curve.array_index) is not None:
             continue
+        value_map = None
+        if converter is not None:
+            value_map = converter(fmt, source_material, target_material,
+                                  internal_key, internal_key,
+                                  curve.array_index)
         group = curve.group.name if curve.group is not None else ""
         new = target.fcurves.new(curve.data_path, index=curve.array_index,
                                  action_group=group)
         new.extrapolation = curve.extrapolation
         for key in curve.keyframe_points:
+            value = key.co.y if value_map is None else value_map(key.co.y)
             point = new.keyframe_points.insert(
-                key.co.x, key.co.y, options={"FAST"})
+                key.co.x, value, options={"FAST"})
             point.interpolation = key.interpolation
             point.easing = key.easing
             point.handle_left_type = key.handle_left_type
             point.handle_right_type = key.handle_right_type
-            point.handle_left = key.handle_left
-            point.handle_right = key.handle_right
+            if value_map is None:
+                point.handle_left = key.handle_left
+                point.handle_right = key.handle_right
+            else:
+                point.handle_left = (
+                    key.handle_left[0], value_map(key.handle_left[1]))
+                point.handle_right = (
+                    key.handle_right[0], value_map(key.handle_right[1]))
         new.update()
+
+
+def _convert_material_curves(action, formats, source_material,
+                             target_material):
+    """Convert material curves already copied into *action*."""
+    if action is None or source_material is None or target_material is None:
+        return
+    from . import brk_preview
+
+    for curve in action.fcurves:
+        fmt = bc.material_curve_format(curve.data_path)
+        if fmt not in formats:
+            continue
+        internal_key = _material_internal_key(fmt, curve.data_path)
+        if internal_key not in formats[fmt]:
+            continue
+        value_map = brk_preview.material_curve_converter(
+            fmt, source_material, target_material,
+            internal_key, internal_key, curve.array_index)
+        if value_map is None:
+            continue
+        for key in curve.keyframe_points:
+            key.co[1] = value_map(key.co[1])
+            key.handle_left[1] = value_map(key.handle_left[1])
+            key.handle_right[1] = value_map(key.handle_right[1])
+        curve.update()
 
 
 def _material_internal_key(fmt, path):
@@ -1711,14 +1756,18 @@ def copy_animation_tracks(context, owner, source_entry, target_entry,
         track = _track_for(source_entry, fmt, data["source"])
         if track is None or not _track_has_keys(track):
             continue
-        material_groups.setdefault(
-            (dest_target, track.action_name), {}).setdefault(
-                fmt, set()).update(data["keys"])
+        group = material_groups.setdefault(
+            (dest_target, track.action_name),
+            {"source_material": track.target, "formats": {}})
+        group["formats"].setdefault(fmt, set()).update(data["keys"])
 
-    for (target, action_name), formats in material_groups.items():
+    for (target, action_name), group in material_groups.items():
         source_action = bpy.data.actions.get(action_name)
         if source_action is None:
             continue
+        formats = group["formats"]
+        source_material = bpy.data.materials.get(group["source_material"])
+        target_material = bpy.data.materials.get(target)
         target_action = None
         for track in target_entry.tracks:
             if (track.target == target and track.format in MATERIAL_FORMATS):
@@ -1735,11 +1784,13 @@ def copy_animation_tracks(context, owner, source_entry, target_entry,
                                              formats[other])
                 else:
                     bc.clear_material_curves(target_action, other)
+            _convert_material_curves(target_action, formats,
+                                     source_material, target_material)
             target_action.name = _unique_action_name(
                 target_entry.name, next(iter(formats)), target_action, target)
         else:
             _copy_material_curves(source_action, target_action, set(formats),
-                                  formats)
+                                  formats, source_material, target_material)
             target_action.use_fake_user = True
         for fmt in sorted(formats):
             _set_track(target_entry, fmt, target, target_action.name)
@@ -2320,17 +2371,17 @@ def scan_actions(context, owner, select=True):
             elif fmt == FORMAT_BRK:
                 from . import brk_preview
                 if material is not None:
-                    brk_preview.prepare_material(material)
+                    brk_preview.prepare_material(material, keep_holds=True)
                     brk_preview.sync_material_track_fields(material)
             elif fmt == FORMAT_BTK:
                 from . import btk_preview
                 if material is not None:
-                    btk_preview.prepare_material(material)
+                    btk_preview.prepare_material(material, keep_holds=True)
                     btk_preview.sync_material_track_fields(material)
             else:
                 from . import bpk_preview
                 if material is not None:
-                    bpk_preview.prepare_material(material)
+                    bpk_preview.prepare_material(material, keep_holds=True)
                     bpk_preview.sync_material_track_fields(material)
         except Exception:
             pass

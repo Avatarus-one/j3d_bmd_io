@@ -1587,9 +1587,9 @@ def _indirect_enabled_changed(self, context):
 def _brk_display_color(raw, table):
     """Engine-visible 0..1 preview of raw BRK components.
 
-    C registers wrap negative components to their low byte and clamp values
-    above 255; K registers are plain GXColor bytes.  The color widget uses
-    this local range, not the raw s16 value.
+    C registers wrap both negative components and values above 255 to their
+    low byte; K registers are plain GXColor bytes.  The color widget shows the
+    same value, so its swatch matches the material preview nodes.
     """
     values = []
     for value in list(raw)[:4]:
@@ -1600,9 +1600,7 @@ def _brk_display_color(raw, table):
         if table == "k":
             component = max(0, min(255, component))
         else:
-            if component < 0:
-                component &= 0xFF
-            component = max(0, min(255, component))
+            component &= 0xFF
         values.append(component / 255.0)
     values += [1.0] * (4 - len(values))
     return tuple(values)
@@ -1631,23 +1629,23 @@ def _brk_track_color_set(self, value):
     try:
         from . import brk_preview
         old_raw = brk_preview.current_color(material, table, index)
-        old_display = _brk_display_color(old_raw, table)
-        # The widget operates on the 8-bit preview.  Quantize the requested
-        # color to that same grid and ignore a no-op step; otherwise a drag
-        # of the Value slider alternates between two neighbouring bytes.
-        target = tuple(
-            round(max(0.0, min(1.0, float(incoming[channel]))) * 255.0) / 255.0
-            for channel in range(4))
-        if all(abs(target[channel] - old_display[channel]) < 1e-9
-               for channel in range(4)):
-            return
-        # Move the raw value by the same amount the widget moved inside its
-        # local preview range.  This keeps a signed C component in its own
-        # band: -130 shown as 0.494 becomes -103 when the widget is moved to
-        # 0.6, instead of being reset to 0..255.
-        raw = tuple(float(old_raw[channel])
-                    + (target[channel] - old_display[channel]) * 255.0
-                    for channel in range(4))
+        # Map the widget's 0..1 range onto the current 256-wide C band.  For
+        # band -1, 0.0/0.5/1.0 become -256/-128/-1; for band 1, 0.5 is 384.
+        raw = []
+        for channel in range(4):
+            try:
+                value = int(round(
+                    max(0.0, min(1.0, float(incoming[channel]))) * 255.0))
+            except (TypeError, ValueError):
+                value = 255
+            if table != "k":
+                try:
+                    band = int(float(old_raw[channel]) // 256.0)
+                except (TypeError, ValueError):
+                    band = 0
+                value += band * 256
+            raw.append(value)
+        raw = tuple(raw)
         if table == "k":
             # Konst colors go through GXColor, so the engine clamps them.
             raw = tuple(max(0.0, min(255.0, component)) for component in raw)

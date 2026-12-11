@@ -475,14 +475,20 @@ def _evaluated_values(material, index, frame, curves=None):
             tuple(values[5:8]))
 
 
-def prepare_material(material):
+def prepare_material(material, keep_holds=False):
+    """Enable the BTK preview and show the matrix at the current frame.
+
+    *keep_holds* preserves a manually edited matrix already held on this
+    frame; scanning or adding another track must not discard it.
+    """
     if material is None or _UNDO_BUSY:
         return
     material[ACTIVE_PROP] = 1
-    try:
-        _HOLD.pop(material.as_pointer(), None)
-    except Exception:
-        pass
+    if not keep_holds:
+        try:
+            _HOLD.pop(material.as_pointer(), None)
+        except Exception:
+            pass
     update_material(material, bpy.context.scene.frame_current, full=True)
 
 
