@@ -9,7 +9,7 @@ from __future__ import annotations
 import struct
 
 from .anim import Track
-from .common import J3DError, align, j3d_file_header, u16, u32
+from .common import J3DError, align, j3d_file_header, u16, u32, yaz0_decompress
 
 BLK_MAGIC = b"J3D1blk1"
 BLK_CHUNK = b"CLK1"
@@ -34,6 +34,8 @@ def _padding(length):
 def parse_blk(data):
     """Parse a complete ``J3D1blk1`` file into a :class:`Blk`."""
     data = bytes(data)
+    if data[:4] == b"Yaz0":
+        data = yaz0_decompress(data)
 
     if data[:8] != BLK_MAGIC:
         raise J3DError("Not a J3D blk1 animation file")

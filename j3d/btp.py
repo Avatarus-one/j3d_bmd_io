@@ -20,6 +20,7 @@ from .common import (
     u16,
     u32,
     write_string_table,
+    yaz0_decompress,
 )
 
 
@@ -41,6 +42,8 @@ class Btp:
 def parse_btp(data):
     """Parse a ``.btp`` file."""
     data = bytes(data)
+    if data[:4] == b"Yaz0":
+        data = yaz0_decompress(data)
     if data[:3] != b"J3D" or data[4:8] != b"btp1":
         raise J3DError("Not a J3D btp1 animation file")
 

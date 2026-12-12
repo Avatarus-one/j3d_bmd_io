@@ -21,6 +21,7 @@ from .common import (
     u16,
     u32,
     write_string_table,
+    yaz0_decompress,
 )
 
 CHANNELS = ("R", "G", "B", "A")
@@ -116,6 +117,8 @@ def _read_entries(data, chunk, track_offset, count, table_offsets, names):
 def parse_brk(data):
     """Parse a ``.brk`` file."""
     data = bytes(data)
+    if data[:4] == b"Yaz0":
+        data = yaz0_decompress(data)
     if data[:3] != b"J3D" or data[4:8] != b"brk1":
         raise J3DError("Not a J3D brk1 animation file")
 

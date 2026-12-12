@@ -21,6 +21,7 @@ from .common import (
     u16,
     u32,
     write_string_table,
+    yaz0_decompress,
 )
 
 CHANNELS = ("R", "G", "B", "A")
@@ -73,6 +74,8 @@ def _read_array(data, start, count, label):
 def parse_bpk(data):
     """Parse a ``.bpk`` file."""
     data = bytes(data)
+    if data[:4] == b"Yaz0":
+        data = yaz0_decompress(data)
     if data[:3] != b"J3D" or data[4:8] != b"bpk1":
         raise J3DError("Not a J3D bpk1 animation file")
 

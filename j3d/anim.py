@@ -10,7 +10,7 @@ import struct
 
 import numpy as np
 
-from .common import J3DError, align, j3d_file_header, pad_to, u32
+from .common import J3DError, align, j3d_file_header, pad_to, u32, yaz0_decompress
 
 LOOP_ONCE, LOOP_ONCE_RESET, LOOP_LOOP, LOOP_MIRROR_ONCE, LOOP_MIRROR_LOOP = range(5)
 LOOP_NAMES = ["ONCE", "ONCE_RESET", "LOOP", "MIRROR_ONCE", "MIRROR_LOOP"]
@@ -47,6 +47,8 @@ class Bck:
 
 def parse_bck(data):
     data = bytes(data)
+    if data[:4] == b"Yaz0":
+        data = yaz0_decompress(data)
     if data[:3] != b"J3D" or data[4:8] != b"bck1":
         raise J3DError("Not a J3D bck1 animation file")
     chunks = u32(data, 12)
