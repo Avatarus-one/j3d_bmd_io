@@ -7,9 +7,9 @@ TEV color animations (`.brk`), texture matrix animations (`.btk`), textures (`.b
 
 * **Models**: BMD import/export and BDL import (read-only) with the original vertex, joint, material, shape and texture order.
 * **Textures**: GX formats, external `texc` textures, BTI import/export.
-* **Materials**: TEV data in `bmd_material`, BTP texture, BPK color and BRK TEV color animation preview.
+* **Materials**: TEV Stage Editor, render settings, shader JSON import/export and material animation preview.
 * **Shape keys**: BLS import/export.
-* **Animations**: BCK, BLK, BTP, BPK, BRK and BTK import/export.
+* **Animations**: BCK, BLK, BTP, BPK, BRK and BTK import/export, copying and retargeting animations between armatures.
 * **Collision**: KCL import/export.
 
 ## Installation (Blender 4.2 - 5.x)

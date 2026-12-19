@@ -142,7 +142,6 @@ def export_bck(context, filepath, scale=100.0, loop_mode="ONCE",
     scene = context.scene
     current = scene.frame_current
     current_subframe = scene.frame_subframe
-    sheared = set()
 
     try:
         for fi, f in enumerate(frames):
@@ -172,7 +171,7 @@ def export_bck(context, filepath, scale=100.0, loop_mode="ONCE",
 
             Lb = corrections_arr @ local_pose
             L = bc.blender_local_to_j3d_batch(Lb, s, fix, is_root)
-            R, sc, shear_values = bc.split_trs_batch(L[:, :3, :3])
+            R, sc, _shear = bc.split_trs_batch(L[:, :3, :3])
             eul = bc.matrix_to_euler_batch(R)
 
             smp[:count, 0, fi] = sc[:, 0]
@@ -184,21 +183,8 @@ def export_bck(context, filepath, scale=100.0, loop_mode="ONCE",
             smp[:count, 2, fi] = L[:, 0, 3]
             smp[:count, 5, fi] = L[:, 1, 3]
             smp[:count, 8, fi] = L[:, 2, 3]
-
-            for j in np.nonzero(shear_values > 1e-4)[0]:
-                sheared.add(ordered[int(j)].name)
     finally:
         scene.frame_set(current, subframe=current_subframe)
-
-    if sheared and report:
-        names = ", ".join(sorted(sheared)[:8])
-
-        if len(sheared) > 8:
-            names += ", ..."
-
-        report({"WARNING"},
-               "Animation is approximate for joints with a non-uniform rest "
-               "scale (Blender pose bones cannot store shear): " + names)
 
     smp[:, [1, 4, 7], :] = _continuous_euler(smp[:, [1, 4, 7], :])
 

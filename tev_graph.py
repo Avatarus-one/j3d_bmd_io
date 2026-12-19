@@ -227,18 +227,6 @@ def _texture_slot_info_for_node(node):
         _material_for_node(node), _int(getattr(node, "texmap", 0), 0))
 
 
-def _texture_for_node(node):
-    _slot, _index, image, _label, missing = _texture_slot_info_for_node(node)
-    return None if missing else image
-
-
-def _texture_row_for_node(node):
-    _slot, _index, image, label, missing = _texture_slot_info_for_node(node)
-    if missing:
-        return None
-    return label, image
-
-
 def _material_for_node(node):
     return bpy.data.materials.get(
         str(node.get("bmd_material", "") or
@@ -334,11 +322,6 @@ def _swap_table_is_identity(data, index=0):
     entry = bm._swap_table_entry(data or {}, int(index))
     values = bm._swap_table_values(entry) or bm._SWAP_TABLE_IDENTITY
     return tuple(values) == tuple(bm._SWAP_TABLE_IDENTITY)
-
-
-def _stage_needs_swap_node(material, stage_index, data):
-    tex, ras = _stage_swap_indices(material, stage_index, data)
-    return (tex != 0 or ras != 0 or not _swap_table_is_identity(data, 0))
 
 
 def _matrix_node_index(node):
@@ -1795,15 +1778,6 @@ def _stage_branch_mute_map(tree):
     return result
 
 
-def _stage_branch_muted(stage_mutes, stage, lane):
-    if not stage_mutes:
-        return False
-    color_muted, alpha_muted = stage_mutes.get(
-        _int(stage, -1), (False, False))
-    return bool(alpha_muted if str(lane or "").upper() == "ALPHA"
-                else color_muted)
-
-
 def _is_stage_member_node(node):
     """Generated nodes that belong to a TEV Stage frame, or its helpers."""
     if node is None:
@@ -3016,7 +2990,7 @@ def _tev_show_stage_connections_updated(self, context):
 
 class BMDTevTree(NodeTree):
     bl_idname = TREE_IDNAME
-    bl_label = "BMD TEV Graph"
+    bl_label = "BMD TEV Stage Editor"
     bl_icon = "NODETREE"
     bl_description = "TEV Stage Editor"
 
@@ -3209,11 +3183,6 @@ class BMDTevInput(Node):
             layout.menu("BMD_MT_tev_input_uv",
                         text=_texture_source_label_for_node(self),
                         icon=_texture_source_icon_for_node(self))
-            # Disabled texture preview
-            #image = texture_image
-            #icon_value = _preview_icon(image) if image is not None else 0
-            #if icon_value:
-            #    layout.template_icon(icon_value=icon_value, scale=6.0)
             return
         if self.source == "konst":
             layout.context_pointer_set("bmd_tev_input", self)
@@ -3435,7 +3404,6 @@ def _draw_tev_matrix_fields(layout, material, index, context=None):
     effect = _int(getattr(group, "effect", 0), 0)
     used_rows = bc.tex_effect_used_rows(effect)
     uses_matrix = bc.tex_effect_uses_matrix(effect)
-    scene = getattr(context, "scene", None) if context is not None else None
     if uses_matrix:
         for column_index, name in enumerate(
                 ("X Axis", "Y Axis", "Z Axis", "Offset")):
@@ -3964,7 +3932,6 @@ def _compare_mode_for_op(op, lane="COLOR"):
     return "RGB8" if str(lane) == "ALPHA" else "R8"
 _TEV_SCALE_ITEMS = (("XH", "x0.5", ""), ("X1", "x1", ""),
                     ("X2", "x2", ""), ("X4", "x4", ""))
-_BIAS_LABELS = {0: "None", 1: "+0.5", 2: "-0.5"}
 
 
 def _set_math_props(node, **values):
@@ -4350,7 +4317,6 @@ def set_color_channel_ambient_source(material, channel, alpha, use_vertex):
     bm.sync_color_channel_properties(material, data)
     bm.schedule_tev_rewire(material)
     return True
-
 
 
 def _tev_stage_node_material(node):
@@ -5522,24 +5488,6 @@ def _absorb_deleted_stage_frames(tree, model, material):
     except Exception:
         pass
     return True
-
-
-def _schedule_editor_relayout(tree):
-    """Correct positions once Blender has drawn the new node heights."""
-    if tree is None:
-        return
-    name = tree.name
-
-    def run():
-        current = bpy.data.node_groups.get(name)
-        if current is not None:
-            relayout_editor_tree(current)
-        return None
-
-    try:
-        bpy.app.timers.register(run, first_interval=0.1)
-    except Exception:
-        pass
 
 
 class _EditorBuilder:
@@ -8303,11 +8251,10 @@ def _repair_tree(tree, model):
     material = bpy.data.materials.get(str(tree.get("bmd_material", "") or ""))
     data = bm.material_data(material) if material is not None else None
     _REPAIRING = True
-    matrix_changed = False
     try:
         model, _indirect_changed = _absorb_indirect_node_edits(
             tree, model, material)
-        model, matrix_changed = _absorb_matrix_node_edits(
+        model, _matrix_changed = _absorb_matrix_node_edits(
             tree, model, material)
         nodes_model = list(model.get("nodes") or [])
         expected = {str(entry.get("name", "")): str(entry.get("type", ""))
@@ -8766,8 +8713,8 @@ def _open_editor(context, tree):
 
 class BMD_OT_tev_graph(Operator):
     bl_idname = "bmd.tev_graph"
-    bl_label = "TEV Graph"
-    bl_description = "Open a read-only TEV stage flow preview"
+    bl_label = "TEV Stage Editor"
+    bl_description = "Open a TEV stage node editor"
     bl_options = {"REGISTER", "UNDO"}
 
     material_name: StringProperty(options={"HIDDEN"})
@@ -8783,7 +8730,7 @@ class BMD_OT_tev_graph(Operator):
             self.report(
                 {"INFO"},
                 f"TEV graph '{tree.name}' created; open a Node Editor "
-                "and select BMD TEV Graph to view it")
+                "and select BMD TEV Stage Editor to view it")
         else:
             self.report(
                 {"INFO"},
@@ -10600,7 +10547,7 @@ class BMD_OT_tev_input_edit_raw(Operator):
         if kind == "tevColor":
             layout.label(text="C registers: signed s10, -1024..1023")
         else:
-            layout.label(text="K registers: signed s16; GX colour wraps to 8 bits")
+            layout.label(text="K registers: signed s16; GX color wraps to 8 bits")
         color_row = layout.row(align=True)
         split = color_row.split(factor=0.22)
         split.alignment = "RIGHT"
@@ -10616,7 +10563,7 @@ class BMD_OT_tev_input_edit_raw(Operator):
         layout.label(text="Values outside s16 are clamped", icon="INFO")
 
     def execute(self, context):
-        tree, node = self._node(context)
+        _tree, node = self._node(context)
         if node is None:
             return {"CANCELLED"}
         material_name = str(node.get("bmd_material", "") or
@@ -10640,19 +10587,6 @@ def _active_tev_tree_for_context(context):
         return tree
     trees = _open_tev_trees()
     return trees[0] if trees else None
-
-
-def _active_stage_for_add(context, tree):
-    node = getattr(context, "active_node", None)
-    if node is not None:
-        if node.type == "FRAME":
-            stage = _int(node.get("bmd_tev_stage", -1), -1)
-        else:
-            stage = _int(getattr(node, "stage", -1), -1)
-        if stage >= 0:
-            return stage
-    frames = _stage_frames(tree)
-    return _int(frames[0].get("bmd_tev_stage", 0), 0) if frames else 0
 
 
 def _place_new_helper_node(context, tree, node):

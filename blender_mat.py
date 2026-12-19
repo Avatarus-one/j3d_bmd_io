@@ -1030,7 +1030,7 @@ def _layout_with_stages(tree, nodes, order, incoming, outgoing, topological,
             block, target_top, outgoing, stage_set, width, height)
         top = max(node.location.y for node in block)
         boundary = target_left
-        for p_left, p_right, p_top, p_bottom in placed_indirect_ranges:
+        for p_left, _p_right, p_top, p_bottom in placed_indirect_ranges:
             if (top > p_bottom - STAGE_BLOCK_GAP
                     and p_top > bottom - STAGE_BLOCK_GAP):
                 boundary = min(boundary, p_left)
@@ -2107,8 +2107,6 @@ def refresh_texture_wrap(node, material=None):
     apply_wrap_to_node(node, wrap_s, wrap_t, material)
 
 
-
-
 def texture_node_location(tree, slot):
     """Node position the BMD importer gives ``bmd_tex<N>``."""
     bsdf = next((node for node in tree.nodes
@@ -2171,10 +2169,6 @@ def ensure_output_bsdf(tree):
             bsdf.inputs[socket].default_value = value
 
     return output, bsdf
-
-
-
-
 
 
 def ensure_texture_node(material, slot, image=None, uv_index=None,
@@ -3386,8 +3380,6 @@ def _build_blend_output(material, tree, color, alpha, data, anchor=None):
     return True
 
 
-
-
 def _build_subtract_output(material, tree, color, alpha=None, anchor=None):
     """Approximate GX subtract with inverted transparency.
 
@@ -4423,7 +4415,6 @@ def schedule_shader_parameter_sync(material):
     return True
 
 
-
 def schedule_indirect_update(material):
     """Queue an Indirect write + preview refresh after the UI event.
 
@@ -5113,15 +5104,6 @@ def set_stage_swap_table(material, stage_index, side, table_index):
     return True
 
 
-def swap_table_is_used(material, index, data=None):
-    """True when an active TEV stage selects this swap table."""
-    if data is None:
-        data = material_data(material)
-    if data is None:
-        return False
-    return int(index) in _swap_table_usage(data)
-
-
 def add_swap_table(material):
     """Reveal the first unused swap table slot; returns its index or ``-1``."""
     data = material_data(material)
@@ -5229,24 +5211,6 @@ def write_swap_table_part(material, index, part, value):
         tev_graph.sync_swap_table(material, index, data=data)
     except Exception:
         pass
-
-
-def _matrix_generator_entries(data, index):
-    """``[(texcoord, info)]`` for every generator referencing a matrix."""
-    table, slot = _shader_matrix_table(index)
-    if table is None:
-        return []
-    want_post = table == "postTexMtx"
-    coords = (data or {}).get("texCoord") or []
-    entries = []
-    for texcoord in range(min(8, len(coords))):
-        if not coords[texcoord]:
-            continue
-        info = _texgen_info(data, texcoord)
-        if (info.get("matrix_index") == slot
-                and bool(info.get("matrix_post")) == want_post):
-            entries.append((texcoord, info))
-    return entries
 
 
 def _matrix_has_data(data, index):
@@ -5905,37 +5869,12 @@ def raster_channel_sources(data, stage_index):
                                        _RASTER_CHANNEL_SOURCES[4])
 
 
-def raster_channel_indices(data, stage_index):
-    """Return ``(colour, alpha)`` matColor indices for one TEV stage.
-
-    Constant raster components (zero/one) report index 0; use
-    :func:`raster_channel_sources` when the mode matters.
-    """
-    color_mode, color_channel, alpha_mode, alpha_channel = (
-        raster_channel_sources(data, stage_index))
-    return (color_channel if color_mode == "channel" else 0,
-            alpha_channel if alpha_mode == "channel" else 0)
-
-
 def _color_channel_entry(data, channel, alpha=False):
     channels = data.get("colorChan") or []
     index = int(channel) * 2 + (1 if alpha else 0)
     if 0 <= index < len(channels):
         return channels[index]
     return None
-
-
-def raster_channel_lit(data, stage_index):
-    color_mode, color_channel, alpha_mode, alpha_channel = (
-        raster_channel_sources(data, stage_index))
-    for mode, channel, alpha in ((color_mode, color_channel, False),
-                                 (alpha_mode, alpha_channel, True)):
-        if mode != "channel":
-            continue
-        entry = _color_channel_entry(data, channel, alpha)
-        if entry and len(entry) > 0 and int(entry[0]):
-            return True
-    return False
 
 
 def _raster_used_channels(data):
@@ -6229,16 +6168,6 @@ def _texgen_kind_label(info):
     if source in (0, 1, 2, 3):
         return _TEXGEN_KINDS.get(source, "Pos")
     return f"UV{int(info.get('uv_index') or 0)}"
-
-
-def shader_matrix_parameters(material):
-    """Texture matrices used by the shader, in display order."""
-    data = material_data(material)
-    if not data:
-        return []
-    _mat, _c, _k, used_matrices = _shader_usage(data)
-    return [(index, texture_matrix_label(data, index))
-            for index in sorted(used_matrices)]
 
 
 def _data_matrix_indices(data):
@@ -6839,26 +6768,6 @@ def _matrix_generators(data, matrix_index):
     return found
 
 
-def matrix_generator_is_used(material, matrix_index):
-    """True when the matrix belongs to a generator read by a stage."""
-    data = material_data(material)
-    if data is None:
-        return False
-    generators = _matrix_generators(data, matrix_index)
-    if not generators:
-        return False
-    active = {index for index, _stage in _used_stages(data)}
-    orders = data.get("tevOrder") or []
-    used = set()
-    for stage_index in active:
-        if stage_index < len(orders) and orders[stage_index]:
-            used.add(int(orders[stage_index][0]))
-    for stage in _indirect_stages(data):
-        if int(stage.get("tev_stage", -1)) in active:
-            used.add(int(stage.get("texcoord")))
-    return any(texcoord in used for texcoord in generators)
-
-
 def remove_matrix_generator(material, matrix_index):
     """Remove a matrix and switch its texcoord generators to None.
 
@@ -6995,8 +6904,6 @@ def write_blend_props(material):
     _write_shader_data(material, data, sync_tev=False)
     _mark_panel_synced(material, PANEL_SYNC_BLEND)
     return True
-
-
 
 
 def _material_defaults(material):
@@ -8478,10 +8385,6 @@ def write_indirect_props(material, sync_tev=True):
     return True
 
 
-
-
-
-
 def apply_preset(material, mode):
     """Apply one explicit Blend preset to the material data."""
     if sync_suppressed() or not mode:
@@ -9354,76 +9257,6 @@ def apply_shader_value_text(material, kind, index, text):
     return True
 
 
-def _raster_tainted_stages(stages):
-    """Stage indices whose colour depends on the lit raster colour.
-
-    Tracks ``prev`` and the C0-C2 registers through the stage list, so a
-    raster-derived value written early and consumed later (possibly by a
-    stage that does not name RASC itself) is still detected.
-    """
-    prev_color = False
-    prev_alpha = False
-    colors = [False, False, False]
-    alphas = [False, False, False]
-    tainted = set()
-
-    for index, stage in stages:
-        def color_arg(arg):
-            arg = int(arg)
-            if arg == 0:
-                return prev_color
-            if arg == 1:
-                return prev_alpha
-            if 2 <= arg <= 7:
-                slot = (arg - 2) // 2
-                return alphas[slot] if arg & 1 else colors[slot]
-            return arg in (10, 11)
-
-        def alpha_arg(arg):
-            arg = int(arg)
-            if arg == 0:
-                return prev_alpha
-            if 1 <= arg <= 3:
-                return alphas[arg - 1]
-            return arg == 5
-
-        color_in = [int(arg) for arg in (stage.get("colorIn") or [])]
-        alpha_in = [int(arg) for arg in (stage.get("alphaIn") or [])]
-        if len(color_in) < 4:
-            color_in += [15] * (4 - len(color_in))
-        first, second, factor, _last = color_in[:4]
-        compare = int(stage.get("colorBias", 0) or 0) == 3
-
-        def active(position, dependent):
-            if not dependent or compare:
-                return dependent
-            if position == 0 and factor == 12:      # A * (1 - ONE)
-                return False
-            if position == 1 and factor == 15:      # B * ZERO
-                return False
-            if position == 2 and first == second:   # lerp factor is unused
-                return False
-            return True
-
-        stage_color = any(active(position, color_arg(arg))
-                          for position, arg in enumerate(color_in))
-        stage_alpha = any(alpha_arg(arg) for arg in alpha_in)
-        if stage_color:
-            tainted.add(index)
-
-        color_reg = int(stage.get("colorReg", 0) or 0)
-        if color_reg in (1, 2, 3):
-            colors[color_reg - 1] = stage_color
-        else:
-            prev_color = stage_color
-        alpha_reg = int(stage.get("alphaReg", 0) or 0)
-        if alpha_reg in (1, 2, 3):
-            alphas[alpha_reg - 1] = stage_alpha
-        else:
-            prev_alpha = stage_alpha
-    return tainted
-
-
 # GX lighting darkens a lit raster below its unlit source colour.  The preview
 # keeps the stored TEV Stage colour scales intact and dims the lit raster input
 # before the stage formula instead: a stored x4 then contributes x1, x2 gives
@@ -9479,40 +9312,6 @@ def _raster_is_lit(data):
                for argument in (stage.get("alphaIn") or [])):
             return True
     return False
-
-
-def _raster_cancel_stages(stages, data=None):
-    """Retained compatibility helper: preview never cancels stage scales.
-
-    Lit Raster brightness is applied only inside TEV Stage groups that
-    actually read Raster.  Downstream stages using prev/registers keep their
-    stored Color Scale untouched, so compensation cannot stack repeatedly.
-    """
-    return set()
-
-
-def _raster_ambient(data):
-    """Raw ambient level of colour channel 0 (0..1)."""
-    try:
-        return max(0.0, min(1.0, float(((data.get("ambColor") or [[0]])[0][0])) / 255.0))
-    except (IndexError, TypeError, ValueError):
-        return 0.0
-
-
-def _stage_adds_bare_raster(stage):
-    """True when the stage adds the raster itself (``A`` / ``D`` is RASC)."""
-    args = [int(arg) for arg in (stage.get("colorIn") or [])]
-    if len(args) < 4:
-        return False
-    return args[0] == 10 or args[3] == 10
-
-
-def _stage_is_pure_raster(stage):
-    """True when the whole stage output is the raster (nothing else added)."""
-    args = [int(arg) for arg in (stage.get("colorIn") or [])]
-    if len(args) < 4:
-        return False
-    return sum(1 for arg in args if arg != 15) == 1 and 10 in args
 
 
 def _raster_model(stages, data=None):
@@ -12887,7 +12686,6 @@ def _texture_recovery_handler(scene=None, depsgraph=None):
     # frame is the biggest per-frame cost of the texture recovery.
     if bc.animation_playing():
         return
-    undo_recovery = _UNDO_RESTORED
     ensure_material_isolation()
     ensure_foreign_material_slots()
     key_images = None
@@ -13434,7 +13232,6 @@ def _indirect_texgen_key(info, texcoord):
 def _remove_indirect_stage_chain(tree, stage_id):
     """Remove only the offset math chain belonging to one TEV stage."""
     stage_id = int(stage_id)
-    prefix = f"bmd_it{stage_id}_"
     roots = []
     for node in tree.nodes:
         if node.type != "COMBXYZ" or node.get(ANIM_PROP) != "indirect":
@@ -14284,49 +14081,6 @@ def _attach_texgen(material, node, slot, info, offset=None, unit_scale=1.0,
     wrap_s, wrap_t = _wrap_modes(node)
     apply_wrap_to_node(node, wrap_s, wrap_t, material)
     _remove_stale_texgen_nodes(tree, slot)
-
-
-def _refresh_matrix_slots(material, data, index):
-    """Reattach only the texture nodes driven by one texture matrix."""
-    tree = getattr(material, "node_tree", None)
-    if tree is None:
-        return False
-    owner = _material_preview_owner(material)
-    unit_scale = _material_unit_scale(material, owner)
-    table, matrix_slot = _shader_matrix_table(index)
-    want_post = table == "postTexMtx"
-    changed = False
-    processed = set()
-    for name in [node.name for node in tree.nodes]:
-        node = tree.nodes.get(name)
-        if node is None or node.type != "TEX_IMAGE":
-            continue
-        texcoord = node.get(TEV_TEXCOORD_PROP)
-        if texcoord is None:
-            continue
-        info = _texgen_info(data, int(texcoord))
-        if (info.get("matrix_index") != matrix_slot
-                or bool(info.get("matrix_post")) != want_post):
-            continue
-        chain_slot = int(node.get(
-            TEV_CHAIN_SLOT_PROP, node.get(TEV_IMAGE_SLOT_PROP, 0)))
-        sample_id = int(node.get(TEV_SAMPLE_ID_PROP, chain_slot))
-        # The texgen change must not drop the indirect UV offset that a
-        # context already has: keep feeding the same offset into its add node.
-        offset = _current_indirect_offset(
-            tree, chain_slot, sample_id, node=node)
-        _attach_texgen(material, node, chain_slot, info, offset, unit_scale,
-                       indirect_slot=sample_id)
-        processed.add(node.name)
-        changed = True
-    for slot, info in _matrix_slots(data, index):
-        node = tree.nodes.get(f"bmd_tex{slot}")
-        if node is None or node.name in processed:
-            continue
-        offset = _current_indirect_offset(tree, slot)
-        _attach_texgen(material, node, slot, info, offset, unit_scale)
-        changed = True
-    return changed
 
 
 def _tag_indirect_node(node, stage_id):
@@ -16332,22 +16086,9 @@ def rebuild_tev_preview(material):
     return True
 
 
-
-
-
-
-
-
 # ---------------------------------------------------------------------------
 # Interactive material creation / refresh
 # ---------------------------------------------------------------------------
-
-
-
-
-
-
-
 
 
 def _created_material_texture_slots(material, owner):
