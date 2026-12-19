@@ -13721,13 +13721,17 @@ def _attach_indirect_offset(material, node, slot, info, offset, unit_scale,
 
 
 def _indirect_offset(tree, texture_node, slot, info, location,
-                     color_slot=None):
+                     color_slot=None, target_node=None):
     """Create or refresh the offset chain of one GX indirect lookup.
 
     The sampled texel is biased, multiplied by the 2x3 indirect matrix (which
     is already scaled by the stored exponent) and then added to the TEV
-    texcoord.  For the 8-bit indirect format GX reads the texture as
-    ``(A, B, G) = (S, T, U)``; the smaller formats read ``(R, A, B)``.
+    texcoord.  GX offsets are expressed in fixed-point texture units of the
+    target texcoord's texture scale (its width/height), with T pointing down;
+    the preview multiplies by 255/size and negates T because its target UV is
+    already V-flipped into Blender's V-up space.  For the 8-bit indirect
+    format GX reads the texture as ``(A, B, G) = (S, T, U)``; the smaller
+    formats read ``(R, A, B)``.
 
     Every part of the chain lives in a stable ``bmd_it{stage}_{role}`` node.
     Existing nodes are reused and only their inputs/constants are refreshed;
@@ -13890,6 +13894,40 @@ def _indirect_offset(tree, texture_node, slot, info, location,
     bind(matrix_node.inputs["T"], t_raw)
     tag(matrix_node, "mtx")
 
+    # GX applies the offset in the target texcoord's fixed-point units: the
+    # stored matrix is in 1/1024 units and divided by the target texture size
+    # (the texcoord scale) after the exponent.  In normalized UV that is
+    # ``matrix * 2^exponent * (sampled_byte - 128) / size``.  Preview samples
+    # are normalized (byte / 255), so apply 255/size.  T is negated because
+    # GX's T axis points down while the Blender UV it is added to is V-up.
+    target_image = (getattr(target_node, "image", None)
+                    if target_node is not None else None)
+    width = height = 0
+    if target_image is not None:
+        try:
+            width, height = (int(value) for value in target_image.size)
+        except (TypeError, ValueError):
+            width = height = 0
+    scale_x = (255.0 / width) if width > 0 else 1.0
+    scale_y = -(255.0 / height) if height > 0 else -1.0
+    scale_name = prefix + "offset_scale"
+    scale_node = tree.nodes.get(scale_name)
+    if (scale_node is not None and (scale_node.type != "VECT_MATH"
+                                    or scale_node.operation != "MULTIPLY")):
+        tree.nodes.remove(scale_node)
+        scale_node = None
+    if scale_node is None:
+        scale_node = tree.nodes.new("ShaderNodeVectorMath")
+        _hide_node_options(scale_node)
+        scale_node.operation = "MULTIPLY"
+        scale_node.label = "GX offset scale"
+        scale_node.location = (x + 860.0, y - 80.0)
+    for link in list(scale_node.inputs[0].links):
+        tree.links.remove(link)
+    tree.links.new(matrix_node.outputs["Vector"], scale_node.inputs[0])
+    scale_node.inputs[1].default_value = (scale_x, scale_y, 1.0)
+    tag(scale_node, "offset_scale")
+
     # Remove only the parts of this stage that the new settings dropped.
     # The bump-alpha raster chain shares the bmd_it{stage}_ prefix but is
     # owned by the TEV raster inputs, not by the indirect lookup math.
@@ -13909,7 +13947,7 @@ def _indirect_offset(tree, texture_node, slot, info, location,
                 tree.nodes.remove(node)
             except (ReferenceError, RuntimeError):
                 pass
-    return matrix_node.outputs["Vector"]
+    return scale_node.outputs["Vector"]
 
 
 def _uv_node(tree, material, index, slot=None):
@@ -15025,7 +15063,7 @@ def _apply_indirect_offsets(material, data, stages, slot_nodes,
                                entry["target_node"].location.y - 400.0)
         offset = _indirect_offset(
             tree, map_node, map_slot, entry["info"], offset_location,
-            color_slot=color_slot)
+            color_slot=color_slot, target_node=entry["target_node"])
         offsets[stage_id] = offset
         recovery = (tree.nodes.get(_texcol_name(color_slot))
                     if entry["has_channels"] else None)
