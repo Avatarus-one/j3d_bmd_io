@@ -1002,14 +1002,6 @@ def texture_from_image(image, warn=None, sampler=None):
         mips = max(1, int(props.mip_count))
         t.mip_count = mips
 
-    t.wrap_s = int(props.wrap_s)
-    t.wrap_t = int(props.wrap_t)
-    t.min_filter = int(props.min_filter)
-    t.mag_filter = int(props.mag_filter)
-    t.min_lod = int(props.min_lod)
-    t.max_lod = int(props.max_lod)
-    t.max_lod_custom = bool(props.max_lod_custom)
-    t.lod_bias = int(props.lod_bias)
     fl = image.get("bmd_flags10")
     flags = bytes.fromhex(fl) if fl else b"\0\0\0\0"
     if len(flags) < 4:
@@ -1019,6 +1011,16 @@ def texture_from_image(image, warn=None, sampler=None):
     if sampler:
         # The sampler state belongs to the texture slot, not to the image.
         _apply_sampler(t, sampler)
+    else:
+        # Standalone .bti images carry their sampler on the image itself.
+        t.wrap_s = int(props.wrap_s)
+        t.wrap_t = int(props.wrap_t)
+        t.min_filter = int(props.min_filter)
+        t.mag_filter = int(props.mag_filter)
+        t.min_lod = int(props.min_lod)
+        t.max_lod = int(props.max_lod)
+        t.max_lod_custom = bool(props.max_lod_custom)
+        t.lod_bias = int(props.lod_bias)
     return t
 
 
@@ -1099,11 +1101,11 @@ class _MaterialCollector:
                 slot_key = str(slot.key or "") or image_key
                 count = seen_keys.get(slot_key, 0)
 
-                tex = texture_from_image(image, self.warn)
+                tex = texture_from_image(
+                    image, self.warn, sampler=bc.slot_sampler(slot, image))
                 group = _texture_data_group(tex)
                 if group is not None:
                     tex.data_group = group
-                _apply_sampler(tex, bc.slot_sampler(slot, image))
 
                 if count == 0 and slot_key not in self.images:
                     tex.key = slot_key
@@ -1257,10 +1259,7 @@ class _MaterialCollector:
 
     def _build(self, bl_mat, mesh):
         stored = bc.active_material_json(bl_mat) if bl_mat else None
-        is_bmd = bool(bl_mat is not None
-                      and (bc.is_bmd_material(bl_mat)
-                           or bl_mat.get("bmd_shader_active")
-                           or bl_mat.get("bmd_simple")))
+        is_bmd = bool(bl_mat is not None and bc.is_bmd_material(bl_mat))
         alpha_ref = bl_mat.bmd.alpha_ref if is_bmd else 128
         cull_back = bool(bl_mat.use_backface_culling) if bl_mat else True
         cull_front = False
@@ -1331,8 +1330,8 @@ class _MaterialCollector:
             mode=mode, cull_back=cull_back, cull_front=cull_front,
             alpha_ref=alpha_ref)
         if is_bmd and bl_mat is not None:
-            # Materials without stored shader data (Create BMD Material /
-            # Import Shaders off) keep their Blend/Alpha Compare panel values.
+            # Imported materials without stored shader data keep their
+            # Blend/Alpha Compare panel values.
             blend = [int(bl_mat.bmd.blend_mode),
                      int(bl_mat.bmd.blend_src_factor),
                      int(bl_mat.bmd.blend_dst_factor),

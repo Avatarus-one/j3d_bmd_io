@@ -82,7 +82,8 @@ def _active_materials():
     if not _INDEX_READY:
         _ACTIVE_INDEX.clear()
         for material in bpy.data.materials:
-            if material.get(ACTIVE_PROP):
+            if (material.get(ACTIVE_PROP)
+                    and bc.material_preview_supported(material)):
                 _index_material(material)
         _INDEX_READY = True
     result = []
@@ -93,7 +94,8 @@ def _active_materials():
             _ACTIVE_INDEX.pop(pointer, None)
             stale = True
             continue
-        if not material.get(ACTIVE_PROP):
+        if (not material.get(ACTIVE_PROP)
+                or not bc.material_preview_supported(material)):
             _ACTIVE_INDEX.pop(pointer, None)
             continue
         result.append(material)
@@ -336,15 +338,9 @@ def _node_targets(material):
 
 def _raw_component(value, wrap):
     """One raw BRK color component in 0..1, matching ``blender_mat``."""
-    try:
-        value = int(round(float(value)))
-    except (TypeError, ValueError):
-        return 0.0
-    if wrap:
-        value &= 0xFF
-    else:
-        value = max(-255, min(255, value))
-    return value / 255.0
+    from . import blender_mat as bm
+
+    return bm._bmd_component(value, wrap)
 
 
 def _apply_color(material, targets, table, index, raw,
@@ -369,13 +365,22 @@ def _apply_color(material, targets, table, index, raw,
                 valid = False
                 continue
             try:
-                output = node.outputs[0]
                 if component == "rgb":
-                    output.default_value = tuple(
-                        _raw_component(raw[channel], wrap)
-                        for channel in range(4))
+                    if node.bl_idname == "ShaderNodeCombineXYZ":
+                        for channel, socket_name in enumerate(("X", "Y", "Z")):
+                            node.inputs[socket_name].default_value = (
+                                _raw_component(raw[channel], wrap))
+                    elif node.bl_idname == "ShaderNodeCombineColor":
+                        for channel, socket_name in enumerate(
+                                ("Red", "Green", "Blue")):
+                            node.inputs[socket_name].default_value = (
+                                _raw_component(raw[channel], wrap))
+                    else:
+                        node.outputs[0].default_value = tuple(
+                            _raw_component(raw[channel], wrap)
+                            for channel in range(4))
                 else:
-                    output.default_value = _raw_component(raw[3], wrap)
+                    node.outputs[0].default_value = _raw_component(raw[3], wrap)
             except Exception:
                 valid = False
     return valid
@@ -383,7 +388,8 @@ def _apply_color(material, targets, table, index, raw,
 
 def show_color(material, table, index, raw):
     """Mirror one raw color to the generated TEV color nodes."""
-    if material is None or material.node_tree is None:
+    if (material is None or material.node_tree is None
+            or not bc.material_preview_supported(material)):
         return
     targets = _node_targets(material)
     if _apply_color(material, targets, table, index, raw):
@@ -501,7 +507,7 @@ def prepare_material(material, keep_holds=False):
     *keep_holds* preserves manually edited colors already held on this frame;
     adding another track must not discard edits of the existing colors.
     """
-    if material is None:
+    if material is None or not bc.material_preview_supported(material):
         return
     material[ACTIVE_PROP] = 1
     _index_material(material)
@@ -545,7 +551,8 @@ def update_material(material, frame, full=False):
     colors and stores them in the raw material properties.
     """
     global _UPDATING
-    if material is None or _UPDATING or material.node_tree is None:
+    if (material is None or _UPDATING or material.node_tree is None
+            or not bc.material_preview_supported(material)):
         return
     if not material.get(ACTIVE_PROP):
         return
@@ -676,7 +683,7 @@ def update_material(material, frame, full=False):
 
 def set_track_value(material, table, index, raw):
     """Apply a TEV color edit without inserting keys (Auto Keying off)."""
-    if material is None:
+    if material is None or not bc.material_preview_supported(material):
         return
     # The edited value stays visible until the frame or the clip changes,
     # even though the color is animated at this frame.
@@ -882,7 +889,8 @@ def remove_key_at(material, table, index, frame):
 
 def auto_key(material, kind, index, raw, context=None):
     """Store an edited TEV color as a BRK key at the current frame."""
-    if material is None or updates_suppressed():
+    if (material is None or updates_suppressed()
+            or not bc.material_preview_supported(material)):
         return
     if kind not in {"tevColor", "kColor"}:
         return
@@ -1293,7 +1301,7 @@ def reset_color(material, table, index):
 
 def refresh_material(material):
     """Forget cached nodes after the material graph was rebuilt."""
-    if material is None:
+    if material is None or not bc.material_preview_supported(material):
         return
     pointer = material.as_pointer()
     _TARGET_CACHE.pop(pointer, None)
@@ -1305,7 +1313,7 @@ def refresh_material(material):
 
 def reset_material(material):
     """Stop the BRK preview and restore the stored TEV colors."""
-    if material is None:
+    if material is None or not bc.material_preview_supported(material):
         return
     _clear_hold(material)
     _clear_last_colors(material.as_pointer())

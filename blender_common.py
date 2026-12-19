@@ -204,8 +204,17 @@ def is_bmd_material(mat):
     """True when a material carries the add-on's BMD metadata."""
     if mat is None:
         return False
+    # Materials from the removed simple-preview creation are ordinary custom
+    # materials now, even if an older scene stored MAT3 metadata on them.
+    if mat.get("bmd_simple"):
+        return False
     return any(key in mat for key in (
-        "bmd_material", "bmd_name", "bmd_simple", "bmd_shader_active"))
+        "bmd_material", "bmd_name", "bmd_shader_active"))
+
+
+def material_preview_supported(material):
+    """True when material-animation previews support *material*."""
+    return is_bmd_material(material)
 
 
 def is_bmd_image(image):
@@ -837,35 +846,38 @@ FOG_DEFAULT_COLOR = (0.3764705882352941, 0.3764705882352941,
                      0.3764705882352941, 1.0)
 
 INDIRECT_FORMAT_ITEMS = [
-    ("0", "8-bit", "8-bit: separate S/T channels and the widest range"),
-    ("1", "5-bit", "5-bit: packed channels with less precision"),
-    ("2", "4-bit", "4-bit: packed channels with less precision"),
-    ("3", "3-bit", "3-bit: packed channels with the least precision"),
+    ("0", "High (8 bit)", "Full precision."),
+    ("1", "Medium (5 bit)", "Packed channels with less precision."),
+    ("2", "Low (4 bit)", "Packed channels with less precision."),
+    ("3", "Lowest (3 bit)", "Packed channels with least precision."),
 ]
 INDIRECT_BIAS_ITEMS = [
-    ("0", "None", "Do not bias any sampled component"),
-    ("1", "S", "Subtract 0.5 from the sampled S component"),
-    ("2", "T", "Subtract 0.5 from the sampled T component"),
-    ("3", "ST", "Subtract 0.5 from the sampled S and T components"),
-    ("4", "U", "Subtract 0.5 from the sampled U component"),
-    ("5", "SU", "Subtract 0.5 from the sampled S and U components"),
-    ("6", "TU", "Subtract 0.5 from the sampled T and U components"),
-    ("7", "STU", "Subtract 0.5 from the sampled S, T and U components"),
+    ("0", "None", "Do not shift the sampled offset"),
+    ("1", "Horizontal", "Shift the horizontal offset by -0.5"),
+    ("2", "Vertical", "Shift the vertical offset by -0.5"),
+    ("3", "Horizontal + Vertical",
+     "Shift the horizontal and vertical offsets by -0.5"),
+    ("4", "Depth", "Shift the depth offset by -0.5"),
+    ("5", "Horizontal + Depth",
+     "Shift the horizontal and depth offsets by -0.5"),
+    ("6", "Vertical + Depth",
+     "Shift the vertical and depth offsets by -0.5"),
+    ("7", "All", "Shift all sampled offsets by -0.5"),
 ]
 # Keep the disabled entry first so existing .blend files keep their saved
 # enum index.  The editor never offers it; effects are removed with Remove.
 INDIRECT_MATRIX_ITEMS = [
     ("0", "None", "Indirect matrix disabled"),
-    ("1", "Matrix 1", "Use indirect matrix 1"),
-    ("2", "Matrix 2", "Use indirect matrix 2"),
-    ("3", "Matrix 3", "Use indirect matrix 3"),
+    ("1", "Matrix 0", "Use indirect matrix 0"),
+    ("2", "Matrix 1", "Use indirect matrix 1"),
+    ("3", "Matrix 2", "Use indirect matrix 2"),
 ]
 # Dropdown values for active effects.  ``matrix_id`` keeps the full list
 # (including None) for old-file compatibility; the editor stores this one.
 INDIRECT_MATRIX_CHOICES = [
-    ("1", "Matrix 1", "Use indirect matrix 1"),
-    ("2", "Matrix 2", "Use indirect matrix 2"),
-    ("3", "Matrix 3", "Use indirect matrix 3"),
+    ("1", "Matrix 0", "Use indirect matrix 0"),
+    ("2", "Matrix 1", "Use indirect matrix 1"),
+    ("3", "Matrix 2", "Use indirect matrix 2"),
 ]
 INDIRECT_SCALE_ITEMS = [
     (str(index), f"{1 << index}x", f"Multiply the sample by {1 << index}")
@@ -879,19 +891,20 @@ INDIRECT_MATRIX_SCALE_ITEMS = [
     for exponent in range(-16, 16)
 ]
 INDIRECT_MATRIX_PRESET_ITEMS = [
-    ("CUSTOM", "Custom", "Edit the S/T coefficients manually"),
-    ("IDENTITY", "Identity", "S and T pass through unchanged"),
-    ("FLIP_S", "Flip S", "Invert the S direction"),
-    ("FLIP_T", "Flip T", "Invert the T direction"),
+    ("CUSTOM", "Custom", "Edit the horizontal/vertical coefficients manually"),
+    ("IDENTITY", "Identity",
+     "Horizontal and vertical pass through unchanged"),
+    ("FLIP_S", "Flip Horizontal", "Invert the horizontal direction"),
+    ("FLIP_T", "Flip Vertical", "Invert the vertical direction"),
     ("ROTATE90", "Rotate 90°", "Rotate the indirect sample axes"),
     ("ROTATE180", "Rotate 180°", "Invert both directions"),
-    ("SWAP", "Swap S/T", "Swap the S and T axes"),
+    ("SWAP", "Swap Axes", "Swap the horizontal and vertical axes"),
 ]
 INDIRECT_STAGE_ITEMS = [
-    ("0", "Stage 1", "Indirect stage slot 1"),
-    ("1", "Stage 2", "Indirect stage slot 2"),
-    ("2", "Stage 3", "Indirect stage slot 3"),
-    ("3", "Stage 4", "Indirect stage slot 4"),
+    ("0", "Stage 0", "Indirect stage slot 0"),
+    ("1", "Stage 1", "Indirect stage slot 1"),
+    ("2", "Stage 2", "Indirect stage slot 2"),
+    ("3", "Stage 3", "Indirect stage slot 3"),
 ]
 INDIRECT_TEXMAP_ITEMS = [
     *[(str(index), f"Texture Slot {index}", f"Use texture slot {index}")
@@ -907,12 +920,31 @@ INDIRECT_WRAP_ITEMS = [
     ("5", "16", "Wrap the sampled coordinate at 16"),
     ("6", "0", "Force the sampled coordinate to zero"),
 ]
-INDIRECT_ALPHA_ITEMS = [
-    ("0", "Off", "Do not use an indirect alpha source"),
-    ("1", "S", "Use the sampled S component"),
-    ("2", "T", "Use the sampled T component"),
-    ("3", "U", "Use the sampled U component"),
-]
+def indirect_alpha_items(self, context):
+    """Bump-alpha channel labels for the current indirect format."""
+    fmt = str(getattr(self, "format", "0"))
+    if fmt == "0":
+        channels = (
+            ("Off", "Do not use bump alpha from this stage"),
+            ("Alpha",
+             "Read bump alpha from the texture alpha channel"),
+            ("Blue",
+             "Read bump alpha from the texture blue channel"),
+            ("Green",
+             "Read bump alpha from the texture green channel"),
+        )
+    else:
+        channels = (
+            ("Off", "Do not use bump alpha from this stage"),
+            ("Red",
+             "Read bump alpha from the texture red channel"),
+            ("Alpha",
+             "Read bump alpha from the texture alpha channel"),
+            ("Blue",
+             "Read bump alpha from the texture blue channel"),
+        )
+    return [(str(index), label, description)
+            for index, (label, description) in enumerate(channels)]
 
 BTP_SLOT_COUNT = 8
 BPK_TRACK_DESCRIPTION = "BPK animation: MAT3 material color"
@@ -1375,7 +1407,7 @@ def _material_blend_changed(self, context):
         if blender_mat.sync_suppressed():
             return
         blender_mat.write_blend_props(self.id_data)
-        blender_mat.sync_shading(self.id_data)
+        blender_mat.schedule_shading_update(self.id_data)
     except Exception:
         pass
 
@@ -1384,7 +1416,7 @@ def _material_alpha_compare_changed(self, context):
     try:
         from . import blender_mat
         blender_mat.write_alpha_compare_props(self.id_data)
-        blender_mat.sync_shading(self.id_data)
+        blender_mat.schedule_shading_update(self.id_data)
     except Exception:
         pass
 
@@ -1396,7 +1428,7 @@ def _material_alpha_ref_changed(self, context, index):
             return
         blender_mat.write_alpha_compare_props(self.id_data)
         if not blender_mat.update_alpha_compare_ref(self.id_data, index):
-            blender_mat.sync_shading(self.id_data)
+            blender_mat.schedule_shading_update(self.id_data)
     except Exception:
         pass
 
@@ -1412,7 +1444,7 @@ def _material_alpha_ref1_changed(self, context):
 def _material_frontface_culling_changed(self, context):
     try:
         from . import blender_mat
-        blender_mat.sync_frontface_culling(self.id_data)
+        blender_mat.schedule_frontface_update(self.id_data)
     except Exception:
         pass
 
@@ -1463,7 +1495,8 @@ def _material_color_channels_changed(self, context):
         from . import blender_mat
         if blender_mat.sync_suppressed():
             return
-        blender_mat.write_color_channel_props(self.id_data)
+        if blender_mat.write_color_channel_props(self.id_data):
+            blender_mat.schedule_tev_rewire(self.id_data)
     except Exception:
         pass
 
@@ -1493,9 +1526,7 @@ def _material_indirect_changed(self, context):
         from . import blender_mat
         if blender_mat.sync_suppressed():
             return
-        material = self.id_data
-        if blender_mat.write_indirect_props(material):
-            blender_mat.update_indirect_preview(material)
+        blender_mat.schedule_indirect_update(self.id_data)
     except Exception:
         pass
 
@@ -1512,9 +1543,7 @@ def _indirect_matrix_choice_changed(self, context):
             self.enabled = True
         finally:
             blender_mat.end_sync()
-        material = self.id_data
-        if blender_mat.write_indirect_props(material):
-            blender_mat.update_indirect_preview(material)
+        blender_mat.schedule_indirect_update(self.id_data)
     except Exception:
         pass
 
@@ -1533,9 +1562,7 @@ def _indirect_matrix_scale_changed(self, context):
                 self.matrix_preset = preset
         finally:
             blender_mat.end_sync()
-        material = self.id_data
-        if blender_mat.write_indirect_props(material):
-            blender_mat.update_indirect_preview(material)
+        blender_mat.schedule_indirect_update(self.id_data)
     except Exception:
         pass
 
@@ -1585,9 +1612,7 @@ def _indirect_matrix_preset_changed(self, context):
             self.matrix = values
         finally:
             blender_mat.end_sync()
-        material = self.id_data
-        if blender_mat.write_indirect_props(material):
-            blender_mat.update_indirect_preview(material)
+        blender_mat.schedule_indirect_update(self.id_data)
     except Exception:
         pass
 
@@ -1801,22 +1826,40 @@ def _shader_matrix_part_update(part):
             return
         path = self.path_from_id()
         name = path.rsplit(".", 1)[-1]
+        if not name.startswith("tex"):
+            return
         try:
-            index = int(name[3:]) if name.startswith("tex") else int(self.matrix_index)
+            index = int(name[3:])
         except (TypeError, ValueError):
-            index = int(self.matrix_index)
+            return
         blender_mat.write_shader_matrix_part(
             self.id_data, index, part, getattr(self, part))
     return update
 
 
-def _shader_matrix_source_update(self, context):
-    from . import blender_mat
-    if blender_mat._SHADER_SYNCING:
-        return
-    blender_mat.write_matrix_generator_source(
-        self.id_data, int(self.matrix_index),
-        str(self.source_kind), str(self.uv_channel))
+TEX_SWAP_TABLE_ITEMS = [
+    ("0", "R", "Take the red channel"),
+    ("1", "G", "Take the green channel"),
+    ("2", "B", "Take the blue channel"),
+    ("3", "A", "Take the alpha channel"),
+]
+
+
+def _shader_swap_table_part_update(part):
+    def update(self, context):
+        from . import blender_mat
+        if blender_mat._SHADER_SYNCING:
+            return
+        name = self.path_from_id().rsplit(".", 1)[-1]
+        if not name.startswith("swap"):
+            return
+        try:
+            index = int(name[4:])
+        except ValueError:
+            return
+        blender_mat.write_swap_table_part(
+            self.id_data, index, part, getattr(self, part))
+    return update
 
 
 TEX_EFFECT_ITEMS = [
@@ -1850,24 +1893,24 @@ TEX_PROJECTION_ITEMS = [
     ("1", "Matrix 2x4", ""),
 ]
 ALPHA_COMPARE_ITEMS = [
-    ("0", "Never", "Alpha compare is always false."),
-    ("1", "Less", "Alpha < reference."),
-    ("2", "Equal", "Alpha == reference."),
-    ("3", "Less Equal", "Alpha <= reference."),
-    ("4", "Greater", "Alpha > reference."),
-    ("5", "Not Equal", "Alpha != reference."),
-    ("6", "Greater Equal", "Alpha >= reference."),
-    ("7", "Always", "Alpha compare is always true."),
+    ("0", "×", "Alpha compare is always false."),
+    ("1", "<", "Alpha < reference."),
+    ("3", "≤", "Alpha <= reference."),
+    ("2", "=", "Alpha == reference."),
+    ("5", "≠", "Alpha != reference."),
+    ("6", "≥", "Alpha >= reference."),
+    ("4", ">", "Alpha > reference."),
+    ("7", "✓", "Alpha compare is always true."),
 ]
 DEPTH_FUNC_ITEMS = [
-    ("0", "Never", "Depth test never passes."),
-    ("1", "Less", "Pass when the fragment is nearer."),
-    ("2", "Equal", "Pass when the depth is equal."),
-    ("3", "Less Equal", "Pass when the fragment is nearer or equal."),
-    ("4", "Greater", "Pass when the fragment is farther."),
-    ("5", "Not Equal", "Pass when the depth is different."),
-    ("6", "Greater Equal", "Pass when the fragment is farther or equal."),
-    ("7", "Always", "Depth test always passes."),
+    ("0", "×", "Depth test never passes."),
+    ("1", "<", "Pass when the fragment is nearer."),
+    ("3", "≤", "Pass when the fragment is nearer or equal."),
+    ("2", "=", "Pass when the depth is equal."),
+    ("5", "≠", "Pass when the depth is different."),
+    ("6", "≥", "Pass when the fragment is farther or equal."),
+    ("4", ">", "Pass when the fragment is farther."),
+    ("7", "✓", "Depth test always passes."),
 ]
 ALPHA_OP_ITEMS = [
     ("0", "AND", "Both comparisons must pass."),
@@ -1883,7 +1926,20 @@ BLEND_MODE_ITEMS = [
     ("4", "Maximum", "Larger of source and destination"),
     ("5", "Minimum", "Smaller of source and destination"),
 ]
-BLEND_FACTOR_ITEMS = [
+# The GX blend factor fields share numeric codes 0..7, but codes 2/3 are
+# context-dependent: the source field selects the destination colour and the
+# destination field selects the source colour (see Dolphin BlendMode factors).
+BLEND_SOURCE_FACTOR_ITEMS = [
+    ("0", "Zero", "Zero"),
+    ("1", "One", "One"),
+    ("2", "Destination Color", "Destination color"),
+    ("3", "Inverse Destination Color", "One minus destination color"),
+    ("4", "Source Alpha", "Source alpha"),
+    ("5", "Inverse Source Alpha", "One minus source alpha"),
+    ("6", "Destination Alpha", "Destination alpha"),
+    ("7", "Inverse Destination Alpha", "One minus destination alpha"),
+]
+BLEND_DESTINATION_FACTOR_ITEMS = [
     ("0", "Zero", "Zero"),
     ("1", "One", "One"),
     ("2", "Source Color", "Source color"),
@@ -1893,6 +1949,7 @@ BLEND_FACTOR_ITEMS = [
     ("6", "Destination Alpha", "Destination alpha"),
     ("7", "Inverse Destination Alpha", "One minus destination alpha"),
 ]
+BLEND_FACTOR_ITEMS = BLEND_DESTINATION_FACTOR_ITEMS
 BLEND_LOGIC_ITEMS = [
     ("0", "Clear", "Clear"),
     ("1", "And", "Source AND destination"),
@@ -1920,9 +1977,9 @@ DIFFUSE_FUNCTION_ITEMS = [
     ("2", "Clamped", "Clamped diffuse lighting"),
 ]
 ATTENUATION_FUNCTION_ITEMS = [
+    ("2", "None", "No attenuation"),
     ("0", "Specular", "Specular attenuation"),
     ("1", "Spot", "Spot-light attenuation"),
-    ("2", "None", "No attenuation"),
 ]
 
 
@@ -1943,10 +2000,6 @@ TEX_SOURCE_KIND_ITEMS = [
     ("BINORMAL", "Binormal", "Generate coordinates from the binormal"),
     ("TANGENT", "Tangent", "Generate coordinates from the tangent"),
 ]
-TEX_UV_CHANNEL_ITEMS = [(str(index), f"UV{index}", f"UV channel {index}")
-                        for index in range(8)]
-
-
 def tex_effect_uses_matrix(effect):
     """False for effects whose calculation ignores ProjectionMatrix."""
     # 1 (EnvMap Basic) uses J3DGetTextureMtxOld and ignores the stored
@@ -1960,16 +2013,6 @@ def tex_effect_uses_matrix(effect):
 class BMDShaderMatrix(PropertyGroup):
     """Mapping-style Location / Rotation / Scale plus constant Center."""
 
-    matrix_index: IntProperty(default=0, options=set())
-    source_kind: EnumProperty(
-        name="Type", items=TEX_SOURCE_KIND_ITEMS, default="UV",
-        description="What the texture matrix transforms: a UV channel or a "
-                    "generated vertex vector",
-        update=_shader_matrix_source_update, options=set())
-    uv_channel: EnumProperty(
-        name="UV", items=TEX_UV_CHANNEL_ITEMS, default="0",
-        description="UV channel read by this texture matrix",
-        update=_shader_matrix_source_update, options=set())
     location: FloatVectorProperty(
         name="Location", size=2, default=(0.0, 0.0),
         soft_min=-10.0, soft_max=10.0,
@@ -2009,6 +2052,27 @@ class BMDShaderMatrix(PropertyGroup):
         update=_shader_matrix_part_update("matrix"), options=set())
 
 
+class BMDTevSwapTable(PropertyGroup):
+    """One GX TEV colour swap table: which channel feeds R, G, B and A."""
+
+    r: EnumProperty(
+        name="R", items=TEX_SWAP_TABLE_ITEMS, default="0",
+        description="Source channel written to red",
+        update=_shader_swap_table_part_update("r"), options=set())
+    g: EnumProperty(
+        name="G", items=TEX_SWAP_TABLE_ITEMS, default="1",
+        description="Source channel written to green",
+        update=_shader_swap_table_part_update("g"), options=set())
+    b: EnumProperty(
+        name="B", items=TEX_SWAP_TABLE_ITEMS, default="2",
+        description="Source channel written to blue",
+        update=_shader_swap_table_part_update("b"), options=set())
+    a: EnumProperty(
+        name="A", items=TEX_SWAP_TABLE_ITEMS, default="3",
+        description="Source channel written to alpha",
+        update=_shader_swap_table_part_update("a"), options=set())
+
+
 class BMDShaderParams(PropertyGroup):
     """Editable MAT3 parameter values shown in the BMD Material panel.
 
@@ -2036,7 +2100,7 @@ class BMDShaderParams(PropertyGroup):
         name="C2", size=4, subtype="COLOR", min=0.0, max=1.0, default=(0.0, 0.0, 0.0, 1.0),
         update=_shader_color_update("c2", "tevColor", 2), options=set())
     c3: FloatVectorProperty(
-        name="C3", size=4, subtype="COLOR", min=0.0, max=1.0, default=(0.0, 0.0, 0.0, 1.0),
+        name="Prev", size=4, subtype="COLOR", min=0.0, max=1.0, default=(0.0, 0.0, 0.0, 1.0),
         update=_shader_color_update("c3", "tevColor", 3), options=set())
     k0: FloatVectorProperty(
         name="K0", size=4, subtype="COLOR", min=0.0, max=1.0, default=(1.0, 1.0, 1.0, 1.0),
@@ -2080,6 +2144,10 @@ class BMDShaderParams(PropertyGroup):
     tex27: PointerProperty(type=BMDShaderMatrix)
     tex28: PointerProperty(type=BMDShaderMatrix)
     tex29: PointerProperty(type=BMDShaderMatrix)
+    swap0: PointerProperty(type=BMDTevSwapTable)
+    swap1: PointerProperty(type=BMDTevSwapTable)
+    swap2: PointerProperty(type=BMDTevSwapTable)
+    swap3: PointerProperty(type=BMDTevSwapTable)
 
 
 class BMDIndirectStage(PropertyGroup):
@@ -2093,20 +2161,20 @@ class BMDIndirectStage(PropertyGroup):
         description="Material texture slot sampled as the indirect map",
         update=_material_indirect_changed, options=set())
     scale_s: EnumProperty(
-        name="Scale S", items=INDIRECT_SCALE_ITEMS, default="0",
-        description="Multiply the sampled S value before applying the matrix",
+        name="Scale Horizontal", items=INDIRECT_SCALE_ITEMS, default="0",
+        description="Multiply the horizontal sample before applying the matrix",
         update=_material_indirect_changed, options=set())
     scale_t: EnumProperty(
-        name="Scale T", items=INDIRECT_SCALE_ITEMS, default="0",
-        description="Multiply the sampled T value before applying the matrix",
+        name="Scale Vertical", items=INDIRECT_SCALE_ITEMS, default="0",
+        description="Multiply the vertical sample before applying the matrix",
         update=_material_indirect_changed, options=set())
 
 
 class BMDIndirectMatrix(PropertyGroup):
     matrix: FloatVectorProperty(
         name="Matrix", size=6, default=(0.5, 0.0, 0.0, 0.0, 0.5, 0.0),
-        description="S out / T out coefficients for S in, T in and the "
-                    "constant Offset, applied below",
+        description="Output X / Output Y coefficients for Input X, Input Y "
+                    "and the constant Offset, applied below",
         update=_indirect_matrix_values_changed, options=set())
     matrix_preset: EnumProperty(
         name="Preset", items=INDIRECT_MATRIX_PRESET_ITEMS,
@@ -2134,14 +2202,13 @@ class BMDIndirectTevStage(PropertyGroup):
         description="Indirect stage slot that supplies this TEV stage's offset",
         update=_material_indirect_changed, options=set())
     format: EnumProperty(
-        name="Format", items=INDIRECT_FORMAT_ITEMS, default="0",
-        description="Indirect texture format: 8-bit separates S/T, smaller "
-                    "formats pack them into fewer channels",
+        name="Precision", items=INDIRECT_FORMAT_ITEMS, default="0",
+        description="Precision of the indirect lookup. Higher values give "
+                    "smoother offsets and bump alpha",
         update=_material_indirect_changed, options=set())
     bias: EnumProperty(
         name="Bias", items=INDIRECT_BIAS_ITEMS, default="0",
-        description="Subtract 0.5 from the selected S/T components before "
-                    "applying the matrix",
+        description="Shift the sampled offset before applying the matrix",
         update=_material_indirect_changed, options=set())
     matrix_id: EnumProperty(
         name="Matrix", items=INDIRECT_MATRIX_ITEMS, default="1",
@@ -2149,16 +2216,16 @@ class BMDIndirectTevStage(PropertyGroup):
         update=_material_indirect_changed, options=set())
     matrix_choice: EnumProperty(
         name="Matrix", items=INDIRECT_MATRIX_CHOICES, default="1",
-        description="2x3 matrix that converts the sampled S/T values into the "
+        description="2x3 matrix that converts the sampled offsets into the "
                     "UV offset",
         update=_indirect_matrix_choice_changed, options=set())
     wrap_s: EnumProperty(
-        name="Wrap S", items=INDIRECT_WRAP_ITEMS, default="0",
-        description="Wrap mode for the sampled S coordinate",
+        name="Wrap Horizontal", items=INDIRECT_WRAP_ITEMS, default="0",
+        description="Wrap mode for the horizontal sample coordinate",
         update=_material_indirect_changed, options=set())
     wrap_t: EnumProperty(
-        name="Wrap T", items=INDIRECT_WRAP_ITEMS, default="0",
-        description="Wrap mode for the sampled T coordinate",
+        name="Wrap Vertical", items=INDIRECT_WRAP_ITEMS, default="0",
+        description="Wrap mode for the vertical sample coordinate",
         update=_material_indirect_changed, options=set())
     add_prev: BoolProperty(
         name="Add Previous", default=False,
@@ -2171,10 +2238,21 @@ class BMDIndirectTevStage(PropertyGroup):
                     "exported but not shown in the preview",
         update=_material_indirect_changed, options=set())
     alpha_sel: EnumProperty(
-        name="Alpha Source", items=INDIRECT_ALPHA_ITEMS, default="0",
-        description="Sampled component (S, T or U) used as the indirect alpha "
-                    "source",
+        name="Bump Alpha", items=indirect_alpha_items, default=0,
+        description="Texture channel used as bump alpha for this TEV stage",
         update=_material_indirect_changed, options=set())
+
+
+def _color_source_bool_get(prop):
+    def get(self):
+        return str(getattr(self, prop, "0")) == "1"
+    return get
+
+
+def _color_source_bool_set(prop):
+    def set(self, value):
+        setattr(self, prop, "1" if value else "0")
+    return set
 
 
 class BMDMaterialProps(PropertyGroup):
@@ -2203,12 +2281,12 @@ class BMDMaterialProps(PropertyGroup):
         description="GX blend equation",
         update=_material_blend_changed, options=set())
     blend_src_factor: EnumProperty(
-        name="Source Factor", items=BLEND_FACTOR_ITEMS, default="1",
+        name="Source Factor", items=BLEND_SOURCE_FACTOR_ITEMS, default="1",
         description="Source blend factor",
         update=_material_blend_changed, options=set())
     blend_dst_factor: EnumProperty(
-        name="Destination Factor", items=BLEND_FACTOR_ITEMS, default="0",
-        description="Destination blend factor",
+        name="Destination Factor", items=BLEND_DESTINATION_FACTOR_ITEMS,
+        default="0", description="Destination blend factor",
         update=_material_blend_changed, options=set())
     blend_logic_op: EnumProperty(
         name="Logic Operation", items=BLEND_LOGIC_ITEMS, default="3",
@@ -2293,6 +2371,18 @@ class BMDMaterialProps(PropertyGroup):
         name="Material Source", items=COLOR_SOURCE_ITEMS, default="0",
         description="Color source for the material color of channel 0",
         update=_material_color_channels_changed, options=set())
+    color_chan_0_use_vertex: BoolProperty(
+name="Use Vertex Color",
+description="Use vertex color as the material source for channel 0",
+        get=_color_source_bool_get("color_chan_0_material_src"),
+        set=_color_source_bool_set("color_chan_0_material_src"),
+        options=set())
+    color_chan_0_use_vertex_ambient: BoolProperty(
+name="Use Vertex Ambient",
+description="Use vertex color as the ambient source for channel 0",
+        get=_color_source_bool_get("color_chan_0_ambient_src"),
+        set=_color_source_bool_set("color_chan_0_ambient_src"),
+        options=set())
     color_chan_0_lights: BoolVectorProperty(
         name="Lights", size=8, subtype="LAYER", default=(False,) * 8,
         description="GX lights that affect channel 0",
@@ -2317,6 +2407,18 @@ class BMDMaterialProps(PropertyGroup):
         name="Material Source", items=COLOR_SOURCE_ITEMS, default="0",
         description="Color source for the material color of channel 1",
         update=_material_color_channels_changed, options=set())
+    color_chan_1_use_vertex: BoolProperty(
+name="Use Vertex Alpha",
+description="Use vertex alpha as the material source for channel 1",
+        get=_color_source_bool_get("color_chan_1_material_src"),
+        set=_color_source_bool_set("color_chan_1_material_src"),
+        options=set())
+    color_chan_1_use_vertex_ambient: BoolProperty(
+name="Use Vertex Ambient",
+description="Use vertex alpha as the ambient source for channel 1",
+        get=_color_source_bool_get("color_chan_1_ambient_src"),
+        set=_color_source_bool_set("color_chan_1_ambient_src"),
+        options=set())
     color_chan_1_lights: BoolVectorProperty(
         name="Lights", size=8, subtype="LAYER", default=(False,) * 8,
         description="GX lights that affect channel 1",
@@ -2341,6 +2443,18 @@ class BMDMaterialProps(PropertyGroup):
         name="Material Source", items=COLOR_SOURCE_ITEMS, default="0",
         description="Color source for the material color of channel 2",
         update=_material_color_channels_changed, options=set())
+    color_chan_2_use_vertex: BoolProperty(
+name="Use Vertex Color",
+description="Use vertex color as the material source for channel 2",
+        get=_color_source_bool_get("color_chan_2_material_src"),
+        set=_color_source_bool_set("color_chan_2_material_src"),
+        options=set())
+    color_chan_2_use_vertex_ambient: BoolProperty(
+name="Use Vertex Ambient",
+description="Use vertex color as the ambient source for channel 2",
+        get=_color_source_bool_get("color_chan_2_ambient_src"),
+        set=_color_source_bool_set("color_chan_2_ambient_src"),
+        options=set())
     color_chan_2_lights: BoolVectorProperty(
         name="Lights", size=8, subtype="LAYER", default=(False,) * 8,
         description="GX lights that affect channel 2",
@@ -2365,6 +2479,18 @@ class BMDMaterialProps(PropertyGroup):
         name="Material Source", items=COLOR_SOURCE_ITEMS, default="0",
         description="Color source for the material color of channel 3",
         update=_material_color_channels_changed, options=set())
+    color_chan_3_use_vertex: BoolProperty(
+name="Use Vertex Alpha",
+description="Use vertex alpha as the material source for channel 3",
+        get=_color_source_bool_get("color_chan_3_material_src"),
+        set=_color_source_bool_set("color_chan_3_material_src"),
+        options=set())
+    color_chan_3_use_vertex_ambient: BoolProperty(
+name="Use Vertex Ambient",
+description="Use vertex alpha as the ambient source for channel 3",
+        get=_color_source_bool_get("color_chan_3_ambient_src"),
+        set=_color_source_bool_set("color_chan_3_ambient_src"),
+        options=set())
     color_chan_3_lights: BoolVectorProperty(
         name="Lights", size=8, subtype="LAYER", default=(False,) * 8,
         description="GX lights that affect channel 3",
@@ -2765,7 +2891,8 @@ def refresh_slot_sampler(owner, index):
     sampler = slot_sampler(slot)
     if not sampler:
         return
-    interpolation = image_interpolation(sampler.get("mag_filter", 1))
+    mag_filter = int(sampler.get("mag_filter", 1))
+    interpolation = image_interpolation(mag_filter)
     try:
         from . import blender_mat
     except Exception:
@@ -2784,18 +2911,40 @@ def refresh_slot_sampler(owner, index):
         for material_slot, texture_index in enumerate(mapping):
             if texture_index != int(index):
                 continue
-            node = tree.nodes.get(f"bmd_tex{material_slot}")
-            if node is None or node.type != "TEX_IMAGE":
-                continue
-            try:
-                blender_mat.set_node_sampler(
-                    node, sampler.get("wrap_s", 1), sampler.get("wrap_t", 1),
-                    interpolation)
-                blender_mat.apply_wrap_to_node(
-                    node, int(sampler.get("wrap_s", 1)),
-                    int(sampler.get("wrap_t", 1)), material)
-            except Exception:
-                pass
+            slot_index = int(material_slot)
+            wrap_s = int(sampler.get("wrap_s", 1))
+            wrap_t = int(sampler.get("wrap_t", 1))
+
+            def owns_texture(node):
+                if node.name == f"bmd_tex{slot_index}":
+                    return True
+                for prop in ("bmd_tev_image_slot", "bmd_indirect_map_slot"):
+                    raw = node.get(prop)
+                    if raw is None:
+                        continue
+                    try:
+                        if int(raw) == slot_index:
+                            return True
+                    except (TypeError, ValueError):
+                        pass
+                return False
+
+            # Update every sampling context of this material slot.  Each one
+            # owns a separate UV/texMtx/texGen/Wrap chain, so they must all
+            # receive the new sampler and refresh their own wrap node.
+            for node_name in [item.name for item in tree.nodes]:
+                node = tree.nodes.get(node_name)
+                if (node is None or node.type != "TEX_IMAGE"
+                        or not owns_texture(node)):
+                    continue
+                try:
+                    blender_mat.set_node_sampler(
+                        node, wrap_s, wrap_t, interpolation,
+                        mag_filter=mag_filter)
+                    blender_mat.apply_wrap_to_node(
+                        node, wrap_s, wrap_t, material)
+                except Exception:
+                    pass
 
 
 def migrate_texture_samplers(owner):
@@ -2949,6 +3098,9 @@ def active_material_json(material):
     reset without a rebuild of the scene.
     """
     if material is None:
+        return None
+    # Legacy simple-preview materials are plain custom materials now.
+    if material.get("bmd_simple"):
         return None
     if material.get("bmd_shader_active") and material.get("bmd_shader_material"):
         return str(material["bmd_shader_material"])
@@ -3137,13 +3289,6 @@ def material_texture_keys(mat):
             data = {}
     else:
         data = {}
-        raw = mat.get("bmd_simple_textures")
-        if raw:
-            try:
-                return [str(name) if name else None
-                        for name in (json.loads(raw) or [])][:8]
-            except Exception:
-                return []
     return [str(name) if name else None
             for name in (data.get("texNames") or [])][:8]
 
@@ -3654,6 +3799,24 @@ def uv_layer_names(material, owner=None):
     return names
 
 
+def uv_channel_exists(material, index, owner=None):
+    """True when any mesh using *material* has UV channel *index*."""
+    try:
+        index = int(index)
+    except (TypeError, ValueError):
+        return False
+    if not 0 <= index < 8:
+        return False
+    meshes = material_meshes(material, owner)
+    if not meshes:
+        # No mesh uses the material yet; nothing contradicts the channel.
+        return True
+    names = uv_layer_names(material, owner)
+    if f"UV{index}" in names:
+        return True
+    return any(len(mesh.uv_layers) > index for mesh in meshes)
+
+
 def uv_layer_name(material, index=0, owner=None):
     """Real UV layer name for UV channel *index* of *material*'s meshes.
 
@@ -4093,9 +4256,9 @@ def _register_type_property(owner, name, prop):
 
 def register_classes():
     for cls in (BMDIndirectStage, BMDIndirectMatrix, BMDIndirectTevStage,
-                BMDMaterialTrack, BMDShaderMatrix, BMDShaderParams,
-                BMDMaterialProps, BMDImageProps, BMDTextureSlot,
-                BMD_VertexFormatSettings):
+                BMDMaterialTrack, BMDShaderMatrix, BMDTevSwapTable,
+                BMDShaderParams, BMDMaterialProps, BMDImageProps,
+                BMDTextureSlot, BMD_VertexFormatSettings):
         try:
             bpy.utils.register_class(cls)
         except Exception:
@@ -4159,8 +4322,8 @@ def unregister_classes():
 
     for cls in (BMD_VertexFormatSettings, BMDTextureSlot,
                 BMDImageProps, BMDMaterialProps, BMDShaderParams,
-                BMDShaderMatrix, BMDMaterialTrack, BMDIndirectTevStage,
-                BMDIndirectMatrix, BMDIndirectStage):
+                BMDTevSwapTable, BMDShaderMatrix, BMDMaterialTrack,
+                BMDIndirectTevStage, BMDIndirectMatrix, BMDIndirectStage):
         try:
             bpy.utils.unregister_class(cls)
         except Exception:

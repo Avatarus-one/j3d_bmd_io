@@ -63,6 +63,7 @@ def import_bmd(context, filepath, scale=0.01, bone_axis="X", import_textures=Tru
     materials = [_create_material(bmd, i, m, images, warn, scale,
                                   import_shaders=import_shaders)
                  for i, m in enumerate(bmd.materials)]
+    _ensure_tev_graphs(materials)
 
     if not import_meshes:
         if report:
@@ -431,6 +432,14 @@ def _create_material(bmd, index, m, images, warn=None, scale=0.01,
     name = bmd.material_names[index] if index < len(bmd.material_names) else f"material{index}"
     mat = bpy.data.materials.new(name)
     mat.use_fake_user = True
+    if not import_shaders:
+        # Import Shaders off: a plain Blender material with standard Image
+        # Texture nodes; no MAT3 metadata or other shader data is imported.
+        try:
+            blender_mat.build_standard_material_nodes(mat, m, images)
+        except Exception as exc:
+            _warn(warn, f"Material '{name}': preview nodes could not be built: {exc}")
+        return mat
     mat["bmd_name"] = name
     mat[bc.MATERIAL_LAST_NAME_PROP] = str(mat.name)
     key_to_index = {t.key: i for i, t in enumerate(bmd.textures)}
@@ -459,16 +468,27 @@ def _create_material(bmd, index, m, images, warn=None, scale=0.01,
             "wrap_t": int(texture.wrap_t),
             "mag_filter": int(texture.mag_filter),
         } for texture in bmd.textures}
-        if import_shaders:
-            blender_mat.build_import_nodes(mat, m, images, scale,
-                                           samplers=samplers)
-        else:
-            blender_mat.build_simple_import_material(mat, m, images,
-                                                     samplers=samplers)
+        blender_mat.build_import_nodes(mat, m, images, scale,
+                                       samplers=samplers)
     except Exception as exc:  # node API differences must never break the import
         _warn(warn, f"Material '{name}': preview nodes could not be built: {exc}")
 
     return mat
+
+
+def _ensure_tev_graphs(materials):
+    """Create the editable TEV graph for every imported BMD material."""
+    if not materials:
+        return
+    try:
+        from . import tev_graph
+    except Exception:
+        return
+    for material in materials:
+        try:
+            tev_graph.rebuild_material_graphs(material)
+        except Exception:
+            continue
 
 
 # --------------------------------------------------------------------------

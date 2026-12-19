@@ -87,15 +87,13 @@ class IMPORT_OT_bmd(Operator, ImportHelper):
 
     convert_units: BoolProperty(
         name="Convert Units", default=True,
-        description="Convert J3D model units to Blender units (scale 0.01). ")
+        description="Convert J3D model units to Blender units (scale 0.01).")
     import_meshes: BoolProperty(
         name="Import Meshes", default=True,
-        description="Import the armature and mesh objects; otherwise import "
-                    "only materials and textures")
+        description="Import the armature and mesh objects")
     import_shaders: BoolProperty(
         name="Import Shaders", default=True,
-        description="Build TEV shader previews; otherwise create simple "
-                    "unlit materials")
+        description="Import MAT3 TEV shaders")
     bone_axis: EnumProperty(name="Bone Orientation", items=bc.BONE_AXIS_ITEMS, default="X")
     import_textures: BoolProperty(name="Import Textures", default=True)
     import_shape_keys: BoolProperty(
@@ -756,6 +754,9 @@ def register():
     from . import ui
     ui.register()
 
+    from . import tev_graph
+    tev_graph.register()
+
     from . import btp_preview, bpk_preview, brk_preview, btk_preview
     btp_preview.install()
     bpk_preview.install()
@@ -802,6 +803,8 @@ def unregister():
         bpy.app.handlers.load_post.remove(_migrate_texture_lists)
     except ValueError:
         pass
+    from . import tev_graph
+    tev_graph.unregister()
     from . import ui
     ui.unregister()
     for fh in _file_handlers:

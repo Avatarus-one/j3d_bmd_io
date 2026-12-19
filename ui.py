@@ -8,7 +8,6 @@ Editor tabs, and the File/Image/Node menus.
 from __future__ import annotations
 
 import json
-import math
 import os
 
 import bpy
@@ -17,13 +16,11 @@ from bpy.props import (BoolProperty, CollectionProperty, EnumProperty,
                        StringProperty)
 from bpy.types import Menu, Operator, Panel, PropertyGroup, UIList
 from bpy_extras.io_utils import ExportHelper, ImportHelper
-from mathutils import Euler, Matrix, Vector
 
 from . import blender_common as bc
 from .blender_utility import (
     _ATTACH_OFFSET_PRESETS,
     _attach_offset_owner,
-    _attach_pre_matrix,
     _attach_preset,
     _attach_preset_label,
     _auto_attach_bone,
@@ -31,29 +28,19 @@ from .blender_utility import (
     _attach_sources,
     _attach_target_info,
     _armature_is_attached,
-    _attach_armature_to_bone,
     _attach_chain_contains,
-    _attach_constraint,
     _bmd_attach_targets,
-    _bone_joint_matrix,
     _collection_visible,
     _custom_kcl_meshes,
     _custom_meshes,
-    _detach_armature_object,
     _detach_attached_armatures,
-    _is_bmd_attach_constraint,
-    _local_attach_offset,
     _model_target,
-    _normalize_attach_offset,
-    _preset_offset_matrix,
     _scene_bmd_armatures,
     _screen_segment_distance,
     _selected_bmd_armature,
     _selected_bmd_armatures,
     _set_attach_preset,
-    _sync_model_active,
     _sync_models_active,
-    _update_view_layer,
     initialize_bmd_meshes,
     scene_fps_needs_update,
     set_scene_30_fps,
@@ -63,7 +50,6 @@ MATERIAL_TABS = (
     ("TEXTURES", "Textures", "Textures used by this material"),
     ("COLORS", "Colors", "Material Color and TEV Colors"),
     ("MATRICES", "Matrices", "Texture matrices: UV or Pos/Normal/Binormal/Tangent texGen"),
-    ("INDIRECT", "Indirect", "Indirect texture stages, matrices and TEV mapping"),
     ("ANIMATION", "Animation", "Material animation tracks"),
 )
 
@@ -72,12 +58,8 @@ PRESET_MODES = {item[0] for item in PRESET_ITEMS}
 
 
 def _shader_export_available(material):
-    """True when Export Shader applies to *material* (not a simple preview)."""
-    if material is None:
-        return False
-    if material.get("bmd_shader_active"):
-        return True
-    return "bmd_material" in material and not material.get("bmd_simple")
+    """True when Export Shader applies to *material*."""
+    return bc.is_bmd_material(material)
 
 
 class MATERIAL_PT_bmd(Panel):
@@ -95,8 +77,11 @@ class MATERIAL_PT_bmd(Panel):
         mat = context.material
         owner = _texture_owner(context)
 
-        shader_active = bool(mat.get("bmd_shader_active"))
-        if not (bc.is_bmd_material(mat) or shader_active):
+        if not bc.is_bmd_material(mat):
+            if owner is None:
+                # Uninitialized meshes have no BMD model to import/create on.
+                layout.label(text="Not a BMD model", icon="INFO")
+                return
             layout.label(text="Not a BMD material", icon="INFO")
             row = layout.row(align=True)
             row.operator_context = "INVOKE_DEFAULT"
@@ -108,7 +93,7 @@ class MATERIAL_PT_bmd(Panel):
             column.enabled = owner is not None
             op = column.operator(BMD_OT_material_create.bl_idname,
                                  text="Create BMD Material", icon="MATERIAL")
-            op.mode = "OPAQUE"
+            op.mode = "CUTOUT"
             op.material_name = mat.name
             op.owner_name = owner.name if owner is not None else ""
             return
@@ -148,8 +133,6 @@ class MATERIAL_PT_bmd(Panel):
             _draw_colors_content(content, mat)
         elif tab == "MATRICES":
             _draw_matrices_content(content, mat, owner=owner)
-        elif tab == "INDIRECT":
-            _draw_indirect_content(content, mat, owner=owner)
         elif tab == "ANIMATION":
             _draw_animation_content(content, mat, owner)
         else:
@@ -202,32 +185,30 @@ def _draw_material_settings(layout, mat):
     body = settings_panel("bmd_material_alpha_compare", "Alpha Compare",
                           "alpha_compare")
     if body:
-        _draw_settings_field(body, mat.bmd, "alpha_compare_0", "Compare 1")
+        _draw_settings_enum_toggles(body, mat.bmd, "alpha_compare_0",
+                                    "Compare 1")
         _draw_settings_field(body, mat.bmd, "alpha_ref", "Alpha Ref 1")
-        _draw_settings_field(body, mat.bmd, "alpha_op", "Operation")
-        _draw_settings_field(body, mat.bmd, "alpha_compare_1", "Compare 2")
+        _draw_settings_enum_toggles(body, mat.bmd, "alpha_op", "Operation")
+        _draw_settings_enum_toggles(body, mat.bmd, "alpha_compare_1",
+                                    "Compare 2")
         _draw_settings_field(body, mat.bmd, "alpha_ref2", "Alpha Ref 2")
 
     body = settings_panel("bmd_material_depth", "Depth", "depth")
     if body:
-        _draw_settings_field(body, mat.bmd, "depth_test", "Depth Test")
-        _draw_settings_field(body, mat.bmd, "depth_func", "Depth Function")
-        _draw_settings_field(body, mat.bmd, "depth_write", "Depth Write")
-        _draw_settings_field(body, mat.bmd, "z_comp_loc", "Depth Compare")
-
-    body = settings_panel("bmd_material_culling", "Culling", "culling")
-    if body:
-        _draw_settings_field(body, mat, "use_backface_culling", "Backface Culling")
-        _draw_settings_field(body, mat.bmd, "frontface_culling", "Frontface Culling")
+        _draw_settings_toggle(body, mat.bmd, "depth_test", "Depth Test")
+        _draw_settings_enum_toggles(body, mat.bmd, "depth_func",
+                                   "Depth Function")
+        _draw_settings_toggle(body, mat.bmd, "depth_write", "Depth Write")
+        _draw_settings_toggle(body, mat.bmd, "z_comp_loc", "Depth Compare")
 
     body = settings_panel("bmd_material_nbt", "NBT Scale", "nbt")
     if body:
-        _draw_settings_field(body, mat.bmd, "nbt_enable", "Enable")
+        _draw_settings_toggle(body, mat.bmd, "nbt_enable", "Enable")
         _draw_shader_xyz_row(body, mat.bmd, "nbt_scale", "Scale")
 
     body = settings_panel("bmd_material_fog", "Fog", "fog")
     if body:
-        _draw_settings_field(body, mat.bmd, "fog_enable", "Enable")
+        _draw_settings_toggle(body, mat.bmd, "fog_enable", "Enable")
         _draw_settings_field(body, mat.bmd, "fog_type", "Type")
         _draw_settings_field(body, mat.bmd, "fog_center", "Center")
         _draw_settings_field(body, mat.bmd, "fog_start_z", "Start Z")
@@ -246,34 +227,46 @@ def _draw_material_settings(layout, mat):
     if body:
         _draw_color_channels(body, mat.bmd)
 
-    body = settings_panel("bmd_material_ambient", "Ambient Colors", "ambient")
-    if body:
-        _draw_ambient_colors(body, mat.bmd)
-
     body = settings_panel("bmd_material_light_colors", "Light Colors",
                           "light_colors")
     if body:
         _draw_light_colors(body, mat.bmd)
 
-    body = settings_panel("bmd_material_misc", "Misc", "dither")
+    body = settings_panel("bmd_material_misc", "Misc", "misc")
     if body:
-        _draw_settings_field(body, mat.bmd, "dither", "Dither")
+        culling_row = body.row(align=True)
+        culling_split = culling_row.split(factor=0.42)
+        _shader_param_label(culling_split, "Culling")
+        culling_cells = culling_split.row(align=True)
+        culling_cells.prop(mat, "use_backface_culling", text="Backface",
+                           toggle=True)
+        culling_cells.prop(mat.bmd, "frontface_culling", text="Frontface",
+                           toggle=True)
+        _draw_settings_toggle(body, mat.bmd, "dither", "Dither")
 
 
 def _draw_color_channels(layout, bmd):
     """GX color-channel controls (MAT3 ``colorChan``)."""
-    _draw_settings_field(layout, bmd, "color_chan_count", "Color Channels")
     count = max(0, min(2, int(bmd.color_chan_count)))
     labels = ("Color 0", "Alpha 0", "Color 1", "Alpha 1")
     for index in range(4):
         active = index < 2 * count
         box = layout.box()
-        header = box.row(align=True)
+        content = box.column(align=True)
         label = labels[index] if active else f"{labels[index]} (unused)"
-        header.prop(bmd, f"color_chan_{index}_enable", text=label)
-        body = box.column(align=True)
-        _draw_settings_field(body, bmd, f"color_chan_{index}_material_src",
-                             "Material Source")
+        _draw_settings_toggle(content, bmd, f"color_chan_{index}_enable",
+                              label)
+        body = content.column(align=True)
+        source_row = body.row(align=True)
+        source_split = source_row.split(factor=0.42)
+        _shader_param_label(
+            source_split,
+            "Use Vertex Alpha" if index in (1, 3) else "Use Vertex Color")
+        source_cells = source_split.row(align=True)
+        source_cells.prop(bmd, f"color_chan_{index}_use_vertex",
+                          text="Material", toggle=True)
+        source_cells.prop(bmd, f"color_chan_{index}_use_vertex_ambient",
+                          text="Ambient", toggle=True)
         light_row = body.row(align=True)
         light_split = light_row.split(factor=0.42)
         _shader_param_label(light_split, "Lights")
@@ -281,21 +274,12 @@ def _draw_color_channels(layout, bmd):
         for bit in range(8):
             light_cells.prop(bmd, f"color_chan_{index}_lights",
                              index=bit, text=str(bit), toggle=True)
-        _draw_settings_field(body, bmd, f"color_chan_{index}_diffuse",
-                             "Diffuse Function")
-        _draw_settings_field(body, bmd, f"color_chan_{index}_attenuation",
-                             "Attenuation")
-        _draw_settings_field(body, bmd, f"color_chan_{index}_ambient_src",
-                             "Ambient Source")
-
-
-def _draw_ambient_colors(layout, bmd):
-    """GX ambient colors (MAT3 ``ambColor``)."""
-    for index in range(2):
-        row = layout.row(align=True)
-        split = row.split(factor=0.42)
-        _shader_param_label(split, f"Ambient {index}")
-        split.prop(bmd, f"ambient_{index}", text="")
+        _draw_settings_enum_toggles(body, bmd,
+                                    f"color_chan_{index}_diffuse",
+                                    "Diffuse Function")
+        _draw_settings_enum_toggles(body, bmd,
+                                    f"color_chan_{index}_attenuation",
+                                    "Attenuation")
 
 
 def _draw_light_colors(layout, bmd):
@@ -321,24 +305,34 @@ def _draw_textures_content(layout, mat, owner):
         for slot in sorted(slots):
             owner_index = slots[slot]
             owner_slot = owner.bmd_texture_list[owner_index]
-            row = layout.row()
+            row = layout.row(align=True)
             # An empty slot (a texture the imported shader expects) needs an
             # image from the user, so highlight the texture dropdown itself.
             missing = owner_slot.image is None
             index_cell = row.column()
-            index_cell.ui_units_x = 0.8
+            index_cell.ui_units_x = 1.0
             index_cell.alert = missing
             index_cell.label(text=f"[{slot}]")
-            selector = row.row()
+            selector = row.row(align=True)
             # Menu buttons do not draw the alert background in Blender, so the
             # index keeps the red highlight as the fallback.
             selector.alert = missing
             _material_texture_menu(
                 selector, owner, slot, owner_index, owner_slot.image)
+            type_cell = row.row(align=True)
+            type_cell.ui_units_x = 4.6
+            # Unused textures keep their own generator; the selector must
+            # stay editable for them instead of keying off active stages.
+            type_cell.enabled = bool(bm._slot_texcoords_for(mat, data, slot))
+            type_cell.menu(
+                TEXTURE_SOURCE_MENUS[slot].__name__,
+                text=bm.texture_slot_source_label(mat, slot) or "\u2014",
+                icon=bm.texture_slot_source_icon(mat, slot, owner))
             matrix_index = bm.texture_matrix_index(mat, slot)
             matrix_label = (bm.texture_matrix_short_label(data, matrix_index)
                             if matrix_index is not None else "None")
-            matrix_cell = row.row()
+            matrix_cell = row.row(align=True)
+            matrix_cell.ui_units_x = 4.6
             matrix_cell.menu(f"BMD_MT_texture_matrix_{slot}",
                              text=matrix_label)
             actions = row.row(align=True)
@@ -377,6 +371,23 @@ def _draw_settings_field(layout, data, prop, label):
     split = row.split(factor=0.42)
     _shader_param_label(split, label)
     split.prop(data, prop, text="")
+
+
+def _draw_settings_toggle(layout, data, prop, label):
+    """One boolean Settings field: label on a toggle in the field column."""
+    row = layout.row(align=True)
+    split = row.split(factor=0.42)
+    split.label(text="")
+    split.prop(data, prop, text=label, toggle=True)
+
+
+def _draw_settings_enum_toggles(layout, data, prop, label):
+    """One enum Settings field rendered as a row of toggle buttons."""
+    row = layout.row(align=True)
+    split = row.split(factor=0.42)
+    _shader_param_label(split, label)
+    values = split.row(align=True)
+    values.prop(data, prop, expand=True)
 
 
 def _shader_value_ops(layout, mat, kind, index, clipboard=""):
@@ -495,12 +506,17 @@ def _draw_colors_content(layout, mat, colors=None):
 
     params, data, defaults, clipboard = _shader_param_context(mat)
     mat_colors = [row for row in colors if row[0] == "matColor"]
-    if mat_colors:
+    ambient_colors = [row for row in colors if row[0] == "ambColor"]
+    if mat_colors or ambient_colors:
         color_split = layout.split(factor=0.5)
-        color_columns = (color_split.column(align=True),
-                         color_split.column(align=True))
-        for index, row in enumerate(mat_colors[:2]):
-            _draw_shader_color_row(color_columns[index], mat, params, *row,
+        mat_column = color_split.column(align=True)
+        ambient_column = color_split.column(align=True)
+        for row in mat_colors[:2]:
+            _draw_shader_color_row(mat_column, mat, params, *row,
+                                   clipboard=clipboard, data=data,
+                                   defaults=defaults)
+        for row in ambient_colors[:2]:
+            _draw_shader_color_row(ambient_column, mat, mat.bmd, *row,
                                    clipboard=clipboard, data=data,
                                    defaults=defaults)
 
@@ -518,6 +534,64 @@ def _draw_colors_content(layout, mat, colors=None):
                                    clipboard=clipboard, data=data,
                                    defaults=defaults)
 
+    _draw_swap_tables_content(layout, mat, params=params, data=data,
+                              defaults=defaults)
+
+
+def _draw_swap_tables_content(layout, mat, params=None, data=None,
+                              defaults=None):
+    """Editable MAT3 TEV colour swap tables used by the active stages."""
+    from . import blender_mat as bm
+
+    if params is None or data is None or defaults is None:
+        params, data, defaults, _clipboard = _shader_param_context(mat)
+    header, body = layout.panel("bmd_material_swap_tables",
+                                default_closed=True)
+    header.label(text="Swap Tables")
+    if not body:
+        return
+
+    rows = bm.swap_table_parameters(mat)
+    if not rows:
+        body.label(text="No swap tables in use", icon="INFO")
+    for index, label in rows:
+        table_header, table_body = body.panel(
+            f"bmd_swap_table_{index}", default_closed=True)
+        split = table_header.split(factor=0.62)
+        split.label(text=label)
+        actions = split.row(align=True)
+        actions.alignment = "RIGHT"
+        reset_cell = actions.row(align=True)
+        reset_cell.enabled = not bm.shader_parameter_is_default(
+            mat, "swapTable", index, data=data, defaults=defaults)
+        op = reset_cell.operator("bmd.shader_param_reset", text="",
+                                 icon="LOOP_BACK")
+        op.material_name = mat.name
+        op.kind = "swapTable"
+        op.index = index
+        remove_cell = actions.row(align=True)
+        remove_cell.enabled = index != 0
+        op = remove_cell.operator("bmd.shader_swap_table_remove", text="",
+                                  icon="X")
+        op.material_name = mat.name
+        op.index = index
+
+        if not table_body:
+            continue
+        group = getattr(params, f"swap{index}")
+        for part in ("r", "g", "b", "a"):
+            line = table_body.row(align=True)
+            split = line.split(factor=0.42)
+            _shader_param_label(split, part.upper())
+            values = split.row(align=True)
+            values.prop(group, part, expand=True)
+
+    if len(rows) < 4:
+        add_row = body.row(align=True)
+        op = add_row.operator("bmd.shader_swap_table_add", text="Add Table",
+                              icon="ADD")
+        op.material_name = mat.name
+
 
 def _draw_matrices_content(layout, mat, matrices=None, owner=None):
     """Editable MAT3 texture matrices referenced by texcoord generators."""
@@ -530,30 +604,29 @@ def _draw_matrices_content(layout, mat, matrices=None, owner=None):
 
     params, data, defaults, clipboard = _shader_param_context(mat)
     scene = getattr(bpy.context, "scene", None)
-    add_row = layout.row(align=True)
-    add_op = add_row.operator("bmd.shader_matrix_add", text="Add Matrix",
-                              icon="ADD")
-    add_op.material_name = mat.name
     show_all = bool(getattr(scene, "bmd_matrix_show_all", False))
-    if scene is not None:
-        layout.prop(scene, "bmd_matrix_show_all",
-                    text="Show All Effect Matrix Values")
+
     if not matrices:
         layout.label(text="No texture matrices", icon="INFO")
-        return
+    elif scene is not None:
+        layout.prop(scene, "bmd_matrix_show_all", text="Show All Effect Matrix Values")
     for index, label in matrices:
         item = layout.box()
         group = getattr(params, f"tex{index}")
         header = item.row(align=True)
+        header_split = header.split(factor=0.72)
+        title = header_split.row(align=True)
         image = _matrix_texture_image(mat, owner, index)
         icon_value = _preview_icon(image) if image is not None else 0
         if icon_value:
-            header.label(text="", icon_value=icon_value)
+            title.label(text="", icon_value=icon_value)
         else:
-            header.label(text="", icon="TEXTURE")
-        header.label(text=label)
-        _shader_value_ops(header, mat, "texMtx", index, clipboard)
-        reset_cell = header.row(align=True)
+            title.label(text="", icon="TEXTURE")
+        title.label(text=label)
+        actions = header_split.row(align=True)
+        actions.alignment = "RIGHT"
+        _shader_value_ops(actions, mat, "texMtx", index, clipboard)
+        reset_cell = actions.row(align=True)
         reset_cell.enabled = not bm.shader_parameter_is_default(
             mat, "texMtx", index, data=data, defaults=defaults)
         op = reset_cell.operator("bmd.shader_param_reset", text="",
@@ -561,8 +634,8 @@ def _draw_matrices_content(layout, mat, matrices=None, owner=None):
         op.material_name = mat.name
         op.kind = "texMtx"
         op.index = index
-        remove_cell = header.row(align=True)
-        remove_cell.enabled = not bm.matrix_generator_is_used(mat, index)
+        remove_cell = actions.row(align=True)
+        remove_cell.enabled = True
         remove_op = remove_cell.operator("bmd.shader_matrix_remove", text="",
                                          icon="X")
         remove_op.material_name = mat.name
@@ -571,10 +644,6 @@ def _draw_matrices_content(layout, mat, matrices=None, owner=None):
         tex_header, tex_body = item.panel(
             f"bmd_matrix_texture_{index}", default_closed=True)
         tex_header.label(text="Texture Matrix")
-        tex_source = tex_header.row(align=True)
-        tex_source.menu(
-            MATRIX_SOURCE_MENUS[index].__name__,
-            text=_matrix_source_label(group))
         if tex_body:
             _draw_shader_xy_row(tex_body, group, "location", "Location")
             rotation = tex_body.row(align=True)
@@ -615,6 +684,11 @@ def _draw_matrices_content(layout, mat, matrices=None, owner=None):
                     for row in range(count):
                         values.prop(group, "matrix", index=row * 4 + column,
                                     text=("X", "Y", "Z", "W")[row])
+
+    add_row = layout.row(align=True)
+    add_op = add_row.operator("bmd.shader_matrix_add", text="Add Matrix",
+                              icon="ADD")
+    add_op.material_name = mat.name
 
 
 def _texture_index_cell(row):
@@ -780,307 +854,6 @@ def _track_value_ops(layout, material, track_type, brk_no, payload, btk_no=0):
     op.btk_no = int(btk_no)
 
 
-def _indirect_used_tev(mat):
-    from . import blender_mat as bm
-
-    data = bm.material_data(mat) or {}
-    return sorted(index for index, _stage in bm._used_stages(data))
-
-
-def _indirect_effect_data(mat, owner):
-    from . import blender_mat as bm
-
-    bmd = mat.bmd
-    data = bm.material_data(mat) or {}
-    used = _indirect_used_tev(mat)
-    effects = []
-    for tev in used:
-        if tev >= len(bmd.indirect_tevs):
-            continue
-        item = bmd.indirect_tevs[tev]
-        if not item.enabled:
-            continue
-        matrix = int(item.matrix_id)
-        stage = int(item.indirect_stage)
-        effects.append((tev, item, stage, matrix))
-    return data, used, effects
-
-
-def _draw_indirect_effect(layout, mat, owner, data, tev, item, stage, matrix,
-                          defaults=None):
-    from . import blender_mat as bm
-
-    bmd = mat.bmd
-    enabled = bool(item.enabled)
-    header, body = layout.panel(
-        f"bmd_indirect_effect_{tev}", default_closed=True)
-    if enabled:
-        header.label(
-            text=(f"TEV {tev + 1} \u00b7 Stage {stage + 1}"
-                  f" \u00b7 Matrix {matrix}"))
-    else:
-        header.label(text=f"TEV {tev + 1} \u00b7 Off")
-    reset_cell = header.row(align=True)
-    reset_cell.enabled = not bm.indirect_effect_is_default(
-        mat, tev, defaults)
-    op = reset_cell.operator("bmd.indirect_effect_reset", text="",
-                             icon="LOOP_BACK")
-    op.material_name = mat.name
-    op.tev_stage = int(tev)
-    if enabled:
-        op = header.operator("bmd.indirect_remove", text="", icon="X")
-        op.material_name = mat.name
-        op.tev_stage = int(tev)
-    if not body:
-        return
-    stage_label = next(
-        (label for identifier, label, _description
-         in bm.indirect_stage_items(mat) if identifier == str(stage)),
-        f"Stage {stage + 1}")
-    stage_row = body.row(align=True)
-    stage_split = stage_row.split(factor=0.42)
-    _shader_param_label(stage_split, "Indirect Stage")
-    stage_split.menu(f"BMD_MT_indirect_stage_{tev}", text=stage_label)
-    _draw_settings_field(body, item, "format", "Format")
-    _draw_settings_field(body, item, "bias", "Bias")
-    matrix_row = body.row(align=True)
-    matrix_split = matrix_row.split(factor=0.42)
-    _shader_param_label(matrix_split, "Matrix")
-    if enabled:
-        matrix_label = next(
-            (label for identifier, label, _description
-             in bm.indirect_matrix_choice_items(mat)
-             if identifier == str(matrix)),
-            f"Matrix {matrix}")
-        matrix_split.menu(f"BMD_MT_indirect_matrix_{tev}", text=matrix_label)
-    else:
-        matrix_split.label(text="None")
-    _draw_settings_field(body, item, "wrap_s", "Wrap S")
-    _draw_settings_field(body, item, "wrap_t", "Wrap T")
-    _draw_settings_field(body, item, "add_prev", "Add Previous")
-    _draw_settings_field(body, item, "utc_lod", "UTC LOD")
-    _draw_settings_field(body, item, "alpha_sel", "Alpha Source")
-
-
-def _draw_indirect_stage(layout, mat, owner, data, slot, tev_list,
-                         defaults=None):
-    from . import blender_mat as bm
-
-    stage = mat.bmd.indirect_stages[slot]
-    tex_map = int(stage.tex_map)
-    tex_coord = int(stage.tex_coord)
-    image = None
-    tex_name = ""
-    if 0 <= tex_map < 8:
-        texture_index, image = _btp_slot_texture(mat, owner, tex_map)
-        if texture_index is not None:
-            tex_name = _btp_texture_name(owner, texture_index)
-        if not tex_name:
-            tex_name = f"Slot {tex_map}"
-    coord_label = ("" if tex_coord >= 8
-                   else bm.indirect_texcoord_label(data, tex_coord))
-    summary = " · ".join(part for part in
-                         (f"Stage {slot + 1}", tex_name, coord_label) if part)
-    header, body = layout.panel(
-        f"bmd_indirect_stage_used_{slot}", default_closed=True)
-    split = header.split(factor=INDIRECT_HEADER_FIRST_COLUMN)
-    split.label(text=summary)
-    right = split.row(align=True)
-    if tev_list:
-        right.label(text="Used by TEV "
-                    + ", ".join(str(index + 1) for index in tev_list))
-    else:
-        right.label(text="Unused")
-    reset_cell = right.row(align=True)
-    reset_cell.enabled = not bm.indirect_stage_is_default(
-        mat, slot, defaults)
-    op = reset_cell.operator("bmd.indirect_stage_reset", text="",
-                             icon="LOOP_BACK")
-    op.material_name = mat.name
-    op.stage_slot = int(slot)
-    if not body:
-        return
-    row = body.row(align=True)
-    split = row.split(factor=0.42)
-    _shader_param_label(split, "Texture")
-    cell = split.row(align=True)
-    label = (_btp_slot_label(mat, owner, tex_map)
-             if 0 <= tex_map < 8 else "None")
-    _btp_menu(cell, f"BMD_MT_indirect_texture_{slot}", label, image)
-    row = body.row(align=True)
-    split = row.split(factor=0.42)
-    _shader_param_label(split, "Tex Coord")
-    texcoord_choice_label = next(
-        (label for identifier, label, _description
-         in bm.indirect_texcoord_items(mat)
-         if identifier == str(tex_coord)), None)
-    if texcoord_choice_label is None:
-        # A matrix can be referenced by several generators while the menu
-        # lists it once; still name the matrix this stage really uses.
-        info = bm._texgen_info(data, tex_coord)
-        matrix_index = info.get("matrix_index")
-        if matrix_index is None:
-            texcoord_choice_label = "None"
-        else:
-            matrix_index = int(matrix_index)
-            if info.get("matrix_post"):
-                matrix_index += bc.BTK_NORMAL_MATRIX_COUNT
-            texcoord_choice_label = bm.texture_matrix_label(
-                data, matrix_index)
-    split.row(align=True).menu(
-        f"BMD_MT_indirect_texcoord_{slot}", text=texcoord_choice_label)
-    _draw_settings_field(body, stage, "scale_s", "Scale S")
-    _draw_settings_field(body, stage, "scale_t", "Scale T")
-
-
-def _draw_indirect_matrix(layout, mat, matrix, tev_list, defaults=None):
-    from . import blender_mat as bm
-
-    item = mat.bmd.indirect_matrices[matrix - 1]
-    preset_names = {identifier: name for identifier, name, _description
-                    in bc.INDIRECT_MATRIX_PRESET_ITEMS}
-    scale_names = {identifier: name for identifier, name, _description
-                   in bc.INDIRECT_MATRIX_SCALE_ITEMS}
-    preset_name = preset_names.get(str(item.matrix_preset), "Custom")
-    scale_name = scale_names.get(str(item.exponent),
-                                 f"{item.matrix_scale}x")
-    header, body = layout.panel(
-        f"bmd_indirect_matrix_used_{matrix}", default_closed=True)
-    split = header.split(factor=INDIRECT_HEADER_FIRST_COLUMN)
-    split.label(text=f"Matrix {matrix} · {preset_name} · {scale_name}")
-    right = split.row(align=True)
-    if tev_list:
-        right.label(text="Used by TEV "
-                    + ", ".join(str(index + 1) for index in tev_list))
-    else:
-        right.label(text="Unused")
-    reset_cell = right.row(align=True)
-    reset_cell.enabled = not bm.indirect_matrix_is_default(
-        mat, matrix, defaults)
-    op = reset_cell.operator("bmd.indirect_matrix_reset", text="",
-                             icon="LOOP_BACK")
-    op.material_name = mat.name
-    op.matrix_index = int(matrix)
-    if body:
-        _draw_settings_field(body, item, "matrix_preset", "Preset")
-        _draw_settings_field(body, item, "matrix_scale", "Scale")
-        header = body.row(align=True)
-        split = header.split(factor=0.42)
-        split.label(text="")
-        values = split.row(align=True)
-        for text in ("S in", "T in", "Offset"):
-            values.label(text=text)
-        for row_index, row_label in enumerate(("S out", "T out")):
-            row = body.row(align=True)
-            split = row.split(factor=0.42)
-            label = split.row(align=True)
-            label.alignment = "RIGHT"
-            label.label(text=row_label)
-            values = split.row(align=True)
-            for column in range(3):
-                values.prop(item, "matrix",
-                            index=row_index * 3 + column, text="")
-
-
-INDIRECT_HEADER_FIRST_COLUMN = 0.68
-
-
-def _draw_indirect_content(layout, mat, owner=None):
-    """Effect-oriented editor for MAT3 indirect texturing."""
-    from . import blender_mat as bm
-
-    bmd = mat.bmd
-    if (not len(bmd.indirect_stages) or not len(bmd.indirect_matrices)
-            or not len(bmd.indirect_tevs)):
-        bm.sync_indirect_properties(mat)
-    defaults = bm.indirect_default_info(mat)
-
-    scene = getattr(bpy.context, "scene", None)
-    show_all_effects = bool(getattr(
-        scene, "bmd_indirect_show_all_effects", False))
-    show_all_stages = bool(getattr(
-        scene, "bmd_indirect_show_all_stages", False))
-    show_all_matrices = bool(getattr(
-        scene, "bmd_indirect_show_all_matrices", False))
-
-    data, used_tev, effects = _indirect_effect_data(mat, owner)
-    enabled_tev = {tev for tev, _item, _stage, _matrix in effects}
-    unused = [index for index in used_tev if index not in enabled_tev]
-
-    effects_box = layout.box()
-    header = effects_box.row(align=True)
-    split = header.split(factor=INDIRECT_HEADER_FIRST_COLUMN)
-    split.label(text="Indirect Effects", icon="SHADERFX")
-    right = split.row(align=True)
-    if scene is not None:
-        right.prop(scene, "bmd_indirect_show_all_effects",
-                   text="Show all Effects")
-
-    shown = set()
-    if show_all_effects:
-        # The raw MAT3 block always has 16 TEV mapping entries; show them all
-        # when the section is expanded, including stages the material does
-        # not use.
-        entries = [(tev, bmd.indirect_tevs[tev])
-                   for tev in range(len(bmd.indirect_tevs))]
-    else:
-        entries = [(tev, item) for tev, item, _stage, _matrix in effects]
-    for tev, item in entries:
-        _draw_indirect_effect(
-            effects_box, mat, owner, data, tev, item,
-            int(item.indirect_stage), int(item.matrix_id),
-            defaults=defaults)
-        shown.add(tev)
-    if not shown:
-        effects_box.label(text="No indirect texturing", icon="INFO")
-    if used_tev:
-        add_row = effects_box.row()
-        add_row.enabled = bool(unused)
-        add_row.menu("BMD_MT_indirect_add", text="Add Effect", icon="ADD")
-    elif not shown:
-        effects_box.label(text="This material has no used TEV stages")
-
-    stage_users = {}
-    matrix_users = {}
-    for tev, _item, stage, matrix in effects:
-        stage_users.setdefault(stage, []).append(tev)
-        matrix_users.setdefault(matrix, []).append(tev)
-
-    stages_box = layout.box()
-    header = stages_box.row(align=True)
-    split = header.split(factor=INDIRECT_HEADER_FIRST_COLUMN)
-    split.label(text="Indirect Stages", icon="NODE_TEXTURE")
-    right = split.row(align=True)
-    if scene is not None:
-        right.prop(scene, "bmd_indirect_show_all_stages",
-                   text="Show all Stages")
-    indices = list(range(4)) if show_all_stages else sorted(stage_users)
-    if indices:
-        for stage in indices:
-            _draw_indirect_stage(
-                stages_box, mat, owner, data, stage,
-                stage_users.get(stage, []), defaults=defaults)
-    else:
-        stages_box.label(text="No indirect stages in use", icon="INFO")
-
-    matrices_box = layout.box()
-    header = matrices_box.row(align=True)
-    split = header.split(factor=INDIRECT_HEADER_FIRST_COLUMN)
-    split.label(text="Indirect Matrices", icon="VIEW_ORTHO")
-    right = split.row(align=True)
-    if scene is not None:
-        right.prop(scene, "bmd_indirect_show_all_matrices",
-                   text="Show all Matrices")
-    indices = list(range(1, 4)) if show_all_matrices else sorted(matrix_users)
-    if indices:
-        for matrix in indices:
-            _draw_indirect_matrix(
-                matrices_box, mat, matrix, matrix_users.get(matrix, []),
-                defaults=defaults)
-    else:
-        matrices_box.label(text="No indirect matrices in use", icon="INFO")
-
-
 def _draw_animation_content(layout, mat, owner):
     from . import anim_registry as anim
     from . import blender_mat as bm
@@ -1088,10 +861,10 @@ def _draw_animation_content(layout, mat, owner):
     # The tab content already lives in the shared tab group; no extra box.
     box = layout
     tracks = mat.bmd.tracks
-    
+
     if not tracks:
         box.label(text="No animation tracks", icon="INFO")
-    
+
     try:
         clipboard = bpy.context.window_manager.clipboard
     except Exception:
@@ -1196,7 +969,7 @@ def _draw_animation_content(layout, mat, owner):
             _track_key_op(row, mat, "BRK", brk_no=int(track.brk_no))
         elif track.type == "BTK":
             _track_key_op(row, mat, "BTK", btk_no=int(track.btk_no))
-    
+
     box.menu("BMD_MT_btp_add_track", text="Add Track", icon="ADD")
 
 
@@ -1254,15 +1027,54 @@ class IMAGE_PT_bmd(Panel):
             self.layout.label(text=f"External: {os.path.basename(external_path)}")
 
 
-def menu_node_import_bti(self, context):
+def _node_context_material(context):
     space = getattr(context, "space_data", None)
+    tree = getattr(space, "node_tree", None) if space is not None else None
+    tree_type = str(getattr(space, "tree_type", "") or "")
+    if tree is not None and getattr(tree, "bl_idname", "") == "BMDTevTree":
+        owner = str(tree.get("bmd_material", "") or "")
+        return bpy.data.materials.get(owner) if owner else None
+    if tree_type == "ShaderNodeTree" or (
+            tree is not None and getattr(tree, "bl_idname", "") == "ShaderNodeTree"):
+        material = getattr(context, "material", None)
+        if material is not None:
+            return material
+        if tree is not None:
+            for item in bpy.data.materials:
+                if getattr(item, "node_tree", None) == tree:
+                    return item
+        obj = getattr(context, "object", None)
+        return getattr(obj, "active_material", None) if obj is not None else None
+    if tree_type == "BMDTevTree":
+        material = getattr(context, "material", None)
+        if material is not None:
+            return material
+        obj = getattr(context, "object", None)
+        return getattr(obj, "active_material", None) if obj is not None else None
+    return None
 
-    if (space is None or getattr(space, "type", None) != "NODE_EDITOR"
-            or getattr(space, "tree_type", None) != "ShaderNodeTree"):
+
+def menu_node_material_rebuild(self, context):
+    space = getattr(context, "space_data", None)
+    if (space is None
+            or getattr(space, "type", None) != "NODE_EDITOR"):
         return
-
-    self.layout.operator("import_image.bti_node",
-                         text="Import J3D Texture (.bti)", icon="IMPORT")
+    material = _node_context_material(context)
+    if material is None:
+        return
+    try:
+        from . import blender_mat as bm
+        if getattr(material, "bmd", None) is None:
+            return
+        if bm.material_data(material) is None:
+            return
+    except Exception:
+        return
+    self.layout.separator()
+    op = self.layout.operator(
+        "bmd.material_rebuild", text="Rebuild Material",
+        icon="FILE_REFRESH")
+    op.material_name = material.name
 
 
 def _draw_format_box(layout, title, items):
@@ -1544,8 +1356,8 @@ class BMD_OT_attach_armature_pick_bone(Operator):
             text = warning
         elif bone:
             text = (f"Attach {label} to {self._target.name} / "
-                    f"{bone}  |  Click to attach (Alt: keep transform)"
-                    "  |  Enter to attach  |  Esc to cancel")
+                    f"{bone}  |  Click a bone to attach armature to it"
+                    "  |  Hold Alt to keep current transform  |  Esc to cancel")
         else:
             text = (f"Attach {label}: click a bone in "
                     f"{self._target.name}  |  Esc to cancel")
@@ -1747,6 +1559,8 @@ class BMD_PT_utility(Panel):
 
         column.separator()
 
+        column.operator(BMD_OT_rebuild_all_materials.bl_idname,
+                        text="Rebuild All Materials", icon="FILE_REFRESH")
         column.operator(BMD_OT_set_30_fps.bl_idname, text="Set 30 FPS",
                         icon="TIME")
 
@@ -1954,10 +1768,6 @@ def _texture_owner(context):
     return _selected_model(context)
 
 
-def _format_owner(context):
-    return _selected_model(context)
-
-
 def _active_material(context):
     mat = getattr(context, "material", None)
     if mat is not None:
@@ -2012,19 +1822,34 @@ def _set_material_texture(mat, slot, image, texture_index, owner=None):
     # later when the slot is actually used by a TEV stage or indirect map.
     create = node is not None
     if not create and not blender_mat.has_tev_graph(mat):
-        # A simple preview shows one visible texture.  Only create a node
-        # while there is no connected texture yet, so extra slots stay data.
+        # A preview without TEV stages shows one visible texture.  Only
+        # create a node while there is no connected texture yet, so extra
+        # slots stay data.
         create = tree is not None and not any(
             other.type == "TEX_IMAGE"
             and any(output.links for output in other.outputs)
             for other in tree.nodes)
     if create:
         node = blender_mat.ensure_texture_node(
-            mat, slot, image, attach_uv=True, link_base=True)
+            mat, slot, image,
+            attach_uv=not blender_mat.has_tev_graph(mat),
+            link_base=True)
         if image is None and node is not None:
             # Selecting an empty BMD texture slot must clear the old image.
             node.image = None
             blender_mat.refresh_texture_wrap(node, mat)
+        if tree is not None:
+            # A TEV texture driven by an Indirect/texgen chain must not gain
+            # a detached UV Map node when its image is replaced.
+            for item in list(tree.nodes):
+                if item.type != "UVMAP":
+                    continue
+                if any(output.links for output in item.outputs):
+                    continue
+                try:
+                    tree.nodes.remove(item)
+                except Exception:
+                    pass
     key = bc.texture_key(image) if image is not None else ""
 
     if owner is not None and 0 <= texture_index < len(owner.bmd_texture_list):
@@ -2035,6 +1860,11 @@ def _set_material_texture(mat, slot, image, texture_index, owner=None):
     slots = bc.material_texture_slots(mat, owner)
     slots[slot] = texture_index
     bc.set_material_texture_slots(mat, slots)
+    try:
+        from . import tev_graph as tev
+        tev.sync_material(mat)
+    except Exception:
+        pass
 
 
 def _first_free_slot(mat, owner=None):
@@ -2122,12 +1952,16 @@ class BMD_OT_material_remove_texture(Operator):
     bl_options = {"UNDO"}
 
     slot: IntProperty(name="Slot", default=0, min=0, max=7)
+    material_name: StringProperty(name="Material", default="")
+    owner_name: StringProperty(name="Owner", default="")
 
     def execute(self, context):
-        mat = _active_material(context)
+        mat = (bpy.data.materials.get(self.material_name)
+               if self.material_name else _active_material(context))
         if mat is None:
             return {"CANCELLED"}
-        owner = _texture_owner(context)
+        owner = (bpy.data.objects.get(self.owner_name)
+                 if self.owner_name else _texture_owner(context))
         tree = mat.node_tree
         if tree is not None:
             for name in (f"bmd_tex{self.slot}", f"bmd_uv_tex{self.slot}",
@@ -2149,7 +1983,7 @@ class BMD_OT_material_remove_texture(Operator):
 class BMD_OT_texture_focus(Operator):
     bl_idname = "bmd.texture_focus"
     bl_label = "Texture Settings"
-    bl_description = "Show this texture's settings"
+    bl_description = "Open texture and sampling settings"
     bl_options = set()
 
     owner_name: StringProperty(name="Owner", default="")
@@ -2579,11 +2413,7 @@ def menu_export(self, context):
     self.layout.operator("bmd_shape_keys.export_files", text="J3D Shape Keys (.bls)")
 
 
-CREATE_MODE_ITEMS = tuple(item for item in bc.RENDER_ITEMS
-                           if item[0] in ("OPAQUE", "CUTOUT", "TRANSLUCENT"))
-
-
-def _run_material_create(operator, context, mode):
+def _run_material_create(operator, context):
     from . import blender_mat
     material = (bpy.data.materials.get(operator.material_name)
                 if operator.material_name else context.material)
@@ -2592,27 +2422,89 @@ def _run_material_create(operator, context, mode):
     if material is None or owner is None:
         operator.report({"ERROR"}, "Select a BMD model first")
         return {"CANCELLED"}
-    blender_mat.create_material(material, owner, mode)
+    if not blender_mat.create_material(material, owner):
+        operator.report({"ERROR"}, "Could not create the BMD material")
+        return {"CANCELLED"}
     return {"FINISHED"}
+
+
+def _rebuild_material_command(material):
+    """Run the Rebuild Material steps for one material."""
+    from . import blender_mat as bm
+    from . import tev_graph
+
+    # Rebuild Material resets all Stage/branch Mute states first so the
+    # preview and the regenerated TEV graph start fully active.
+    tev_graph.reset_stage_mute(material)
+    if not bm.refresh_material_preview(material):
+        return False
+    # The editable TEV graph is generated from the same MAT3 data, so a
+    # full material rebuild also refreshes it (and creates it when absent).
+    tev_graph.rebuild_material_graphs(material)
+    return True
+
+
+def _scene_materials(context):
+    """Unique materials assigned to objects in the current scene."""
+    scene = getattr(context, "scene", None)
+    if scene is None:
+        return []
+    ordered = []
+    seen = set()
+    for obj in scene.objects:
+        for slot in getattr(obj, "material_slots", ()):
+            material = getattr(slot, "material", None)
+            if material is None or material.name in seen:
+                continue
+            seen.add(material.name)
+            ordered.append(material)
+    return ordered
 
 
 class BMD_OT_material_rebuild(Operator):
     bl_idname = "bmd.material_rebuild"
     bl_label = "Rebuild Material"
-    bl_description = ("Rebuild the generated BMD preview nodes from the "
-                      "active shader data")
+    bl_description = ("Rebuild the generated BMD preview nodes and the "
+                      "editable TEV graph from the active shader data")
     bl_options = {"REGISTER", "UNDO"}
 
     material_name: StringProperty(options={"HIDDEN"})
 
     def execute(self, context):
-        from . import blender_mat as bm
-
         material = (bpy.data.materials.get(self.material_name)
                     if self.material_name else context.material)
-        if material is None or not bm.refresh_material_preview(material):
+        if material is None or not _rebuild_material_command(material):
             self.report({"WARNING"}, "Could not rebuild this material")
             return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class BMD_OT_rebuild_all_materials(Operator):
+    bl_idname = "bmd.rebuild_all_materials"
+    bl_label = "Rebuild All Materials"
+    bl_description = ("Rebuild all Materials and TEV graphs used in the scene")
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return any(bc.is_bmd_material(material)
+                   for material in _scene_materials(context))
+
+    def execute(self, context):
+        materials = [material for material in _scene_materials(context)
+                     if bc.is_bmd_material(material)]
+        if not materials:
+            self.report({"WARNING"}, "No BMD materials in the scene")
+            return {"CANCELLED"}
+        failed = []
+        for material in materials:
+            if not _rebuild_material_command(material):
+                failed.append(material.name)
+        if failed:
+            self.report({"WARNING"},
+                        "Could not rebuild: " + ", ".join(failed))
+            return {"CANCELLED"} if len(failed) == len(materials) else {
+                "FINISHED"}
         return {"FINISHED"}
 
 
@@ -2656,20 +2548,21 @@ class BMD_MT_material_preset(Menu):
 class BMD_OT_material_create(Operator):
     bl_idname = "bmd.material_create"
     bl_label = "Create BMD Material"
-    bl_description = ("Create the BMD preview nodes for this material using "
-                      "the selected render mode")
+    bl_description = ("Create a standard cutout BMD material with one "
+                      "TEV Stage")
     # The operator edits the node tree and material properties; its own undo
     # step keeps Ctrl+Z from reverting the texture that was just added (which
     # would free the image while the material preview is still rendering it).
     bl_options = {"REGISTER", "UNDO"}
 
-    mode: EnumProperty(name="Render Mode", items=CREATE_MODE_ITEMS,
-                       default="OPAQUE")
+    # Kept as a hidden compatibility argument; creation is always standard
+    # cutout now.
+    mode: StringProperty(default="CUTOUT", options={"HIDDEN"})
     material_name: StringProperty(options={"HIDDEN"})
     owner_name: StringProperty(options={"HIDDEN"})
 
     def execute(self, context):
-        return _run_material_create(self, context, self.mode)
+        return _run_material_create(self, context)
 
 
 def _shader_read_entries(path):
@@ -2858,8 +2751,7 @@ class BMD_OT_material_shader_export(Operator, ExportHelper):
     def invoke(self, context, event):
         material = (bpy.data.materials.get(self.material_name)
                     if self.material_name else context.material)
-        if material is None or not (material.get("bmd_material")
-                                    or material.get("bmd_shader_active")):
+        if not bc.is_bmd_material(material):
             self.report({"ERROR"}, "Nothing to export: no imported shader")
             return {"CANCELLED"}
         self.material_name = material.name
@@ -2875,8 +2767,7 @@ class BMD_OT_material_shader_export(Operator, ExportHelper):
     def execute(self, context):
         material = (bpy.data.materials.get(self.material_name)
                     if self.material_name else context.material)
-        if material is None or not (material.get("bmd_material")
-                                    or material.get("bmd_shader_active")):
+        if not bc.is_bmd_material(material):
             self.report({"ERROR"}, "Nothing to export: no imported shader")
             return {"CANCELLED"}
         owner = (bpy.data.objects.get(self.owner_name)
@@ -2913,7 +2804,7 @@ class BMD_OT_shader_param_reset(Operator):
         if material is None:
             return {"CANCELLED"}
         if (self.kind in {"blend", "alpha_compare", "depth", "culling",
-                          "dither", "color_channels", "ambient",
+                          "dither", "misc", "color_channels", "ambient",
                           "light_colors"}
                 and bm.shader_group_is_default(material, self.kind)):
             return {"CANCELLED"}
@@ -2925,7 +2816,7 @@ class BMD_OT_shader_param_reset(Operator):
 class BMD_OT_shader_matrix_add(Operator):
     bl_idname = "bmd.shader_matrix_add"
     bl_label = "Add Matrix"
-    bl_description = "Add a texcoord generator for texture matrix"
+    bl_description = "Add a new texture matrix"
     bl_options = {"REGISTER", "UNDO"}
 
     material_name: StringProperty(options={"HIDDEN"})
@@ -2937,18 +2828,17 @@ class BMD_OT_shader_matrix_add(Operator):
                     if self.material_name else getattr(context, "material", None))
         if material is None or not hasattr(material, "bmd"):
             return {"CANCELLED"}
-        index = bm.add_matrix_generator(material)
+        index = bm.add_texture_matrix(material)
         if index < 0:
-            self.report({"WARNING"}, "No free texcoord/matrix slot")
+            self.report({"WARNING"}, "No free matrix slot")
             return {"CANCELLED"}
-        self.report({"INFO"}, f"Added Texture Matrix {index}")
         return {"FINISHED"}
 
 
 class BMD_OT_shader_matrix_remove(Operator):
     bl_idname = "bmd.shader_matrix_remove"
     bl_label = "Remove Matrix"
-    bl_description = "Remove this matrix's texcoord generator"
+    bl_description = "Remove this texture matrix"
     bl_options = {"REGISTER", "UNDO"}
 
     material_name: StringProperty(options={"HIDDEN"})
@@ -2961,12 +2851,81 @@ class BMD_OT_shader_matrix_remove(Operator):
                     if self.material_name else getattr(context, "material", None))
         if material is None or not hasattr(material, "bmd"):
             return {"CANCELLED"}
-        if bm.matrix_generator_is_used(material, int(self.matrix_index)):
-            self.report({"WARNING"},
-                        "Matrix is used by a TEV stage and cannot be removed")
-            return {"CANCELLED"}
         if not bm.remove_matrix_generator(material, int(self.matrix_index)):
-            self.report({"WARNING"}, "Matrix has no texcoord generator")
+            self.report({"WARNING"}, "Matrix could not be removed")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class BMD_OT_shader_swap_table_add(Operator):
+    bl_idname = "bmd.shader_swap_table_add"
+    bl_label = "Add Swap Table"
+    bl_description = "Create a TEV color swap table"
+    bl_options = {"REGISTER", "UNDO"}
+
+    material_name: StringProperty(options={"HIDDEN"})
+
+    def execute(self, context):
+        from . import blender_mat as bm
+
+        material = (bpy.data.materials.get(self.material_name)
+                    if self.material_name else getattr(context, "material", None))
+        if material is None or not hasattr(material, "bmd"):
+            return {"CANCELLED"}
+        index = bm.add_swap_table(material)
+        if index < 0:
+            self.report({"WARNING"}, "All 4 swap tables already exist")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class BMD_OT_shader_swap_table_remove(Operator):
+    bl_idname = "bmd.shader_swap_table_remove"
+    bl_label = "Remove"
+    bl_description = "Remove this TEV color swap table from the list"
+    bl_options = {"REGISTER", "UNDO"}
+
+    material_name: StringProperty(options={"HIDDEN"})
+    index: IntProperty(default=0, min=0, max=3)
+
+    def execute(self, context):
+        from . import blender_mat as bm
+
+        material = (bpy.data.materials.get(self.material_name)
+                    if self.material_name else getattr(context, "material", None))
+        if material is None or not hasattr(material, "bmd"):
+            return {"CANCELLED"}
+        if int(self.index) == 0:
+            self.report({"WARNING"}, "Swap Table 0 cannot be removed")
+            return {"CANCELLED"}
+        if not bm.remove_swap_table(material, int(self.index)):
+            self.report({"WARNING"}, "Swap table could not be removed")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class BMD_OT_texture_set_source(Operator):
+    bl_idname = "bmd.texture_set_source"
+    bl_label = "Set Texture Type"
+    bl_description = "Choose the texcoord source of this texture"
+    bl_options = {"REGISTER", "UNDO"}
+
+    material_name: StringProperty(options={"HIDDEN"})
+    slot: IntProperty(default=0, min=0, max=7)
+    source_kind: StringProperty(default="UV")
+    uv_channel: IntProperty(default=0, min=0, max=7)
+
+    def execute(self, context):
+        from . import blender_mat as bm
+
+        material = (bpy.data.materials.get(self.material_name)
+                    if self.material_name else getattr(context, "material", None))
+        if material is None or not hasattr(material, "bmd"):
+            return {"CANCELLED"}
+        if not bm.set_texture_slot_source(
+                material, int(self.slot), str(self.source_kind),
+                int(self.uv_channel)):
+            self.report({"WARNING"}, "Texture has no texcoord generator")
             return {"CANCELLED"}
         return {"FINISHED"}
 
@@ -2974,7 +2933,7 @@ class BMD_OT_shader_matrix_remove(Operator):
 class BMD_OT_texture_set_matrix(Operator):
     bl_idname = "bmd.texture_set_matrix"
     bl_label = "Set Texture Matrix"
-    bl_description = "Choose the texture matrix this texture samples with"
+    bl_description = "Choose the matrix this texture samples with"
     bl_options = {"REGISTER", "UNDO"}
 
     material_name: StringProperty(options={"HIDDEN"})
@@ -2996,10 +2955,37 @@ class BMD_OT_texture_set_matrix(Operator):
         return {"FINISHED"}
 
 
+class BMD_OT_texture_new_matrix(Operator):
+    bl_idname = "bmd.texture_new_matrix"
+    bl_label = "Add Matrix"
+    bl_description = "Create a new texture matrix and assign it to this texture"
+    bl_options = {"REGISTER", "UNDO"}
+
+    material_name: StringProperty(options={"HIDDEN"})
+    slot: IntProperty(default=0, min=0, max=7)
+
+    def execute(self, context):
+        from . import blender_mat as bm
+
+        material = (bpy.data.materials.get(self.material_name)
+                    if self.material_name else getattr(context, "material", None))
+        if material is None or not hasattr(material, "bmd"):
+            return {"CANCELLED"}
+        index = bm.add_texture_matrix(material)
+        if index < 0:
+            self.report({"WARNING"}, "No free matrix slot")
+            return {"CANCELLED"}
+        if not bm.set_texture_matrix(material, int(self.slot), index):
+            self.report({"WARNING"},
+                        "Texture is not sampled by a TEV stage")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
 class BMD_OT_shader_value_copy(Operator):
     bl_idname = "bmd.shader_value_copy"
-    bl_label = "Copy Shader Value"
-    bl_description = "Copy this shader color or texture matrix to the clipboard"
+    bl_label = "Copy"
+    bl_description = "Copy this value to the clipboard"
     bl_options = {"REGISTER"}
 
     material_name: StringProperty(options={"HIDDEN"})
@@ -3019,383 +3005,6 @@ class BMD_OT_shader_value_copy(Operator):
         except Exception as exc:
             self.report({"WARNING"}, f"Clipboard is unavailable: {exc}")
             return {"CANCELLED"}
-        return {"FINISHED"}
-
-
-class BMD_MT_indirect_add(Menu):
-    bl_idname = "BMD_MT_indirect_add"
-    bl_label = "Add Indirect Effect"
-
-    def draw(self, context):
-        layout = self.layout
-        material = _active_material(context)
-        if material is None or not hasattr(material, "bmd"):
-            layout.label(text="No active material")
-            return
-        used = _indirect_used_tev(material)
-        if not used:
-            layout.label(text="No used TEV stages")
-            return
-        for tev in used:
-            item = material.bmd.indirect_tevs[tev]
-            row = layout.row()
-            row.enabled = not item.enabled
-            op = row.operator("bmd.indirect_add",
-                              text=f"TEV Stage {tev + 1}")
-            op.material_name = material.name
-            op.tev_stage = int(tev)
-
-
-class BMD_OT_indirect_set_texture(Operator):
-    bl_idname = "bmd.indirect_set_texture"
-    bl_label = "Set Indirect Texture"
-    bl_description = "Use one of the material's textures for this stage"
-    bl_options = {"REGISTER", "UNDO"}
-
-    material_name: StringProperty(options={"HIDDEN"})
-    stage_slot: IntProperty(default=0, min=0, max=3)
-    tex_map: IntProperty(default=0, min=0, max=255)
-
-    def execute(self, context):
-        from . import blender_mat as bm
-
-        material = (bpy.data.materials.get(self.material_name)
-                    if self.material_name else _active_material(context))
-        if material is None or not hasattr(material, "bmd"):
-            return {"CANCELLED"}
-        bmd = bm._ensure_indirect_collections(material)
-        if bmd is None or not (0 <= self.stage_slot < len(bmd.indirect_stages)):
-            return {"CANCELLED"}
-        stage = bmd.indirect_stages[self.stage_slot]
-        bm.begin_sync()
-        try:
-            stage.tex_map = str(max(0, min(255, int(self.tex_map))))
-        finally:
-            bm.end_sync()
-        if not bm.write_indirect_props(material):
-            return {"CANCELLED"}
-        bm.update_indirect_preview(material)
-        return {"FINISHED"}
-
-
-class BMD_OT_indirect_set_stage(Operator):
-    bl_idname = "bmd.indirect_set_stage"
-    bl_label = "Set Indirect Stage"
-    bl_description = ("Use this indirect stage slot for the selected TEV "
-                      "effect")
-    bl_options = {"REGISTER", "UNDO"}
-
-    material_name: StringProperty(options={"HIDDEN"})
-    tev_stage: IntProperty(default=0, min=0, max=15)
-    stage_slot: IntProperty(default=0, min=0, max=3)
-
-    def execute(self, context):
-        from . import blender_mat as bm
-
-        material = (bpy.data.materials.get(self.material_name)
-                    if self.material_name else _active_material(context))
-        if material is None or not hasattr(material, "bmd"):
-            return {"CANCELLED"}
-        bmd = bm._ensure_indirect_collections(material)
-        if bmd is None or not (0 <= self.tev_stage < len(bmd.indirect_tevs)):
-            return {"CANCELLED"}
-        item = bmd.indirect_tevs[self.tev_stage]
-        bm.begin_sync()
-        try:
-            bmd.indirect_use = True
-            item.indirect_stage = str(int(self.stage_slot))
-            bmd.indirect_stage_count = max(
-                1, int(bmd.indirect_stage_count), int(self.stage_slot) + 1)
-        finally:
-            bm.end_sync()
-        if not bm.write_indirect_props(material):
-            return {"CANCELLED"}
-        bm.update_indirect_preview(material)
-        return {"FINISHED"}
-
-
-class BMD_OT_indirect_set_texcoord(Operator):
-    bl_idname = "bmd.indirect_set_texcoord"
-    bl_label = "Set Indirect Tex Coord"
-    bl_description = ("Choose the texcoord generator used to sample the "
-                      "indirect texture")
-    bl_options = {"REGISTER", "UNDO"}
-
-    material_name: StringProperty(options={"HIDDEN"})
-    stage_slot: IntProperty(default=0, min=0, max=3)
-    tex_coord: IntProperty(default=0, min=0, max=255)
-
-    def execute(self, context):
-        from . import blender_mat as bm
-
-        material = (bpy.data.materials.get(self.material_name)
-                    if self.material_name else _active_material(context))
-        if material is None or not hasattr(material, "bmd"):
-            return {"CANCELLED"}
-        bmd = bm._ensure_indirect_collections(material)
-        if bmd is None or not (0 <= self.stage_slot < len(bmd.indirect_stages)):
-            return {"CANCELLED"}
-        stage = bmd.indirect_stages[self.stage_slot]
-        bm.begin_sync()
-        try:
-            stage.tex_coord = str(max(0, min(255, int(self.tex_coord))))
-        finally:
-            bm.end_sync()
-        if not bm.write_indirect_props(material):
-            return {"CANCELLED"}
-        bm.update_indirect_preview(material)
-        return {"FINISHED"}
-
-
-class BMD_OT_indirect_set_matrix_choice(Operator):
-    bl_idname = "bmd.indirect_set_matrix_choice"
-    bl_label = "Set Indirect Matrix"
-    bl_description = "Use this indirect matrix for the selected TEV effect"
-    bl_options = {"REGISTER", "UNDO"}
-
-    material_name: StringProperty(options={"HIDDEN"})
-    tev_stage: IntProperty(default=0, min=0, max=15)
-    matrix_choice: IntProperty(default=1, min=1, max=3)
-
-    def execute(self, context):
-        from . import blender_mat as bm
-
-        material = (bpy.data.materials.get(self.material_name)
-                    if self.material_name else _active_material(context))
-        if material is None or not hasattr(material, "bmd"):
-            return {"CANCELLED"}
-        bmd = bm._ensure_indirect_collections(material)
-        if bmd is None or not (0 <= self.tev_stage < len(bmd.indirect_tevs)):
-            return {"CANCELLED"}
-        item = bmd.indirect_tevs[self.tev_stage]
-        choice = max(1, min(3, int(self.matrix_choice)))
-        bm.begin_sync()
-        try:
-            bmd.indirect_use = True
-            item.enabled = True
-            item.matrix_choice = str(choice)
-            item.matrix_id = str(choice)
-            bmd.indirect_stage_count = max(
-                1, int(bmd.indirect_stage_count),
-                int(item.indirect_stage) + 1)
-        finally:
-            bm.end_sync()
-        if not bm.write_indirect_props(material):
-            return {"CANCELLED"}
-        bm.update_indirect_preview(material)
-        return {"FINISHED"}
-
-
-class BMD_OT_indirect_effect_reset(Operator):
-    bl_idname = "bmd.indirect_effect_reset"
-    bl_label = "Reset Indirect Effect"
-    bl_description = "Restore this effect to its imported values"
-    bl_options = {"REGISTER", "UNDO"}
-
-    material_name: StringProperty(options={"HIDDEN"})
-    tev_stage: IntProperty(default=0, min=0, max=15)
-
-    def execute(self, context):
-        from . import blender_mat as bm
-
-        material = (bpy.data.materials.get(self.material_name)
-                    if self.material_name else _active_material(context))
-        if material is None or not hasattr(material, "bmd"):
-            return {"CANCELLED"}
-        info = bm.indirect_default_info(material)
-        entries = list(info.get("TevStages") or [])
-        item = material.bmd.indirect_tevs[self.tev_stage]
-        if not (0 <= self.tev_stage < len(entries)):
-            # The material had no indirect effect in its captured defaults;
-            # Reset removes the effect that was added afterwards.
-            bm.begin_sync()
-            try:
-                item.enabled = False
-                item.matrix_id = "0"
-                item.matrix_choice = "0"
-            finally:
-                bm.end_sync()
-            if not bm.write_indirect_props(material):
-                return {"CANCELLED"}
-            bm.update_indirect_preview(material)
-            return {"FINISHED"}
-        stage = entries[self.tev_stage] or {}
-        matrix_id = max(0, min(3, bm._indirect_int(
-            stage.get("IndTexMtxId"), 0)))
-        bm.begin_sync()
-        try:
-            item.matrix_id = str(matrix_id)
-            item.matrix_choice = str(matrix_id if matrix_id else 1)
-            item.enabled = 1 <= matrix_id <= 3
-            item.indirect_stage = str(max(0, min(3, bm._indirect_int(
-                stage.get("TevStage"), 0))))
-            item.format = str(max(0, min(3, bm._indirect_int(
-                stage.get("IndTexFormat"), 0))))
-            item.bias = str(max(0, min(7, bm._indirect_int(
-                stage.get("IndTexBiasSel"), 0))))
-            item.wrap_s = str(max(0, min(6, bm._indirect_int(
-                stage.get("IndTexWrapS"), 0))))
-            item.wrap_t = str(max(0, min(6, bm._indirect_int(
-                stage.get("IndTexWrapT"), 0))))
-            item.add_prev = bool(stage.get("AddPrev"))
-            item.utc_lod = bool(stage.get("UtcLod"))
-            item.alpha_sel = str(max(0, min(3, bm._indirect_int(
-                stage.get("AlphaSel"), 0))))
-        finally:
-            bm.end_sync()
-        if not bm.write_indirect_props(material):
-            return {"CANCELLED"}
-        bm.update_indirect_preview(material)
-        return {"FINISHED"}
-
-
-class BMD_OT_indirect_stage_reset(Operator):
-    bl_idname = "bmd.indirect_stage_reset"
-    bl_label = "Reset Indirect Stage"
-    bl_description = "Restore this stage to its imported values"
-    bl_options = {"REGISTER", "UNDO"}
-
-    material_name: StringProperty(options={"HIDDEN"})
-    stage_slot: IntProperty(default=0, min=0, max=3)
-
-    def execute(self, context):
-        from . import blender_mat as bm
-
-        material = (bpy.data.materials.get(self.material_name)
-                    if self.material_name else _active_material(context))
-        if material is None or not hasattr(material, "bmd"):
-            return {"CANCELLED"}
-        slot = int(self.stage_slot)
-        texcoord, texmap, scale_s, scale_t = bm.indirect_stage_default_values(
-            material, slot)
-        item = material.bmd.indirect_stages[slot]
-        bm.begin_sync()
-        try:
-            item.tex_coord = str(texcoord) if texcoord < 8 else "255"
-            item.tex_map = str(texmap) if texmap < 8 else "255"
-            item.scale_s = str(scale_s)
-            item.scale_t = str(scale_t)
-        finally:
-            bm.end_sync()
-        if not bm.write_indirect_props(material):
-            return {"CANCELLED"}
-        bm.update_indirect_preview(material)
-        return {"FINISHED"}
-
-
-class BMD_OT_indirect_matrix_reset(Operator):
-    bl_idname = "bmd.indirect_matrix_reset"
-    bl_label = "Reset Indirect Matrix"
-    bl_description = "Restore this matrix to its imported values"
-    bl_options = {"REGISTER", "UNDO"}
-
-    material_name: StringProperty(options={"HIDDEN"})
-    matrix_index: IntProperty(default=1, min=1, max=3)
-
-    def execute(self, context):
-        from . import blender_mat as bm
-
-        material = (bpy.data.materials.get(self.material_name)
-                    if self.material_name else _active_material(context))
-        if material is None or not hasattr(material, "bmd"):
-            return {"CANCELLED"}
-        index = int(self.matrix_index)
-        info = bm.indirect_default_info(material)
-        entries = list(info.get("Matrices") or [])
-        entry = (entries[index - 1]
-                 if 0 <= index - 1 < len(entries) else {}) or {}
-        flat = bm._indirect_default_matrix(entry)
-        item = material.bmd.indirect_matrices[index - 1]
-        exponent = max(-16, min(15, bm._indirect_int(
-            entry.get("Exponent"), 0)))
-        bm.begin_sync()
-        try:
-            item.matrix = tuple(flat)
-            item.exponent = exponent
-            item.matrix_scale = str(exponent)
-            item.matrix_preset = bm.indirect_matrix_preset(flat)
-        finally:
-            bm.end_sync()
-        if not bm.write_indirect_props(material):
-            return {"CANCELLED"}
-        bm.update_indirect_preview(material)
-        return {"FINISHED"}
-
-
-class BMD_OT_indirect_add(Operator):
-    bl_idname = "bmd.indirect_add"
-    bl_label = "Add Indirect Effect"
-    bl_description = "Enable indirect texturing for one TEV stage"
-    bl_options = {"REGISTER", "UNDO"}
-
-    material_name: StringProperty(options={"HIDDEN"})
-    tev_stage: IntProperty(default=0, min=0, max=15)
-
-    def execute(self, context):
-        from . import blender_mat as bm
-
-        material = (bpy.data.materials.get(self.material_name)
-                    if self.material_name else context.material)
-        if material is None or not hasattr(material, "bmd"):
-            return {"CANCELLED"}
-        bmd = bm._ensure_indirect_collections(material)
-        if bmd is None or not (0 <= self.tev_stage < len(bmd.indirect_tevs)):
-            return {"CANCELLED"}
-        bm.begin_sync()
-        try:
-            item = bmd.indirect_tevs[self.tev_stage]
-            bmd.indirect_use = True
-            bmd.indirect_stage_count = max(
-                1, int(bmd.indirect_stage_count),
-                int(item.indirect_stage) + 1)
-            item.enabled = True
-            item.matrix_id = "1"
-            item.matrix_choice = "1"
-            stage = bmd.indirect_stages[int(item.indirect_stage)]
-            if not 0 <= int(stage.tex_coord) < 8:
-                stage.tex_coord = "0"
-            if not 0 <= int(stage.tex_map) < 8:
-                stage.tex_map = "0"
-        finally:
-            bm.end_sync()
-        if not bm.write_indirect_props(material):
-            return {"CANCELLED"}
-        bm.update_indirect_preview(material)
-        return {"FINISHED"}
-
-
-class BMD_OT_indirect_remove(Operator):
-    bl_idname = "bmd.indirect_remove"
-    bl_label = "Remove Indirect Effect"
-    bl_description = "Disable indirect texturing for this TEV stage"
-    bl_options = {"REGISTER", "UNDO"}
-
-    material_name: StringProperty(options={"HIDDEN"})
-    tev_stage: IntProperty(default=0, min=0, max=15)
-
-    def execute(self, context):
-        from . import blender_mat as bm
-
-        material = (bpy.data.materials.get(self.material_name)
-                    if self.material_name else context.material)
-        if material is None or not hasattr(material, "bmd"):
-            return {"CANCELLED"}
-        bmd = material.bmd
-        if not (0 <= self.tev_stage < len(bmd.indirect_tevs)):
-            return {"CANCELLED"}
-        bm.begin_sync()
-        try:
-            item = bmd.indirect_tevs[self.tev_stage]
-            item.enabled = False
-            item.matrix_id = "0"
-            item.matrix_choice = "1"
-            if not any(entry.enabled for entry in bmd.indirect_tevs):
-                bmd.indirect_use = False
-        finally:
-            bm.end_sync()
-        if not bm.write_indirect_props(material):
-            return {"CANCELLED"}
-        bm.update_indirect_preview(material)
         return {"FINISHED"}
 
 
@@ -3522,7 +3131,7 @@ class BMD_OT_shader_color_edit_raw(Operator):
     bl_idname = "bmd.shader_color_edit_raw"
     bl_label = "Edit Raw Color"
     bl_description = ("Edit the raw MAT3 components of this TEV color: signed "
-                      "s10 for C registers, 0..255 bytes for K registers")
+                      "s16 for C/K registers; GX displays wrapped bytes")
     bl_options = {"REGISTER", "UNDO"}
 
     material_name: StringProperty(options={"HIDDEN"})
@@ -3557,7 +3166,7 @@ class BMD_OT_shader_color_edit_raw(Operator):
         layout.label(text=f"{table}{int(self.index)} · Raw", icon="OPTIONS")
         layout.label(
             text=("C registers: signed s10, -1024..1023" if table == "C"
-                  else "K registers: GXColor bytes, 0..255"))
+                  else "K registers: signed s16; GX wraps to 8 bits"))
         box = layout.box()
         for channel, channel_label in enumerate(("R", "G", "B", "A")):
             row = box.row(align=True)
@@ -3565,10 +3174,7 @@ class BMD_OT_shader_color_edit_raw(Operator):
             split.alignment = "RIGHT"
             split.label(text=channel_label)
             split.prop(self, "raw", index=channel, text="")
-        if table == "K":
-            layout.label(text="Values outside 0..255 are clamped", icon="INFO")
-        else:
-            layout.label(text="Values outside s16 are clamped", icon="INFO")
+        layout.label(text="Values outside s16 are clamped", icon="INFO")
 
     def execute(self, context):
         material = self._material(context)
@@ -3699,8 +3305,7 @@ class BMD_OT_material_track_value_paste(Operator):
 class BMD_OT_material_track_insert_key(Operator):
     bl_idname = "bmd.material_track_insert_key"
     bl_label = "Animate Property"
-    bl_description = ("Insert a keyframe for this track at the current frame "
-                      "(click again to remove it)")
+    bl_description = ("Insert a keyframe for this track at the current frame")
     bl_options = {"REGISTER", "UNDO"}
 
     material_name: StringProperty(options={"HIDDEN"})
@@ -3784,8 +3389,8 @@ class BMD_OT_material_track_insert_key(Operator):
 
 class BMD_OT_shader_value_paste(Operator):
     bl_idname = "bmd.shader_value_paste"
-    bl_label = "Paste Shader Value"
-    bl_description = "Paste a shader color or texture matrix from the clipboard"
+    bl_label = "Paste"
+    bl_description = "Paste this value from the clipboard"
     bl_options = {"REGISTER", "UNDO"}
 
     material_name: StringProperty(options={"HIDDEN"})
@@ -4354,223 +3959,32 @@ BTK_MATRIX_RETARGET_MENUS = tuple(
     _make_btk_matrix_menu(index) for index in range(bc.BTK_MATRIX_COUNT))
 
 
-def _make_indirect_texture_menu(stage_slot):
-    stage_slot = max(0, min(3, int(stage_slot)))
-    class_name = f"BMD_MT_indirect_texture_{stage_slot}"
-
-    class _TextureMenu(Menu):
-        bl_label = "Indirect Texture"
-
-        def draw(self, context):
-            material = _active_material(context)
-            owner = _texture_owner(context)
-            if material is None:
-                self.layout.label(text="No material")
-                return
-            stage_used = any(
-                item.enabled and int(item.indirect_stage) == stage_slot
-                for item in material.bmd.indirect_tevs)
-            if not stage_used:
-                op = self.layout.operator(
-                    "bmd.indirect_set_texture", text="None", icon="X")
-                op.material_name = material.name
-                op.stage_slot = stage_slot
-                op.tex_map = 255
-            slots = _btp_available_slots(material, owner)
-            if not slots:
-                self.layout.label(text="No material textures", icon="INFO")
-                return
-            self.layout.separator()
-            for candidate in slots:
-                label = _btp_slot_label(material, owner, candidate)
-                _index, image = _btp_slot_texture(
-                    material, owner, candidate)
-                _btp_texture_operator(
-                    self.layout, "bmd.indirect_set_texture", label, image,
-                    material_name=material.name, stage_slot=stage_slot,
-                    tex_map=int(candidate))
-
-    _TextureMenu.__name__ = class_name
-    _TextureMenu.__qualname__ = class_name
-    return _TextureMenu
-
-
-INDIRECT_TEXTURE_MENUS = tuple(_make_indirect_texture_menu(i)
-                               for i in range(4))
-
-
-def _make_indirect_stage_menu(tev_index):
-    class_name = f"BMD_MT_indirect_stage_{tev_index}"
-
-    class _StageMenu(Menu):
-        bl_label = "Indirect Stage"
-
-        def draw(self, context):
-            from . import blender_mat as bm
-
-            material = _active_material(context)
-            layout = self.layout
-            if material is None or not hasattr(material, "bmd"):
-                layout.label(text="No active material")
-                return
-            try:
-                current = str(material.bmd.indirect_tevs[
-                    tev_index].indirect_stage)
-            except (AttributeError, IndexError):
-                current = "0"
-            for identifier, label, _description in bm.indirect_stage_items(
-                    material):
-                row = layout.row()
-                op = row.operator(
-                    "bmd.indirect_set_stage", text=label,
-                    depress=(identifier == current))
-                op.material_name = material.name
-                op.tev_stage = int(tev_index)
-                op.stage_slot = int(identifier)
-
-    _StageMenu.__name__ = class_name
-    _StageMenu.__qualname__ = class_name
-    return _StageMenu
-
-
-def _make_indirect_matrix_menu(tev_index):
-    class_name = f"BMD_MT_indirect_matrix_{tev_index}"
-
-    class _MatrixMenu(Menu):
-        bl_label = "Indirect Matrix"
-
-        def draw(self, context):
-            from . import blender_mat as bm
-
-            material = _active_material(context)
-            layout = self.layout
-            if material is None or not hasattr(material, "bmd"):
-                layout.label(text="No active material")
-                return
-            try:
-                current = str(material.bmd.indirect_tevs[tev_index].matrix_choice)
-            except (AttributeError, IndexError):
-                current = "1"
-            for identifier, label, _description in (
-                    bm.indirect_matrix_choice_items(material)):
-                row = layout.row()
-                op = row.operator(
-                    "bmd.indirect_set_matrix_choice", text=label,
-                    depress=(identifier == current))
-                op.material_name = material.name
-                op.tev_stage = int(tev_index)
-                op.matrix_choice = int(identifier)
-
-    _MatrixMenu.__name__ = class_name
-    _MatrixMenu.__qualname__ = class_name
-    return _MatrixMenu
-
-
-INDIRECT_STAGE_MENUS = tuple(_make_indirect_stage_menu(i)
-                             for i in range(16))
-INDIRECT_MATRIX_MENUS = tuple(_make_indirect_matrix_menu(i)
-                              for i in range(16))
-
-
-def _make_indirect_texcoord_menu(stage_slot):
-    stage_slot = max(0, min(3, int(stage_slot)))
-    class_name = f"BMD_MT_indirect_texcoord_{stage_slot}"
-
-    class _TexCoordMenu(Menu):
-        bl_label = "Tex Coord"
-
-        def draw(self, context):
-            from . import blender_mat as bm
-
-            material = _active_material(context)
-            layout = self.layout
-            if material is None or not hasattr(material, "bmd"):
-                layout.label(text="No active material")
-                return
-            try:
-                current = str(material.bmd.indirect_stages[
-                    stage_slot].tex_coord)
-            except (AttributeError, IndexError):
-                current = "0"
-            for identifier, label, _description in (
-                    bm.indirect_texcoord_items(material)):
-                row = layout.row()
-                op = row.operator(
-                    "bmd.indirect_set_texcoord", text=label,
-                    depress=(identifier == current))
-                op.material_name = material.name
-                op.stage_slot = stage_slot
-                op.tex_coord = int(identifier)
-
-    _TexCoordMenu.__name__ = class_name
-    _TexCoordMenu.__qualname__ = class_name
-    return _TexCoordMenu
-
-
-INDIRECT_TEXCOORD_MENUS = tuple(_make_indirect_texcoord_menu(i)
-                                for i in range(4))
-
-
-def _matrix_source_label(group):
-    """Short label for the combined Type/UV source menu."""
-    if group is None:
-        return ""
-    kind = str(group.source_kind)
-    if kind == "UV":
-        return f"UV{int(group.uv_channel)}"
-    return next((label for identifier, label, _description
-                 in bc.TEX_SOURCE_KIND_ITEMS if identifier == kind), kind)
-
-
-class BMD_OT_shader_matrix_source_set(Operator):
-    bl_idname = "bmd.shader_matrix_source_set"
-    bl_label = "Set Texture Matrix Source"
-    bl_description = "Choose what this texture matrix transforms"
-    bl_options = {"REGISTER", "UNDO"}
-
-    material_name: StringProperty(options={"HIDDEN"})
-    matrix_index: IntProperty(default=0, min=0,
-                              max=bc.BTK_MATRIX_COUNT - 1)
-    source_kind: StringProperty(default="UV")
-    uv_channel: IntProperty(default=0, min=0, max=7)
-
-    def execute(self, context):
-        from . import blender_mat as bm
-
-        material = (bpy.data.materials.get(self.material_name)
-                    if self.material_name else _active_material(context))
-        if material is None or not hasattr(material, "bmd"):
-            return {"CANCELLED"}
-        bm.write_matrix_generator_source(
-            material, int(self.matrix_index), str(self.source_kind),
-            int(self.uv_channel))
-        return {"FINISHED"}
-
-
-def _make_matrix_source_menu(matrix_index):
-    matrix_index = max(0, min(bc.BTK_MATRIX_COUNT - 1, int(matrix_index)))
-    class_name = f"BMD_MT_matrix_source_{matrix_index}"
+def _make_texture_source_menu(slot):
+    slot = max(0, min(7, int(slot)))
+    class_name = f"BMD_MT_texture_source_{slot}"
 
     class _SourceMenu(Menu):
-        bl_label = "Texture Matrix Source"
-        bl_description = "Choose a UV channel or a generated vertex source"
+        bl_label = "Texture Type"
+        bl_description = "Texcoord source used by this texture"
 
         def draw(self, context):
+            from . import blender_mat as bm
+
             material = _active_material(context)
             layout = self.layout
             if material is None or not hasattr(material, "bmd"):
                 layout.label(text="No material")
                 return
-            params = getattr(material.bmd, "shader_params", None)
-            group = getattr(params, f"tex{matrix_index}", None)
-            kind = str(group.source_kind) if group is not None else "UV"
-            uv = int(group.uv_channel) if group is not None else 0
+            current_kind, current_uv = bm.texture_slot_source_kind(
+                material, slot)
             for channel in range(8):
+                exists = bc.uv_channel_exists(material, channel)
                 op = layout.operator(
-                    "bmd.shader_matrix_source_set", text=f"UV{channel}",
-                    depress=(kind == "UV" and uv == channel))
+                    "bmd.texture_set_source", text=f"UV{channel}",
+                    icon="UV" if exists else "NOT_FOUND",
+                    depress=(current_kind == "UV" and current_uv == channel))
                 op.material_name = material.name
-                op.matrix_index = matrix_index
+                op.slot = slot
                 op.source_kind = "UV"
                 op.uv_channel = channel
             layout.separator()
@@ -4578,10 +3992,10 @@ def _make_matrix_source_menu(matrix_index):
                 if identifier == "UV":
                     continue
                 op = layout.operator(
-                    "bmd.shader_matrix_source_set", text=label,
-                    depress=(kind == identifier))
+                    "bmd.texture_set_source", text=label, icon="UV_DATA",
+                    depress=(current_kind == identifier))
                 op.material_name = material.name
-                op.matrix_index = matrix_index
+                op.slot = slot
                 op.source_kind = identifier
                 op.uv_channel = 0
 
@@ -4590,9 +4004,8 @@ def _make_matrix_source_menu(matrix_index):
     return _SourceMenu
 
 
-MATRIX_SOURCE_MENUS = tuple(
-    _make_matrix_source_menu(index)
-    for index in range(bc.BTK_MATRIX_COUNT))
+TEXTURE_SOURCE_MENUS = tuple(
+    _make_texture_source_menu(slot) for slot in range(8))
 
 
 def _make_texture_matrix_menu(slot):
@@ -4619,16 +4032,20 @@ def _make_texture_matrix_menu(slot):
             none_op.material_name = material.name
             none_op.slot = slot
             none_op.matrix_index = -1
-            if not rows:
-                return
+            if rows:
+                layout.separator()
+                for identifier, label in rows:
+                    op = layout.operator(
+                        "bmd.texture_set_matrix", text=label,
+                        depress=(identifier == current))
+                    op.material_name = material.name
+                    op.slot = slot
+                    op.matrix_index = int(identifier)
             layout.separator()
-            for identifier, label in rows:
-                op = layout.operator(
-                    "bmd.texture_set_matrix", text=label,
-                    depress=(identifier == current))
-                op.material_name = material.name
-                op.slot = slot
-                op.matrix_index = int(identifier)
+            new_op = layout.operator(
+                "bmd.texture_new_matrix", text="Add Matrix", icon="ADD")
+            new_op.material_name = material.name
+            new_op.slot = slot
 
     _TextureMatrixMenu.__name__ = class_name
     _TextureMatrixMenu.__qualname__ = class_name
@@ -5102,6 +4519,7 @@ CLASSES = (
     BMD_OT_texture_focus,
     BMD_OT_initialize_bmd,
     BMD_OT_initialize_kcl,
+    BMD_OT_rebuild_all_materials,
     BMD_OT_set_30_fps,
     BMD_OT_attach_armature_pick_bone,
     BMD_OT_detach_armature,
@@ -5118,8 +4536,11 @@ CLASSES = (
     BMD_OT_shader_param_reset,
     BMD_OT_shader_matrix_add,
     BMD_OT_shader_matrix_remove,
+    BMD_OT_shader_swap_table_add,
+    BMD_OT_shader_swap_table_remove,
+    BMD_OT_texture_set_source,
     BMD_OT_texture_set_matrix,
-    BMD_OT_shader_matrix_source_set,
+    BMD_OT_texture_new_matrix,
     BMD_OT_shader_value_copy,
     BMD_OT_shader_value_paste,
     BMD_MT_btp_add_track,
@@ -5131,12 +4552,8 @@ CLASSES = (
     *BTP_TEXTURE_MENUS,
     *BTK_MATRIX_RETARGET_MENUS,
     *COLOR_RETARGET_MENUS,
-    *INDIRECT_TEXTURE_MENUS,
-    *INDIRECT_STAGE_MENUS,
-    *INDIRECT_MATRIX_MENUS,
-    *INDIRECT_TEXCOORD_MENUS,
     *TEXTURE_MATRIX_MENUS,
-    *MATRIX_SOURCE_MENUS,
+    *TEXTURE_SOURCE_MENUS,
     BMD_OT_material_track_add,
     *TRACK_ADD_OPERATORS,
     *BTP_SLOT_ADD_OPERATORS,
@@ -5148,16 +4565,6 @@ CLASSES = (
     BMD_OT_color_track_retarget,
     BMD_OT_btp_set_index,
     BMD_OT_material_track_remove,
-    BMD_MT_indirect_add,
-    BMD_OT_indirect_set_texture,
-    BMD_OT_indirect_set_stage,
-    BMD_OT_indirect_set_texcoord,
-    BMD_OT_indirect_set_matrix_choice,
-    BMD_OT_indirect_effect_reset,
-    BMD_OT_indirect_stage_reset,
-    BMD_OT_indirect_matrix_reset,
-    BMD_OT_indirect_add,
-    BMD_OT_indirect_remove,
     BMD_OT_material_track_center_edit,
     BMD_OT_material_track_color_edit,
     BMD_OT_shader_color_edit_raw,
@@ -5278,29 +4685,12 @@ def register():
             name="Show All Values", default=False,
             description="Show matrices the selected Effect does not read",
             update=_matrix_show_all_update, options=set())
-    for prop, label, description in (
-            ("bmd_indirect_show_all_effects", "Show all Effects",
-             "List all 16 TEV mapping entries, including unused stages"),
-            ("bmd_indirect_show_all_stages", "Show all Stages",
-             "Show all four indirect stages, not only the used ones"),
-            ("bmd_indirect_show_all_matrices", "Show all Matrices",
-             "Show all three indirect matrices, not only the used ones")):
-        if not hasattr(bpy.types.Scene, prop):
-            setattr(bpy.types.Scene, prop, BoolProperty(
-                name=label, default=False,
-                description=description, options=set()))
-    # Older versions stored the tab per material; the panel is shared now.
-    if hasattr(bpy.types.Material, "bmd_material_tab"):
-        try:
-            del bpy.types.Material.bmd_material_tab
-        except Exception:
-            pass
 
     for owner, menu in (
             (bpy.types.TOPBAR_MT_file_import, menu_import),
             (bpy.types.TOPBAR_MT_file_export, menu_export),
             (bpy.types.IMAGE_MT_image, menu_image_import_bti),
-            (bpy.types.NODE_MT_context_menu, menu_node_import_bti)):
+            (bpy.types.NODE_MT_context_menu, menu_node_material_rebuild)):
         try:
             owner.append(menu)
         except Exception:
@@ -5317,7 +4707,7 @@ def register():
 
 def unregister():
     for owner, menu in (
-            (bpy.types.NODE_MT_context_menu, menu_node_import_bti),
+            (bpy.types.NODE_MT_context_menu, menu_node_material_rebuild),
             (bpy.types.IMAGE_MT_image, menu_image_import_bti),
             (bpy.types.TOPBAR_MT_file_export, menu_export),
             (bpy.types.TOPBAR_MT_file_import, menu_import)):
@@ -5339,11 +4729,7 @@ def unregister():
             pass
 
     for owner, name in ((bpy.types.Scene, "bmd_material_tab"),
-                        (bpy.types.Scene, "bmd_matrix_show_all"),
-                        (bpy.types.Scene, "bmd_indirect_show_all_effects"),
-                        (bpy.types.Scene, "bmd_indirect_show_all_stages"),
-                        (bpy.types.Scene, "bmd_indirect_show_all_matrices"),
-                        (bpy.types.Material, "bmd_material_tab")):
+                        (bpy.types.Scene, "bmd_matrix_show_all")):
         if hasattr(owner, name):
             try:
                 delattr(owner, name)

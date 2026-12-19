@@ -1,13 +1,13 @@
 schema_version = "1.0.0"
 
 id = "j3d_bmd_io"
-version = "0.7.3"
+version = "0.8.0"
 name = "J3D BMD Import/Export (Twilight Princess)"
 tagline = "Import/export J3D .bmd, .bls, .bck, .blk, .btp, .bpk, .brk, .btk, .bti and .kcl files"
 maintainer = "Avatarus"
 type = "add-on"
 
-website = "https://github.com/Dio93/j3d_bmd_io"
+website = "https://github.com/Avatarus-one/j3d_bmd_io"
 
 tags = ["Import-Export"]
 

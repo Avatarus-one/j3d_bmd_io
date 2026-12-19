@@ -193,7 +193,7 @@ def _apply(material, index, values):
 
 
 def refresh(material, index, values=None):
-    if material is None:
+    if material is None or not bc.material_preview_supported(material):
         return
     material[ACTIVE_PROP] = 1
     if values is None:
@@ -203,7 +203,8 @@ def refresh(material, index, values=None):
 
 def initialize_track(material, index):
     """Start a new BTK track from the material's stored texture matrix."""
-    if material is None or _UNDO_BUSY:
+    if (material is None or _UNDO_BUSY
+            or not bc.material_preview_supported(material)):
         return
     if not has_keys(material, int(index)):
         values = _base_values(material, int(index))
@@ -213,7 +214,8 @@ def initialize_track(material, index):
 
 
 def set_track_value(material, index, values, frame=None):
-    if material is None or _UNDO_BUSY:
+    if (material is None or _UNDO_BUSY
+            or not bc.material_preview_supported(material)):
         return
     index = int(index)
     if frame is None:
@@ -225,7 +227,8 @@ def set_track_value(material, index, values, frame=None):
 
 
 def auto_key(material, index, values, context=None, force=False):
-    if material is None or updates_suppressed():
+    if (material is None or updates_suppressed()
+            or not bc.material_preview_supported(material)):
         return
     context = context or bpy.context
     scene = getattr(context, "scene", None)
@@ -481,7 +484,8 @@ def prepare_material(material, keep_holds=False):
     *keep_holds* preserves a manually edited matrix already held on this
     frame; scanning or adding another track must not discard it.
     """
-    if material is None or _UNDO_BUSY:
+    if (material is None or _UNDO_BUSY
+            or not bc.material_preview_supported(material)):
         return
     material[ACTIVE_PROP] = 1
     if not keep_holds:
@@ -494,7 +498,9 @@ def prepare_material(material, keep_holds=False):
 
 def update_material(material, frame, full=False):
     global _UPDATING
-    if material is None or _UNDO_BUSY or _UPDATING or material.node_tree is None:
+    if (material is None or _UNDO_BUSY or _UPDATING
+            or material.node_tree is None
+            or not bc.material_preview_supported(material)):
         return
     if not material.get(ACTIVE_PROP):
         return
@@ -566,7 +572,8 @@ def value_vector(material, index):
 
 
 def reset_material(material):
-    if material is None or _UNDO_BUSY:
+    if (material is None or _UNDO_BUSY
+            or not bc.material_preview_supported(material)):
         return
     try:
         _HOLD.pop(material.as_pointer(), None)
@@ -627,7 +634,8 @@ def strip_animation(material):
 def _active_materials():
     for material in bpy.data.materials:
         try:
-            if material.get(ACTIVE_PROP):
+            if (material.get(ACTIVE_PROP)
+                    and bc.material_preview_supported(material)):
                 yield material
         except Exception:
             continue

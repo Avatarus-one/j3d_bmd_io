@@ -579,6 +579,19 @@ def from_superbmd(obj, texture_indices=None):
     orders = list(obj.get("TevOrders") or [])
     stages = list(obj.get("TevStages") or [])
     channels = list(obj.get("ChannelControls") or [])
+    uses_channel_1 = False
+    for index, order in enumerate(orders):
+        if index < len(stages) and not stages[index]:
+            continue
+        if not order:
+            continue
+        try:
+            channel_id = int(order.get("ChannelId", 4))
+        except (TypeError, ValueError):
+            channel_id = 4
+        if channel_id in (1, 5):
+            uses_channel_1 = True
+            break
     swap_modes = list(obj.get("SwapModes") or [])
     swap_tables = list(obj.get("SwapTables") or [])
     color_sels = list(obj.get("ColorSels") or [])
@@ -592,7 +605,7 @@ def from_superbmd(obj, texture_indices=None):
     result = {
         "flags": _int(obj.get("Flag")),
         "cull": _int(obj.get("CullMode")),
-        "colorChanCount": 1,
+        "colorChanCount": 2 if uses_channel_1 else 1,
         "matColor": _colors_in(obj.get("MaterialColors"), 2),
         "colorChan": [channel(channels[i]) if i < len(channels) else None
                       for i in range(4)],

@@ -365,8 +365,35 @@ RENDER_REPLACE = "REPLACE"
 
 # GX blend modes (GXBlendMode) and factors (GXBlendFactor).
 BLEND_NONE, BLEND_BLEND, BLEND_LOGIC, BLEND_SUBTRACT, BLEND_MAX, BLEND_MIN = range(6)
+# Normalised semantic factors.  The 3-bit source/destination factor fields in
+# the BP blend register share numeric codes, but codes 2/3 are contextual:
+#   source field:      2 = destination color, 3 = 1 - destination color
+#   destination field: 2 = source color,      3 = 1 - source color
+# This matches the hardware (and Dolphin's SrcBlendFactor / DstBlendFactor).
 FACTOR_ZERO, FACTOR_ONE, FACTOR_SRCCOLOR, FACTOR_INVSRCCOLOR = range(4)
 FACTOR_SRCALPHA, FACTOR_INVSRCALPHA, FACTOR_DSTALPHA, FACTOR_INVDSTALPHA = range(4, 8)
+FACTOR_DSTCOLOR, FACTOR_INVDSTCOLOR = range(8, 10)
+
+_SOURCE_BLEND_FACTORS = (
+    FACTOR_ZERO,
+    FACTOR_ONE,
+    FACTOR_DSTCOLOR,
+    FACTOR_INVDSTCOLOR,
+    FACTOR_SRCALPHA,
+    FACTOR_INVSRCALPHA,
+    FACTOR_DSTALPHA,
+    FACTOR_INVDSTALPHA,
+)
+_DESTINATION_BLEND_FACTORS = (
+    FACTOR_ZERO,
+    FACTOR_ONE,
+    FACTOR_SRCCOLOR,
+    FACTOR_INVSRCCOLOR,
+    FACTOR_SRCALPHA,
+    FACTOR_INVSRCALPHA,
+    FACTOR_DSTALPHA,
+    FACTOR_INVDSTALPHA,
+)
 
 # GXCompare (alpha test comparison) and GXAlphaOp (how the two comparisons join).
 COMPARE_NEVER, COMPARE_LESS, COMPARE_EQUAL, COMPARE_LEQUAL = range(4)
@@ -414,10 +441,11 @@ def apply_render_mode(mat, mode, alpha_ref=128):
         mat["zMode"] = [1, 3, 0, 0xFF]
         mat["zCompLoc"] = 0
     elif mode == RENDER_SUBTRACT:
-        # GX subtract ignores the factors; One/Zero keeps the group readable.
+        # GX subtract computes dst*dstFactor - src*srcFactor.  One/One gives
+        # the plain framebuffer-minus-source equation (dst - src).
         mat["flags"] = 1
         mat["alphaComp"] = [7, 0, 1, 7, 0, 0xFF, 0xFF, 0xFF]
-        mat["blend"] = [3, 1, 0, 3]
+        mat["blend"] = [3, 1, 1, 3]
         mat["zMode"] = [1, 3, 1, 0xFF]
         mat["zCompLoc"] = 0
     elif mode == RENDER_REPLACE:
@@ -433,7 +461,7 @@ def apply_render_mode(mat, mode, alpha_ref=128):
 
 def default_material(texture_name=None, use_vertex_colors=False, mode=RENDER_OPAQUE,
                      cull_back=True, cull_front=False, alpha_ref=128):
-    """Build a simple unlit material: texture * vertex colour (or white)."""
+    """Build a default one-stage MAT3 material: texture * vertex colour."""
     src = 1 if use_vertex_colors else 0  # GX_SRC_VTX / GX_SRC_REG
     unlit = lambda s: [0, s, 0, 2, 1, 0, 0xFF, 0xFF]
     tex = texture_name is not None
@@ -634,13 +662,17 @@ def blend_uses_alpha(mat):
     op, source, destination = blend_equation(mat)
     if op != BLEND_BLEND:
         return False
-    return any(factor in (FACTOR_SRCALPHA, FACTOR_INVSRCALPHA,
-                          FACTOR_DSTALPHA, FACTOR_INVDSTALPHA)
-               for factor in (source, destination))
+    # Codes 2/3 also read framebuffer/source alpha for the alpha channel.
+    return any(2 <= factor <= 7 for factor in (source, destination))
 
 
 def blend_equation(mat):
-    """(type, source factor, destination factor) of the GX blend."""
+    """Raw GX blend register ``(operation, source_field, destination_field)``.
+
+    Codes 2/3 in the source field mean destination colour and in the
+    destination field mean source colour.  Use :func:`blend_factors` for
+    context-resolved semantic factors.
+    """
     blend = mat.get("blend") or []
     if len(blend) < 4:
         return BLEND_NONE, FACTOR_ONE, FACTOR_ZERO
@@ -650,11 +682,31 @@ def blend_equation(mat):
         return BLEND_NONE, FACTOR_ONE, FACTOR_ZERO
 
 
+def source_blend_factor(code):
+    try:
+        code = max(0, min(7, int(code)))
+    except (TypeError, ValueError):
+        code = 0
+    return _SOURCE_BLEND_FACTORS[code]
+
+
+def destination_blend_factor(code):
+    try:
+        code = max(0, min(7, int(code)))
+    except (TypeError, ValueError):
+        code = 0
+    return _DESTINATION_BLEND_FACTORS[code]
+
+
+def blend_factors(mat):
+    """``(operation, semantic source factor, semantic destination factor)``."""
+    op, source, destination = blend_equation(mat)
+    return (op, source_blend_factor(source),
+            destination_blend_factor(destination))
+
+
 def blend_kind(mat):
     """Classify the full GX blend equation into one preview kind.
-
-    This is intentionally *not* a list of factor combinations.  Only the
-    destination contribution decides the surface class:
 
     ``dstFactor = ZERO`` -> the framebuffer is replaced,
     ``dstFactor = ONE``  -> the source is added,
@@ -662,13 +714,20 @@ def blend_kind(mat):
     ``SUBTRACT``         -> its own framebuffer operation,
     ``LOGIC/MAX/MIN``    -> unsupported without the destination framebuffer.
 
+    A source-field colour factor (raw code 2/3 = destination colour) still
+    multiplies the framebuffer, so it is a translucent/filter equation even
+    when the destination factor is ZERO or ONE.
+
     The alpha compare is a separate pre-blend test and is handled by
     :func:`classify_alpha` / :func:`alpha_test_reference`.
     """
-    op, _source, destination = blend_equation(mat)
+    op, source, destination = blend_equation(mat)
     if op == BLEND_SUBTRACT:
         return BLEND_KIND_SUBTRACT
     if op == BLEND_BLEND:
+        if source in (2, 3):
+            # Destination-colour source factor: D * (S + dstFactor).
+            return BLEND_KIND_TRANSLUCENT
         if destination == FACTOR_ZERO:
             return BLEND_KIND_REPLACE
         if destination == FACTOR_ONE:
@@ -685,10 +744,8 @@ def blend_is_additive(mat):
 
 
 def blend_is_source_squared(mat):
-    """True for SRCCOLOR / ZERO, where GX writes source_color * source_color."""
-    op, source, destination = blend_equation(mat)
-    return (op == BLEND_BLEND and source == FACTOR_SRCCOLOR
-            and destination == FACTOR_ZERO)
+    """GX has no source-colour source factor; code 2 is destination colour."""
+    return False
 
 
 def blend_is_subtract(mat):

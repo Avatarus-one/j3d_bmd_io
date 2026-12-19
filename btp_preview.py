@@ -120,7 +120,8 @@ def _main_node(tree, slot):
 
 def texture_node(material, slot=None, fallback=True):
     """The material's own ``bmd_tex<N>`` node, never a preview copy."""
-    if material is None or material.node_tree is None:
+    if (material is None or material.node_tree is None
+            or not bc.material_preview_supported(material)):
         return None
     tree = material.node_tree
     if slot is None:
@@ -192,7 +193,8 @@ def prepare_preview(material, owner, frames=None, tex_no=0):
     any texture in the model: an empty node is created and a texture assigned
     later (Textures list or material slot) fills it in.
     """
-    if material is None or owner is None:
+    if (material is None or owner is None
+            or not bc.material_preview_supported(material)):
         return None
     try:
         _HOLD.pop(material.as_pointer(), None)
@@ -240,8 +242,6 @@ def prepare_preview(material, owner, frames=None, tex_no=0):
         from . import blender_mat
         try:
             blender_mat.layout_material_tree(material)
-            blender_mat.clear_simple_uv_maps(material)
-            blender_mat._mark_simple_textures(material)
         except Exception:
             pass
 
@@ -276,7 +276,8 @@ def prepare_preview(material, owner, frames=None, tex_no=0):
 
 def show_index(material, index, tex_no=0):
     """Show a texture index immediately (used by the material property)."""
-    if material is None or material.node_tree is None:
+    if (material is None or material.node_tree is None
+            or not bc.material_preview_supported(material)):
         return
     raw = material.get(IMAGES_PROP)
     if not raw:
@@ -657,7 +658,8 @@ def _restore_held_index(material, values):
 
 def update_material(material, frame):
     global _UPDATING
-    if material is None or material.node_tree is None or _UPDATING:
+    if (material is None or material.node_tree is None or _UPDATING
+            or not bc.material_preview_supported(material)):
         return
     pointer = material.as_pointer()
     held = _HOLD.get(pointer)
@@ -718,6 +720,8 @@ def _frame_change(scene, _depsgraph=None):
         scene = bpy.context.scene
     frame = int(scene.frame_current)
     for material in bpy.data.materials:
+        if not bc.material_preview_supported(material):
+            continue
         if IMAGES_PROP in material or material.as_pointer() in _HOLD:
             update_material(material, frame)
 
@@ -733,6 +737,8 @@ def _depsgraph_update(scene, _depsgraph=None):
         scene = bpy.context.scene
     frame = int(scene.frame_current)
     for material in bpy.data.materials:
+        if not bc.material_preview_supported(material):
+            continue
         held = material.as_pointer() in _HOLD
         if IMAGES_PROP not in material and not held:
             continue
@@ -772,7 +778,8 @@ def uninstall():
 
 
 def reset_material(material):
-    if material is None or material.node_tree is None:
+    if (material is None or material.node_tree is None
+            or not bc.material_preview_supported(material)):
         return
     try:
         _HOLD.pop(material.as_pointer(), None)
@@ -939,7 +946,7 @@ def retarget_slot(material, old, new):
 
 def restore_slot_visual(material, tex_no):
     """Show the material's own texture for a slot (no BTP preview)."""
-    if material is None:
+    if material is None or not bc.material_preview_supported(material):
         return
     tex_no = max(0, min(bc.BTP_SLOT_COUNT - 1, int(tex_no)))
     slots = bc.material_texture_slots(material)

@@ -49,7 +49,8 @@ def _active_materials():
     if not _INDEX_READY:
         _ACTIVE_INDEX.clear()
         for material in bpy.data.materials:
-            if material.get(ACTIVE_PROP):
+            if (material.get(ACTIVE_PROP)
+                    and bc.material_preview_supported(material)):
                 _index_material(material)
         _INDEX_READY = True
     result = []
@@ -60,7 +61,8 @@ def _active_materials():
             _ACTIVE_INDEX.pop(pointer, None)
             stale = True
             continue
-        if not material.get(ACTIVE_PROP):
+        if (not material.get(ACTIVE_PROP)
+                or not bc.material_preview_supported(material)):
             _ACTIVE_INDEX.pop(pointer, None)
             continue
         result.append(material)
@@ -131,7 +133,8 @@ def set_field(material, rgba):
 
 def show_color(material, rgba):
     """Mirror an RGBA colour to the generated BPK preview nodes."""
-    if material is None or material.node_tree is None:
+    if (material is None or material.node_tree is None
+            or not bc.material_preview_supported(material)):
         return
     color = tuple(_clamp(value) for value in rgba)
     for node in material.node_tree.nodes:
@@ -195,7 +198,7 @@ def prepare_material(material, keep_holds=False):
     *keep_holds* preserves a manually edited colour already held on this
     frame; adding another track must not discard it.
     """
-    if material is None:
+    if material is None or not bc.material_preview_supported(material):
         return
     material[ACTIVE_PROP] = 1
     _index_material(material)
@@ -209,7 +212,7 @@ def prepare_material(material, keep_holds=False):
 
 def refresh_material(material):
     """Reapply the BPK preview after the material graph was rebuilt."""
-    if material is None:
+    if material is None or not bc.material_preview_supported(material):
         return
     frame = int(bpy.context.scene.frame_current)
     held = _hold_state(material)
@@ -238,7 +241,8 @@ def _restore_held_color(material, values):
 
 def update_material(material, frame):
     global _UPDATING
-    if material is None or _UPDATING or material.node_tree is None:
+    if (material is None or _UPDATING or material.node_tree is None
+            or not bc.material_preview_supported(material)):
         return
     if not material.get(ACTIVE_PROP):
         return
@@ -261,7 +265,7 @@ def update_material(material, frame):
 
 def set_track_value(material, rgba):
     """Apply a Material Color edit without inserting keys (Auto Keying off)."""
-    if material is None:
+    if material is None or not bc.material_preview_supported(material):
         return
     values = tuple(_clamp(value) for value in rgba)
     # Keep the edited value until the frame or the clip changes.
@@ -442,7 +446,8 @@ def remove_key_at(material, frame):
 
 def auto_key(material, rgba, context=None):
     """Store the edited colour as a BPK key at the current frame."""
-    if material is None or updates_suppressed():
+    if (material is None or updates_suppressed()
+            or not bc.material_preview_supported(material)):
         return
     context = context or bpy.context
     scene = getattr(context, "scene", None)
@@ -558,7 +563,7 @@ def remove_keys(material):
 
 def reset_material(material):
     """Stop the BPK preview and restore the stored material colour."""
-    if material is None:
+    if material is None or not bc.material_preview_supported(material):
         return
     _clear_hold(material)
     show_color(material, base_color(material))
