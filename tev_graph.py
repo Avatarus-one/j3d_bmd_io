@@ -724,6 +724,7 @@ def _indirect_item_state(item):
         "bias": str(item.bias),
         "matrix_id": str(item.matrix_id),
         "matrix_choice": str(item.matrix_choice),
+        "matrix_mode": str(item.matrix_mode),
         "wrap_s": str(item.wrap_s),
         "wrap_t": str(item.wrap_t),
         "add_prev": bool(item.add_prev),
@@ -739,6 +740,7 @@ def _set_indirect_item_state(item, state):
     item.bias = str(state.get("bias", "0"))
     item.matrix_id = str(state.get("matrix_id", "0"))
     item.matrix_choice = str(state.get("matrix_choice", "1"))
+    item.matrix_mode = str(state.get("matrix_mode", "OFFSET"))
     item.wrap_s = str(state.get("wrap_s", "0"))
     item.wrap_t = str(state.get("wrap_t", "0"))
     item.add_prev = bool(state.get("add_prev"))
@@ -1102,6 +1104,32 @@ def _indirect_matrix_node_index(node):
     return max(1, min(3, _int(getattr(node, "matrix_index", 1), 1)))
 
 
+def _indirect_matrix_node_mode(node):
+    return bc.normalize_indirect_matrix_mode(
+        getattr(node, "matrix_mode", "OFFSET"))
+
+
+def _set_indirect_matrix_node_mode(node, mode):
+    """Set a matrix helper's mode without triggering its write callback."""
+    mode = bc.normalize_indirect_matrix_mode(mode)
+    try:
+        current = bc.normalize_indirect_matrix_mode(node.matrix_mode)
+    except Exception:
+        current = None
+    if current == mode:
+        return False
+    previous = bool(node.get("bmd_syncing"))
+    node["bmd_syncing"] = True
+    try:
+        with _suppress_tree_updates():
+            node.matrix_mode = mode
+    except Exception:
+        return False
+    finally:
+        node["bmd_syncing"] = previous
+    return True
+
+
 def _indirect_effect_node_stage(node):
     return _int(getattr(node, "stage", -1), -1)
 
@@ -1250,7 +1278,7 @@ def _new_indirect_map_node(tree, material, stage_index=None, map_index=0):
 
 
 def _new_indirect_matrix_node(tree, material, stage_index=None,
-                              matrix_index=1):
+                              matrix_index=1, matrix_mode="OFFSET"):
     node = tree.nodes.new("BMDTevIndirectMatrix")
     _apply_node_color(node)
     try:
@@ -1259,6 +1287,7 @@ def _new_indirect_matrix_node(tree, material, stage_index=None,
         pass
     node.stage = -1 if stage_index is None else int(stage_index)
     node.matrix_index = max(1, min(3, int(matrix_index)))
+    _set_indirect_matrix_node_mode(node, matrix_mode)
     if material is not None:
         node.material_name = material.name
         node["bmd_material"] = material.name
@@ -1373,6 +1402,12 @@ def _sync_indirect_nodes_for_stage(tree, material, stage_index):
         return changed
     map_slot = max(0, min(3, _int(entry.get("stage_slot", 0), 0)))
     matrix_id = max(1, min(3, _int(entry.get("matrix", 1), 1)))
+    matrix_mode = bc.normalize_indirect_matrix_mode(
+        entry.get("matrix_mode", "OFFSET"))
+    raw_matrix_id = _int(entry.get("matrix_id", 0), 0)
+    if bc.indirect_matrix_is_active(raw_matrix_id):
+        matrix_id = bc.indirect_matrix_slot(raw_matrix_id, matrix_id)
+        matrix_mode = bc.indirect_matrix_mode(raw_matrix_id)
     effect_node = next(
         (node for node in candidates
          if _indirect_effect_is_attached(tree, node)), None)
@@ -1461,11 +1496,13 @@ def _sync_indirect_nodes_for_stage(tree, material, stage_index):
              and not any(socket.links for socket in node.outputs)), None)
     if matrix_node is None:
         matrix_node = _new_indirect_matrix_node(
-            tree, material, stage_index, matrix_id)
+            tree, material, stage_index, matrix_id, matrix_mode)
         changed = True
     else:
         if _indirect_matrix_node_index(matrix_node) != matrix_id:
             matrix_node.matrix_index = matrix_id
+            changed = True
+        if _set_indirect_matrix_node_mode(matrix_node, matrix_mode):
             changed = True
         linked = set()
         for link in tree.links:
@@ -2036,13 +2073,45 @@ def _refresh_helper_node_impl(node):
             else:
                 flat = [0.0] * 6
                 exponent = 0
-        syncing = node.get("bmd_syncing")
+        modes = []
+        bmd_props = getattr(material, "bmd", None)
+        linked_effects = _indirect_matrix_effect_targets(
+            getattr(node, "id_data", None), node)
+        for effect in sorted(linked_effects, key=lambda item: item.name):
+            effect_stage = _indirect_effect_node_stage(effect)
+            if effect_stage < 0:
+                continue
+            effect_mode = None
+            if data.get("indirect"):
+                stages_info = list(
+                    bm._indirect_info(data).get("TevStages") or [])
+                stage_entry = (stages_info[effect_stage]
+                               if effect_stage < len(stages_info) else None) or {}
+                raw = _int(stage_entry.get("IndTexMtxId", 0), 0)
+                if bc.indirect_matrix_is_active(raw):
+                    effect_mode = bc.indirect_matrix_mode(raw)
+            elif bmd_props is not None:
+                try:
+                    prop_item = bmd_props.indirect_tevs[effect_stage]
+                except Exception:
+                    prop_item = None
+                if prop_item is not None:
+                    raw = _int(getattr(prop_item, "matrix_id", 0), 0)
+                    if bc.indirect_matrix_is_active(raw):
+                        effect_mode = bc.indirect_matrix_mode(raw)
+            if effect_mode is not None and effect_stage == stage:
+                modes.insert(0, effect_mode)
+            elif effect_mode is not None:
+                modes.append(effect_mode)
+        syncing = bool(node.get("bmd_syncing"))
         node["bmd_syncing"] = True
         try:
             node.matrix = tuple(flat)
             node.exponent = exponent
             node.matrix_scale = str(exponent)
             node.matrix_preset = bm.indirect_matrix_preset(flat)
+            if modes:
+                node.matrix_mode = bc.normalize_indirect_matrix_mode(modes[0])
         except Exception:
             pass
         finally:
@@ -2850,6 +2919,24 @@ def _tev_indirect_matrix_scale_updated(self, context):
         self["bmd_syncing"] = syncing
     index = _indirect_matrix_node_index(self)
     _tev_indirect_matrix_write(self, material, index)
+
+
+def _tev_indirect_matrix_mode_updated(self, context):
+    if _BUILDING or _undo_active() or self.get("bmd_syncing"):
+        return
+    material = _material_for_node(self)
+    if material is None:
+        return
+    mode = bc.normalize_indirect_matrix_mode(self.matrix_mode)
+    tree = self.id_data
+    changed = _apply_indirect_matrix_mode_to_effects(
+        tree, material, self, mode)
+    if not changed:
+        _refresh_helper_node(self)
+    try:
+        _snapshot_structure(tree)
+    except Exception:
+        pass
 
 
 def _tev_input_color_updated(self, context):
@@ -3664,6 +3751,10 @@ class BMDTevIndirectMatrix(_TevStageHelper):
     bl_label = "Indirect Matrix"
 
     matrix_index: IntProperty(default=1, min=1, max=3, options={"HIDDEN"})
+    matrix_mode: EnumProperty(
+        name="Mode", items=tuple(bc.INDIRECT_MATRIX_MODE_ITEMS),
+        default="OFFSET", options=set(),
+        update=_tev_indirect_matrix_mode_updated)
     matrix: FloatVectorProperty(
         name="Matrix", size=6, default=(0.5, 0.0, 0.0, 0.0, 0.5, 0.0),
         options=set(), update=_tev_indirect_matrix_values_updated)
@@ -3693,19 +3784,23 @@ class BMDTevIndirectMatrix(_TevStageHelper):
                       text=_indirect_matrix_label_for_node(self))
         actions = menu_row.row(align=True)
         reset_cell = actions.row(align=True)
-        reset_cell.enabled = not bm.shader_parameter_is_default(
-            material, "indirectMatrix", index)
+        reset_cell.enabled = (
+            not bm.shader_parameter_is_default(
+                material, "indirectMatrix", index)
+            or not _indirect_matrix_node_mode_is_default(
+                material, self.id_data, self))
         reset_op = reset_cell.operator(
-            "bmd.shader_param_reset", text="", icon="LOOP_BACK")
-        reset_op.material_name = material.name
-        reset_op.kind = "indirectMatrix"
-        reset_op.index = int(index)
+            "bmd.tev_indirect_matrix_reset", text="", icon="LOOP_BACK")
+        reset_op.tree_name = self.id_data.name
+        reset_op.node_name = self.name
         remove_cell = actions.row(align=True)
         remove_cell.enabled = int(index) != 1
         remove_op = remove_cell.operator(
             "bmd.tev_indirect_matrix_remove", text="", icon="X")
         remove_op.tree_name = self.id_data.name
         remove_op.node_name = self.name
+        mode_row = layout.row(align=True)
+        mode_row.prop(self, "matrix_mode", expand=True)
         layout.prop(self, "matrix_preset", text="")
         layout.prop(self, "matrix_scale", text="")
         matrix_grid = layout.column(align=True)
@@ -4652,8 +4747,8 @@ _HELPER_HEIGHT_ESTIMATES = {
     "BMDTevTextureMatrix": 300.0,
     "BMDTevSwapTable": 160.0,
     "BMDTevIndirectEffect": 280.0,
-    "BMDTevIndirectMap": 180.0,
-    "BMDTevIndirectMatrix": 180.0,
+    "BMDTevIndirectMap": 200.0,
+    "BMDTevIndirectMatrix": 200.0,
 }
 
 
@@ -6912,6 +7007,9 @@ def _node_model(node):
         "indirect_matrix_id": (_indirect_matrix_node_index(node)
                                if node.bl_idname == "BMDTevIndirectMatrix"
                                else -1),
+        "indirect_matrix_mode": (_indirect_matrix_node_mode(node)
+                                 if node.bl_idname == "BMDTevIndirectMatrix"
+                                 else "OFFSET"),
     }
 
 
@@ -7487,6 +7585,8 @@ def _recreate_node(tree, entry, nodes, material, data):
                 node.matrix_index = max(1, min(3, _int(
                     entry.get("indirect_matrix_id",
                               entry.get("matrix_index", 1)), 1)))
+                _set_indirect_matrix_node_mode(
+                    node, entry.get("indirect_matrix_mode", "OFFSET"))
             if material is not None:
                 node.material_name = material.name
                 node["bmd_material"] = material.name
@@ -7990,21 +8090,26 @@ def _absorb_indirect_node_edits(tree, model, material):
                 matrix_links.setdefault(source.name, set()).add(target.name)
         effect_map = {}
         effect_matrix = {}
+        effect_matrix_mode = {}
         for map_name, effects in map_links.items():
             index = _indirect_map_node_index(actual_nodes[map_name])
             for effect_name in effects:
                 effect_map[effect_name] = index
         for matrix_name, effects in matrix_links.items():
-            index = _indirect_matrix_node_index(actual_nodes[matrix_name])
+            matrix_node = actual_nodes[matrix_name]
+            index = _indirect_matrix_node_index(matrix_node)
+            mode = _indirect_matrix_node_mode(matrix_node)
             for effect_name in effects:
                 effect_matrix[effect_name] = index
+                effect_matrix_mode[effect_name] = mode
 
         attached = {}
         for name, stage in effect_stages.items():
             if stage < 0 or stage in attached:
                 continue
             attached[stage] = (name, effect_map.get(name),
-                               effect_matrix.get(name))
+                               effect_matrix.get(name),
+                               effect_matrix_mode.get(name, "OFFSET"))
         changed = False
         if material is not None:
             bmd = bm._ensure_indirect_collections(material)
@@ -8023,27 +8128,39 @@ def _absorb_indirect_node_edits(tree, model, material):
                         item = bmd.indirect_tevs[stage]
                         if (item.enabled
                                 or _int(item.matrix_id, 0) != 0
-                                or str(item.matrix_choice) != "1"):
+                                or str(item.matrix_choice) != "1"
+                                or bc.normalize_indirect_matrix_mode(
+                                    getattr(item, "matrix_mode", "OFFSET"))
+                                != "OFFSET"):
                             item.enabled = False
                             item.matrix_id = "0"
                             item.matrix_choice = "1"
+                            item.matrix_mode = "OFFSET"
                             changed = True
-                    for stage, (_name, map_idx, matrix_idx) in sorted(
-                            attached.items()):
+                    for stage, (_name, map_idx, matrix_idx,
+                                matrix_mode) in sorted(attached.items()):
                         item = bmd.indirect_tevs[stage]
                         if map_idx is None or matrix_idx is None:
                             # Detaching Map or Matrix from the Effect means
                             # None, mirroring a disconnected Texture Matrix.
                             if (item.enabled
                                     or _int(item.matrix_id, 0) != 0
-                                    or _int(item.matrix_choice, 0) != 1):
+                                    or _int(item.matrix_choice, 0) != 1
+                                    or bc.normalize_indirect_matrix_mode(
+                                        getattr(item, "matrix_mode", "OFFSET"))
+                                    != "OFFSET"):
                                 item.enabled = False
                                 item.matrix_id = "0"
                                 item.matrix_choice = "1"
+                                item.matrix_mode = "OFFSET"
                                 changed = True
                             continue
                         desired_map = max(0, min(3, int(map_idx)))
                         desired_matrix = max(1, min(3, int(matrix_idx)))
+                        desired_mode = bc.normalize_indirect_matrix_mode(
+                            matrix_mode)
+                        desired_raw = bc.indirect_matrix_id(
+                            desired_mode, desired_matrix)
                         stage_rec = bmd.indirect_stages[desired_map]
                         if not 0 <= _int(stage_rec.tex_map, 255) < 8:
                             stage_rec.tex_map = "0"
@@ -8052,12 +8169,16 @@ def _absorb_indirect_node_edits(tree, model, material):
                             stage_rec.tex_coord = "0"
                             changed = True
                         if (not item.enabled
-                                or _int(item.matrix_id, 0) != desired_matrix
+                                or _int(item.matrix_id, 0) != desired_raw
                                 or _int(item.matrix_choice, 0) != desired_matrix
+                                or bc.normalize_indirect_matrix_mode(
+                                    getattr(item, "matrix_mode", "OFFSET"))
+                                != desired_mode
                                 or _int(item.indirect_stage, 0) != desired_map):
                             item.enabled = True
                             item.indirect_stage = str(desired_map)
-                            item.matrix_id = str(desired_matrix)
+                            item.matrix_mode = desired_mode
+                            item.matrix_id = str(desired_raw)
                             item.matrix_choice = str(desired_matrix)
                             changed = True
                 finally:
@@ -9520,6 +9641,110 @@ def _indirect_matrix_effect_targets(tree, matrix_node):
     return result
 
 
+def _indirect_default_mode_for_stage(material, stage, info=None):
+    stage = _int(stage, -1)
+    if stage < 0:
+        return "OFFSET"
+    if info is None:
+        info = bm.indirect_default_info(material)
+    entries = list(info.get("TevStages") or [])
+    entry = (entries[stage] if stage < len(entries) else None) or {}
+    return bc.indirect_matrix_mode(_int(entry.get("IndTexMtxId", 0), 0))
+
+
+def _indirect_matrix_linked_modes(tree, node, material=None):
+    """``(stage, current_mode, default_mode)`` rows for linked effects."""
+    if material is None:
+        material = _material_for_node(node)
+    result = []
+    if material is None or tree is None or node is None:
+        return result
+    bmd = getattr(material, "bmd", None)
+    if bmd is None:
+        return result
+    info = bm.indirect_default_info(material)
+    for effect in _indirect_matrix_effect_targets(tree, node):
+        stage = _indirect_effect_node_stage(effect)
+        if stage < 0 or stage >= len(bmd.indirect_tevs):
+            continue
+        item = bmd.indirect_tevs[stage]
+        raw = _int(getattr(item, "matrix_id", 0), 0)
+        if bc.indirect_matrix_is_active(raw):
+            current = bc.indirect_matrix_mode(raw)
+        else:
+            current = bc.normalize_indirect_matrix_mode(
+                getattr(item, "matrix_mode", "OFFSET"))
+        default = _indirect_default_mode_for_stage(material, stage, info)
+        result.append((stage, current, default))
+    return result
+
+
+def _indirect_matrix_node_mode_is_default(material, tree, node):
+    if material is None or tree is None or node is None:
+        return True
+    linked = _indirect_matrix_linked_modes(tree, node, material)
+    if not linked:
+        return _indirect_matrix_node_mode(node) == "OFFSET"
+    return all(current == default for _stage, current, default in linked)
+
+
+def _reset_indirect_matrix_node(tree, material, node):
+    """Reset the node's matrix table and the S/T mode of its effects."""
+    if tree is None or material is None or node is None:
+        return False
+    index = _indirect_matrix_node_index(node)
+    changed = False
+    if (not bm.shader_parameter_is_default(
+            material, "indirectMatrix", index)
+            and bm.reset_indirect_matrix_parameter(material, index)):
+        changed = True
+    linked = _indirect_matrix_linked_modes(tree, node, material)
+    if linked:
+        bmd = bm._ensure_indirect_collections(material)
+        mode_changed = False
+        if bmd is not None:
+            bm.begin_sync()
+            try:
+                for stage, current, default in linked:
+                    if current == default:
+                        continue
+                    if stage >= len(bmd.indirect_tevs):
+                        continue
+                    item = bmd.indirect_tevs[stage]
+                    raw = _int(getattr(item, "matrix_id", 0), 0)
+                    if bc.indirect_matrix_is_active(raw):
+                        slot = bc.indirect_matrix_slot(raw, 1)
+                    else:
+                        slot = max(1, min(
+                            3, _int(item.matrix_choice, 1)))
+                    if item.enabled:
+                        item.matrix_mode = default
+                        item.matrix_choice = str(slot)
+                        item.matrix_id = str(
+                            bc.indirect_matrix_id(default, slot))
+                    else:
+                        item.matrix_mode = default
+                    mode_changed = True
+            finally:
+                bm.end_sync()
+        if mode_changed:
+            if not bm.write_indirect_props(material):
+                return changed
+            changed = True
+            try:
+                bm.update_indirect_preview(material)
+            except Exception:
+                pass
+    elif _set_indirect_matrix_node_mode(node, "OFFSET"):
+        changed = True
+    for item in tree.nodes:
+        if _is_stage_helper_node(item):
+            _refresh_helper_node(item)
+    _refresh_tev_inputs(tree)
+    _snapshot_structure(tree)
+    return changed
+
+
 def _apply_indirect_map_to_effects(tree, material, map_node, map_index):
     effects = _indirect_map_effect_targets(tree, map_node)
     if material is None or not effects:
@@ -9547,9 +9772,17 @@ def _apply_indirect_map_to_effects(tree, material, map_node, map_index):
                 item.indirect_stage = str(map_index)
                 changed = True
             if not item.enabled:
-                choice = max(1, min(3, _int(item.matrix_choice, 1)))
+                raw = _int(item.matrix_id, 0)
+                if bc.indirect_matrix_is_active(raw):
+                    mode = bc.indirect_matrix_mode(raw)
+                    choice = bc.indirect_matrix_slot(raw, 1)
+                else:
+                    mode = bc.normalize_indirect_matrix_mode(
+                        getattr(item, "matrix_mode", "OFFSET"))
+                    choice = max(1, min(3, _int(item.matrix_choice, 1)))
+                item.matrix_mode = mode
                 item.matrix_choice = str(choice)
-                item.matrix_id = str(choice)
+                item.matrix_id = str(bc.indirect_matrix_id(mode, choice))
                 item.enabled = True
                 changed = True
     finally:
@@ -9573,6 +9806,8 @@ def _apply_indirect_matrix_to_effects(tree, material, matrix_node,
     if bmd is None:
         return False
     matrix_index = max(1, min(3, int(matrix_index)))
+    mode = _indirect_matrix_node_mode(matrix_node)
+    raw_id = bc.indirect_matrix_id(mode, matrix_index)
     changed = False
     bm.begin_sync()
     try:
@@ -9581,11 +9816,55 @@ def _apply_indirect_matrix_to_effects(tree, material, matrix_node,
             if stage < 0 or stage >= len(bmd.indirect_tevs):
                 continue
             item = bmd.indirect_tevs[stage]
-            if (_int(item.matrix_id, 0) != matrix_index
+            if (not item.enabled
+                    or _int(item.matrix_id, 0) != raw_id
                     or _int(item.matrix_choice, 0) != matrix_index
-                    or not item.enabled):
+                    or bc.normalize_indirect_matrix_mode(
+                        getattr(item, "matrix_mode", "OFFSET")) != mode):
+                item.matrix_mode = mode
                 item.matrix_choice = str(matrix_index)
-                item.matrix_id = str(matrix_index)
+                item.matrix_id = str(raw_id)
+                item.enabled = True
+                changed = True
+    finally:
+        bm.end_sync()
+    if changed:
+        if not bm.write_indirect_props(material):
+            return False
+        try:
+            bm.update_indirect_preview(material)
+        except Exception:
+            pass
+    return changed
+
+
+def _apply_indirect_matrix_mode_to_effects(tree, material, matrix_node, mode):
+    """Switch every effect fed by *matrix_node* to Offset, S or T mode."""
+    effects = _indirect_matrix_effect_targets(tree, matrix_node)
+    if material is None or not effects:
+        return False
+    bmd = bm._ensure_indirect_collections(material)
+    if bmd is None:
+        return False
+    mode = bc.normalize_indirect_matrix_mode(mode)
+    matrix_index = _indirect_matrix_node_index(matrix_node)
+    raw_id = bc.indirect_matrix_id(mode, matrix_index)
+    changed = False
+    bm.begin_sync()
+    try:
+        for effect in effects:
+            stage = _indirect_effect_node_stage(effect)
+            if stage < 0 or stage >= len(bmd.indirect_tevs):
+                continue
+            item = bmd.indirect_tevs[stage]
+            if (not item.enabled
+                    or _int(item.matrix_id, 0) != raw_id
+                    or _int(item.matrix_choice, 0) != matrix_index
+                    or bc.normalize_indirect_matrix_mode(
+                        getattr(item, "matrix_mode", "OFFSET")) != mode):
+                item.matrix_mode = mode
+                item.matrix_choice = str(matrix_index)
+                item.matrix_id = str(raw_id)
                 item.enabled = True
                 changed = True
     finally:
@@ -9943,6 +10222,30 @@ class BMD_OT_tev_indirect_map_remove(Operator):
             pass
         _refresh_tev_inputs(tree)
         _snapshot_structure(tree)
+        return {"FINISHED"}
+
+
+class BMD_OT_tev_indirect_matrix_reset(Operator):
+    bl_idname = "bmd.tev_indirect_matrix_reset"
+    bl_label = "Reset Indirect Matrix"
+    bl_description = (
+        "Reset this matrix's values and exponent and its S/T mode to the "
+        "imported defaults")
+    bl_options = {"REGISTER", "UNDO"}
+
+    tree_name: StringProperty(options={"HIDDEN"})
+    node_name: StringProperty(options={"HIDDEN"})
+
+    def execute(self, context):
+        tree = bpy.data.node_groups.get(self.tree_name)
+        node = tree.nodes.get(self.node_name) if tree is not None else None
+        if node is None or node.bl_idname != "BMDTevIndirectMatrix":
+            return {"CANCELLED"}
+        material = _material_for_node(node)
+        if material is None or bm.material_data(material) is None:
+            return {"CANCELLED"}
+        if not _reset_indirect_matrix_node(tree, material, node):
+            return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -10990,7 +11293,8 @@ def _stage_copy_indirect_payload(data, stage_index):
                   "AddPrev": False, "UtcLod": False, "AlphaSel": 0}
     matrix_id = _int(effect.get("IndTexMtxId", 0), 0)
     map_index = _int(effect.get("TevStage", 0), 0)
-    active = 1 <= matrix_id <= 3 and 0 <= map_index < 4
+    active = (bc.indirect_matrix_is_active(matrix_id)
+              and 0 <= map_index < 4)
     payload = {
         "effect": effect,
         "active": active,
@@ -11019,9 +11323,10 @@ def _stage_copy_indirect_payload(data, stage_index):
             map_coord = copy.deepcopy(coords[map_texcoord])
     matrices = list(info.get("Matrices") or [])
     matrix_entry = None
-    if 0 <= matrix_id - 1 < len(matrices) and isinstance(
-            matrices[matrix_id - 1], dict):
-        matrix_entry = copy.deepcopy(matrices[matrix_id - 1])
+    matrix_slot = bc.indirect_matrix_slot(matrix_id, 1)
+    if 0 <= matrix_slot - 1 < len(matrices) and isinstance(
+            matrices[matrix_slot - 1], dict):
+        matrix_entry = copy.deepcopy(matrices[matrix_slot - 1])
     payload.update({
         "map_order": map_order,
         "map_scale": map_scale,
@@ -11211,7 +11516,8 @@ def _texcoord_stage_refs(data, exclude_stage=None):
 
 def _indirect_effect_enabled(effect):
     return (isinstance(effect, dict)
-            and 1 <= _int(effect.get("IndTexMtxId", 0), 0) <= 3)
+            and bc.indirect_matrix_is_active(
+                effect.get("IndTexMtxId", 0)))
 
 
 def _texcoord_indirect_refs(info, exclude_stage=None,
@@ -11383,7 +11689,7 @@ def _paste_stage_indirect_payload(data, info, stage_index, payload,
     scales = info["Scales"]
     matrices = info["Matrices"]
     other_maps = set()
-    other_matrix_ids = set()
+    other_matrix_slots = set()
     for index, effect in enumerate(stages[:16]):
         if index == stage_index or not _indirect_effect_enabled(effect):
             continue
@@ -11391,8 +11697,8 @@ def _paste_stage_indirect_payload(data, info, stage_index, payload,
         if 0 <= slot < 4:
             other_maps.add(slot)
         matrix_id = _int(effect.get("IndTexMtxId", 0), 0)
-        if 1 <= matrix_id <= 3:
-            other_matrix_ids.add(matrix_id)
+        if bc.indirect_matrix_is_active(matrix_id):
+            other_matrix_slots.add(bc.indirect_matrix_slot(matrix_id, 1))
     effect = payload.get("effect")
     if not isinstance(effect, dict):
         effect = {}
@@ -11439,10 +11745,12 @@ def _paste_stage_indirect_payload(data, info, stage_index, payload,
                 if not isinstance(map_scale, dict):
                     map_scale = {"ScaleS": 0, "ScaleT": 0}
                 scales[map_index] = copy.deepcopy(map_scale)
-            if 1 <= matrix_id <= 3 and matrix_id not in other_matrix_ids:
-                entry = payload.get("matrix_entry")
-                if isinstance(entry, dict):
-                    matrices[matrix_id - 1] = copy.deepcopy(entry)
+            if bc.indirect_matrix_is_active(matrix_id):
+                matrix_slot = bc.indirect_matrix_slot(matrix_id, 1)
+                if matrix_slot not in other_matrix_slots:
+                    entry = payload.get("matrix_entry")
+                    if isinstance(entry, dict):
+                        matrices[matrix_slot - 1] = copy.deepcopy(entry)
     active_any = any(_indirect_effect_enabled(item)
                      for item in stages[:16])
     if active_any:
@@ -12377,6 +12685,7 @@ _CLASSES = (
     BMD_OT_tev_indirect_map_set_texcoord,
     BMD_OT_tev_indirect_map_add,
     BMD_OT_tev_indirect_map_remove,
+    BMD_OT_tev_indirect_matrix_reset,
     BMD_OT_tev_indirect_matrix_set,
     BMD_OT_tev_indirect_matrix_add,
     BMD_OT_tev_indirect_matrix_remove,

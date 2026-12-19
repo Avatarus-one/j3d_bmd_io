@@ -3848,8 +3848,8 @@ def _move_stage_entry(values, source, target, fill=None):
 
 _INDIRECT_TEV_FIELDS = (
     "enabled", "indirect_stage", "format", "bias", "matrix_id",
-    "matrix_choice", "wrap_s", "wrap_t", "add_prev", "utc_lod",
-    "alpha_sel",
+    "matrix_choice", "matrix_mode", "wrap_s", "wrap_t", "add_prev",
+    "utc_lod", "alpha_sel",
 )
 
 
@@ -3897,6 +3897,7 @@ def move_tev_stage(material, source, target):
             default["enabled"] = False
             default["matrix_id"] = "0"
             default["matrix_choice"] = "1"
+            default["matrix_mode"] = "OFFSET"
             states = _move_stage_entry(states, source, target, default)
             begin_sync()
             try:
@@ -3938,6 +3939,7 @@ def _default_indirect_tev_state(values):
     state["bias"] = "0"
     state["matrix_id"] = "0"
     state["matrix_choice"] = "1"
+    state["matrix_mode"] = "OFFSET"
     state["wrap_s"] = "0"
     state["wrap_t"] = "0"
     state["add_prev"] = False
@@ -4171,17 +4173,19 @@ def _flush_editor_mute_traces():
         pass
 
 
-def flush_deferred_previews():
+def flush_deferred_previews(flush_editor=True):
     """Run preview node updates queued during a TEV tree update callback."""
     global _PREVIEW_DEFERRED
     if not _DEFERRED_PREVIEW_JOBS:
         _PREVIEW_DEFERRED = False
-        _flush_editor_mute_traces()
+        if flush_editor:
+            _flush_editor_mute_traces()
         return False
     jobs = list(_DEFERRED_PREVIEW_JOBS)
     _DEFERRED_PREVIEW_JOBS.clear()
     _PREVIEW_DEFERRED = False
     changed = False
+    touched = {}
     for name, kind, args in jobs:
         material = bpy.data.materials.get(name)
         if material is None:
@@ -4191,11 +4195,13 @@ def flush_deferred_previews():
                 layout = bool(args[0]) if args else True
                 if update_indirect_preview(material, layout=layout):
                     changed = True
+                    touched[name] = material
             elif kind == "texmtx_attach":
                 slot, matrix_index = args
                 if _attach_texture_matrix_preview(material, int(slot),
                                                   matrix_index):
                     changed = True
+                    touched[name] = material
             elif kind == "texcoord":
                 texcoords, identity, slot = args
                 data = material_data(material)
@@ -4207,18 +4213,24 @@ def flush_deferred_previews():
                         _remove_stale_texgen_nodes(tree, int(slot))
                     layout_material_tree(material)
                     changed = True
+                    touched[name] = material
             elif kind == "rewire":
                 if rewire_tev_preview(material, layout=True):
                     changed = True
+                    touched[name] = material
             elif kind == "mute":
                 indices = (list(args[0])
                            if args and isinstance(args[0], (list, tuple, set))
                            else list(args))
                 if update_tev_stages_after_mute(material, indices):
                     changed = True
+                    touched[name] = material
         except Exception:
             pass
-    _flush_editor_mute_traces()
+    for material in touched.values():
+        _mark_preview_synced(material)
+    if flush_editor:
+        _flush_editor_mute_traces()
     return changed
 
 
@@ -6284,6 +6296,7 @@ def _attach_texture_matrix_preview(material, slot, matrix_index):
     _attach_texgen(material, node, int(slot), info,
                    _current_indirect_offset(tree, int(slot)),
                    _material_unit_scale(material))
+    _mark_preview_synced(material)
     return True
 
 
@@ -6570,6 +6583,7 @@ def set_texture_slot_source(material, slot, kind, uv):
         update_indirect_preview(material)
     else:
         layout_material_tree(material)
+    _mark_preview_synced(material)
     return True
 
 
@@ -6637,6 +6651,7 @@ def set_texture_matrix(material, slot, matrix_index):
                                None if identity else int(matrix_index))
         else:
             _attach_texture_matrix_preview(material, slot, matrix_index)
+            _mark_preview_synced(material)
         return True
     mapping = _texture_matrix_map(material)
     key = str(int(slot))
@@ -6720,6 +6735,7 @@ def set_texture_matrix(material, slot, matrix_index):
             if identity:
                 _remove_stale_texgen_nodes(tree, int(slot))
         layout_material_tree(material)
+        _mark_preview_synced(material)
     return True
 
 
@@ -7679,11 +7695,14 @@ def _set_indirect_props(material, info):
                 stage.get("IndTexFormat", 0) or 0))))
             item.bias = str(max(0, min(7, int(
                 stage.get("IndTexBiasSel", 0) or 0))))
-            matrix_id = max(0, min(3, int(
+            raw_matrix_id = max(0, min(15, int(
                 stage.get("IndTexMtxId", 0) or 0)))
-            item.enabled = 1 <= matrix_id <= 3
-            item.matrix_id = str(matrix_id)
-            item.matrix_choice = str(matrix_id if matrix_id else 1)
+            active = bc.indirect_matrix_is_active(raw_matrix_id)
+            item.enabled = active
+            item.matrix_id = str(raw_matrix_id) if active else "0"
+            item.matrix_choice = str(
+                bc.indirect_matrix_slot(raw_matrix_id, 1))
+            item.matrix_mode = bc.indirect_matrix_mode(raw_matrix_id)
             item.wrap_s = str(max(0, min(6, int(
                 stage.get("IndTexWrapS", 0) or 0))))
             item.wrap_t = str(max(0, min(6, int(
@@ -7716,11 +7735,17 @@ def _collect_indirect(material):
                          "Exponent": int(item.exponent)})
     stages = []
     for item in bmd.indirect_tevs[:16]:
+        raw_matrix_id = _indirect_int(item.matrix_id, 0)
+        if not bc.indirect_matrix_is_active(raw_matrix_id):
+            raw_matrix_id = bc.indirect_matrix_id(
+                bc.normalize_indirect_matrix_mode(
+                    getattr(item, "matrix_mode", "OFFSET")),
+                _indirect_int(item.matrix_choice, 1))
         stages.append({
             "TevStage": int(item.indirect_stage),
             "IndTexFormat": int(item.format),
             "IndTexBiasSel": int(item.bias),
-            "IndTexMtxId": int(item.matrix_id) if item.enabled else 0,
+            "IndTexMtxId": raw_matrix_id if item.enabled else 0,
             "IndTexWrapS": int(item.wrap_s),
             "IndTexWrapT": int(item.wrap_t),
             "AddPrev": bool(item.add_prev),
@@ -7765,7 +7790,7 @@ def _indirect_valid(info):
         for stage in list(info.get("TevStages") or []):
             stage = stage or {}
             matrix_id = int(stage.get("IndTexMtxId", 0) or 0)
-            if not 0 <= matrix_id <= 3:
+            if matrix_id and not bc.indirect_matrix_is_active(matrix_id):
                 return False
             if not matrix_id:
                 continue
@@ -7988,11 +8013,18 @@ def indirect_effect_is_default(material, tev, info=None):
     if not (0 <= tev < len(entries)):
         return not bool(item.enabled)
     stage = entries[tev] or {}
-    matrix_id = max(0, min(3, _indirect_int(
+    matrix_id = max(0, min(15, _indirect_int(
         stage.get("IndTexMtxId"), 0)))
+    active = bc.indirect_matrix_is_active(matrix_id)
     return (
-        bool(item.enabled) == (1 <= matrix_id <= 3)
-        and _indirect_int(item.matrix_id, 0) == matrix_id
+        bool(item.enabled) == active
+        and _indirect_int(item.matrix_id, 0) == (
+            matrix_id if active else 0)
+        and _indirect_int(item.matrix_choice, 1) == (
+            bc.indirect_matrix_slot(matrix_id, 1))
+        and bc.normalize_indirect_matrix_mode(
+            getattr(item, "matrix_mode", "OFFSET")) == (
+            bc.indirect_matrix_mode(matrix_id))
         and _indirect_int(item.indirect_stage, 0) == max(
             0, min(3, _indirect_int(stage.get("TevStage"), 0)))
         and _indirect_int(item.format, 0) == max(
@@ -8075,6 +8107,8 @@ def indirect_matrix_is_default(material, matrix, info=None):
     )
 
 
+
+
 INDIRECT_MAPS_ADDED_PROP = "bmd_indirect_maps_added"
 INDIRECT_MATRICES_ADDED_PROP = "bmd_indirect_matrices_added"
 
@@ -8109,12 +8143,13 @@ def _indirect_used_matrices(material):
     for item in getattr(bmd, "indirect_tevs", ()):
         if not item.enabled:
             continue
-        try:
-            choice = int(item.matrix_choice)
-        except (TypeError, ValueError):
-            choice = 1
-        if choice not in (1, 2, 3):
-            choice = 1
+        raw = _indirect_int(getattr(item, "matrix_id", 0), 0)
+        if bc.indirect_matrix_is_active(raw):
+            choice = bc.indirect_matrix_slot(raw, 1)
+        else:
+            choice = _indirect_int(item.matrix_choice, 1)
+            if choice not in (1, 2, 3):
+                choice = 1
         used.add(choice)
     return used
 
@@ -8277,17 +8312,21 @@ def remove_indirect_matrix(material, matrix_id):
     begin_sync()
     try:
         for item in bmd.indirect_tevs:
-            try:
-                choice = int(item.matrix_choice)
-            except (TypeError, ValueError):
+            raw = _indirect_int(item.matrix_id, 0)
+            active = bc.indirect_matrix_is_active(raw)
+            mode = (bc.indirect_matrix_mode(raw) if active
+                    else bc.normalize_indirect_matrix_mode(
+                        getattr(item, "matrix_mode", "OFFSET")))
+            choice = (bc.indirect_matrix_slot(raw, 1) if active
+                      else _indirect_int(item.matrix_choice, 1))
+            if choice not in (1, 2, 3):
                 choice = 1
-            if item.enabled and (int(item.matrix_id) == matrix_id
-                                 or choice == matrix_id):
-                item.matrix_id = "1"
+            if choice == matrix_id:
+                if item.enabled and active:
+                    item.matrix_id = str(
+                        bc.indirect_matrix_id(mode, 1))
                 item.matrix_choice = "1"
-                changed = True
-            elif choice == matrix_id:
-                item.matrix_choice = "1"
+                item.matrix_mode = mode
                 changed = True
         current = [float(value) for value in item_matrix.matrix]
         if (len(current) != 6
@@ -8611,14 +8650,18 @@ def reset_indirect_effect_parameter(material, index):
         if not (0 <= tev < len(entries)):
             item.enabled = False
             item.matrix_id = "0"
-            item.matrix_choice = "0"
+            item.matrix_choice = "1"
+            item.matrix_mode = "OFFSET"
         else:
             stage = entries[tev] or {}
-            matrix_id = max(0, min(3, _indirect_int(
+            matrix_id = max(0, min(15, _indirect_int(
                 stage.get("IndTexMtxId"), 0)))
-            item.matrix_id = str(matrix_id)
-            item.matrix_choice = str(matrix_id if matrix_id else 1)
-            item.enabled = 1 <= matrix_id <= 3
+            active = bc.indirect_matrix_is_active(matrix_id)
+            item.matrix_id = str(matrix_id) if active else "0"
+            item.matrix_choice = str(
+                bc.indirect_matrix_slot(matrix_id, 1))
+            item.matrix_mode = bc.indirect_matrix_mode(matrix_id)
+            item.enabled = active
             item.indirect_stage = str(max(0, min(3, _indirect_int(
                 stage.get("TevStage"), 0))))
             item.format = str(max(0, min(3, _indirect_int(
@@ -12677,6 +12720,27 @@ def ensure_foreign_material_slots():
 
 
 @bpy.app.handlers.persistent
+def _flush_deferred_previews_handler(scene=None, depsgraph=None):
+    """Flush preview jobs as soon as the triggering dependency graph update ends.
+
+    TEV tree link edits queue material preview work inside BMDTevTree.update,
+    which runs during depsgraph evaluation before the operator records its
+    undo step.  Flushing here (outside the tree update callback) places the
+    updated preview and its signature inside that undo snapshot, so Undo/Redo
+    restores matching nodes instead of showing a stale preview and rebuilding
+    it a second time from the cleanup timer.
+    """
+    if _UNDO_BUSY or _UNDO_CLEANUP_RUNNING:
+        return
+    if not _DEFERRED_PREVIEW_JOBS:
+        return
+    try:
+        flush_deferred_previews(flush_editor=False)
+    except Exception:
+        pass
+
+
+@bpy.app.handlers.persistent
 def _texture_recovery_handler(scene=None, depsgraph=None):
     """Follow slot assignments; preview image swaps are ignored."""
     if _RECOVERY_UPDATING or _UNDO_BUSY:
@@ -12893,6 +12957,9 @@ def _sync_indirect_previews_after_undo():
         if material is None:
             _INDIRECT_UNDO_SYNC.pop(name, None)
             continue
+        current = _material_data_signature(material)
+        if current is not None and _INDIRECT_UNDO_SYNC.get(name) == current:
+            continue
         try:
             write_indirect_props(material)
         except Exception:
@@ -13039,6 +13106,8 @@ def install_texture_recovery():
     handlers = bpy.app.handlers.depsgraph_update_post
     if _texture_recovery_handler not in handlers:
         handlers.append(_texture_recovery_handler)
+    if _flush_deferred_previews_handler not in handlers:
+        handlers.append(_flush_deferred_previews_handler)
     for handlers in (bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
         if _undo_busy_pre not in handlers:
             handlers.append(_undo_busy_pre)
@@ -13085,6 +13154,8 @@ def uninstall_texture_recovery():
     handlers = bpy.app.handlers.depsgraph_update_post
     if _texture_recovery_handler in handlers:
         handlers.remove(_texture_recovery_handler)
+    if _flush_deferred_previews_handler in handlers:
+        handlers.remove(_flush_deferred_previews_handler)
     for handlers in (bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
         if _undo_busy_pre in handlers:
             handlers.remove(_undo_busy_pre)
@@ -13117,10 +13188,11 @@ def _indirect_stages(data):
     """Active indirect texture stages from the material's IND block.
 
     The block keeps one indirect entry per TEV stage (16 of them) and an
-    entry is only active when it names an indirect matrix (ids 1-3).  The
-    entry itself stores a small indirect-stage slot, the texture format, the
-    bias and the matrix id; the texcoord/texture pair used for the lookup
-    lives in ``indTexOrder[slot]``.
+    entry is only active when it names an indirect matrix in offset (1-3),
+    S-scale (5-7) or T-scale (9-11) mode.  The entry itself stores a small
+    indirect-stage slot, the texture format, the bias and the raw matrix id;
+    the texcoord/texture pair used for the lookup lives in
+    ``indTexOrder[slot]``.
     """
     raw = data.get("indirect")
     if not raw:
@@ -13148,18 +13220,22 @@ def _indirect_stages(data):
         if offset + 4 > len(blob):
             break
         slot, tex_format, bias, matrix = blob[offset:offset + 4]
-        if not 1 <= matrix <= 3 or slot >= stage_count:
+        if not bc.indirect_matrix_is_active(matrix) or slot >= stage_count:
             continue
+        matrix_slot = bc.indirect_matrix_slot(matrix, 1)
+        matrix_mode = bc.indirect_matrix_mode(matrix)
         texcoord, texmap = orders[slot]
         if texcoord == 0xFF or texmap == 0xFF:
             continue
-        values, exponent = matrices[matrix - 1]
+        values, exponent = matrices[matrix_slot - 1]
         stages.append({
             "tev_stage": tev_stage,
             "stage_slot": int(slot),
             "format": int(tex_format),
             "bias": int(bias),
-            "matrix": int(matrix),
+            "matrix": int(matrix_slot),
+            "matrix_id": int(matrix),
+            "matrix_mode": matrix_mode,
             "texcoord": int(texcoord),
             "texmap": int(texmap),
             "scale_s": int(scales[slot][0]),
@@ -13486,18 +13562,49 @@ def _attach_indirect_offset(material, node, slot, info, offset, unit_scale,
                    indirect_slot=slot_id)
 
 
+def _indirect_coord_source(target_node):
+    """Current sampling coordinate vector feeding a target texture node.
+
+    When an indirect UV Add node is already attached, its first input is the
+    unmodified texgen/mapping coordinate; otherwise the texture's Vector link
+    is that coordinate.  Returned as a socket or a constant (x, y, z) tuple.
+    """
+    socket = (target_node.inputs.get("Vector")
+              if target_node is not None else None)
+    if socket is None:
+        return (0.0, 0.0, 0.0)
+    if not socket.is_linked:
+        try:
+            return tuple(float(value) for value in socket.default_value)
+        except Exception:
+            return (0.0, 0.0, 0.0)
+    source_node = socket.links[0].from_node
+    if (source_node.type == "VECT_MATH" and source_node.operation == "ADD"
+            and source_node.name.startswith("bmd_indirect_uv")):
+        add = source_node
+        if add.inputs[0].is_linked:
+            return add.inputs[0].links[0].from_socket
+        try:
+            return tuple(float(value) for value in add.inputs[0].default_value)
+        except Exception:
+            return (0.0, 0.0, 0.0)
+    return socket.links[0].from_socket
+
+
 def _indirect_offset(tree, texture_node, slot, info, location,
                      color_slot=None, target_node=None):
     """Create or refresh the offset chain of one GX indirect lookup.
 
-    The sampled texel is biased, multiplied by the 2x3 indirect matrix (which
-    is already scaled by the stored exponent) and then added to the TEV
-    texcoord.  GX offsets are expressed in fixed-point texture units of the
-    target texcoord's texture scale (its width/height), with T pointing down;
-    the preview multiplies by 255/size and negates T because its target UV is
-    already V-flipped into Blender's V-up space.  For the 8-bit indirect
-    format GX reads the texture as ``(A, B, G) = (S, T, U)``; the smaller
-    formats read ``(R, A, B)``.
+    The sampled texel is biased and, in Offset mode, multiplied by the 2x3
+    indirect matrix (which is already scaled by the stored exponent) before
+    being added to the TEV texcoord.  GX offsets are expressed in fixed-point
+    texture units of the target texcoord's texture scale (its width/height),
+    with T pointing down; the preview multiplies by 255/size and negates T
+    because its target UV is already V-flipped into Blender's V-up space.
+    In S/T scale modes the matrix coefficients are ignored: the sampled S or
+    T value (times the matrix exponent) scales both texture coordinates.
+    For the 8-bit indirect format GX reads the texture as
+    ``(A, B, G) = (S, T, U)``; the smaller formats read ``(R, A, B)``.
 
     Every part of the chain lives in a stable ``bmd_it{stage}_{role}`` node.
     Existing nodes are reused and only their inputs/constants are refreshed;
@@ -13550,6 +13657,63 @@ def _indirect_offset(tree, texture_node, slot, info, location,
         tag(node, role)
         return node.outputs[0]
 
+    def bind_vec(socket, value):
+        if value is None:
+            value = (0.0, 0.0, 0.0)
+        if isinstance(value, (tuple, list)):
+            if socket.is_linked:
+                for link in list(socket.links):
+                    tree.links.remove(link)
+            try:
+                socket.default_value = tuple(
+                    float(item) for item in value[:3])
+            except Exception:
+                pass
+            return
+        if socket.is_linked and socket.links[0].from_socket == value:
+            return
+        for link in list(socket.links):
+            tree.links.remove(link)
+        tree.links.new(value, socket)
+
+    def ensure_vmath(role, operation, first, second, location, label=None):
+        name = prefix + role
+        node = tree.nodes.get(name)
+        if node is not None and (node.type != "VECT_MATH"
+                                 or node.operation != operation):
+            tree.nodes.remove(node)
+            node = None
+        if node is None:
+            node = tree.nodes.new("ShaderNodeVectorMath")
+            _hide_node_options(node)
+            node.operation = operation
+        node.location = location
+        if label:
+            node.label = label
+        bind_vec(node.inputs[0], first)
+        bind_vec(node.inputs[1], second)
+        tag(node, role)
+        return node.outputs["Vector"]
+
+    def ensure_combine(role, location, x_value, y_value, z_value,
+                       label=None):
+        name = prefix + role
+        node = tree.nodes.get(name)
+        if node is not None and node.type != "COMBXYZ":
+            tree.nodes.remove(node)
+            node = None
+        if node is None:
+            node = tree.nodes.new("ShaderNodeCombineXYZ")
+            _hide_node_options(node)
+        node.location = location
+        if label:
+            node.label = label
+        bind(node.inputs["X"], x_value)
+        bind(node.inputs["Y"], y_value)
+        bind(node.inputs["Z"], z_value)
+        tag(node, role)
+        return node.outputs["Vector"]
+
     def ensure_separate():
         name = prefix + "sep"
         node = tree.nodes.get(name)
@@ -13566,9 +13730,20 @@ def _indirect_offset(tree, texture_node, slot, info, location,
         tag(node, "sep")
         return node
 
+    if "matrix_mode" in info:
+        mode = bc.normalize_indirect_matrix_mode(info.get("matrix_mode"))
+    else:
+        mode = bc.indirect_matrix_mode(info.get("matrix_id", 1))
     values = info.get("ind_matrix") or (0.5, 0.0, 0.0, 0.0, 0.5, 0.0)
-    use_s = abs(values[0]) >= 1e-9 or abs(values[3]) >= 1e-9
-    use_t = abs(values[1]) >= 1e-9 or abs(values[4]) >= 1e-9
+    if mode == "S":
+        # S/T modes ignore the matrix coefficients; the channel named by the
+        # mode supplies the scale factor.
+        use_s, use_t = True, False
+    elif mode == "T":
+        use_s, use_t = False, True
+    else:
+        use_s = abs(values[0]) >= 1e-9 or abs(values[3]) >= 1e-9
+        use_t = abs(values[1]) >= 1e-9 or abs(values[4]) >= 1e-9
 
     tex_format = int(info.get("format", 0) or 0)
     # IndTexBiasSel subtracts 0.5 from the sampled coordinates for every
@@ -13578,12 +13753,12 @@ def _indirect_offset(tree, texture_node, slot, info, location,
     if tex_format == 0:                     # GX_ITF_8: (A, B, G) = S, T, U
         if use_s and texture_node is not None:
             s_raw = texture_node.outputs["Alpha"]
-        if use_t:
+        if use_t and texture_node is not None:
             t_raw = ensure_separate().outputs["Blue"]
     else:                                   # GX_ITF_5/4/3: (R, A, B)
         if use_t and texture_node is not None:
             t_raw = texture_node.outputs["Alpha"]
-        if use_s:
+        if use_s and texture_node is not None:
             s_raw = ensure_separate().outputs["Red"]
 
     bias = int(info.get("bias", 0) or 0)
@@ -13630,6 +13805,55 @@ def _indirect_offset(tree, texture_node, slot, info, location,
     if use_t:
         t_raw = scale_sample(t_raw, info.get("scale_t", 0), -40.0, "t")
         t_raw = wrap_sample(t_raw, info.get("wrap_t", 0), -80.0, "t")
+
+    def finish(result):
+        # Remove only the parts of this stage that the new settings dropped.
+        # The bump-alpha raster chain shares the bmd_it{stage}_ prefix but is
+        # owned by the TEV raster inputs, not by the indirect lookup math.
+        leftovers = []
+        for node in tree.nodes:
+            if not node.name.startswith(prefix):
+                continue
+            if node.name[len(prefix):] in used:
+                continue
+            if node.name.startswith(prefix + "bump"):
+                continue
+            leftovers.append(node.name)
+        for name in leftovers:
+            node = tree.nodes.get(name)
+            if node is not None:
+                try:
+                    tree.nodes.remove(node)
+                except (ReferenceError, RuntimeError):
+                    pass
+        return result
+
+    if mode in ("S", "T"):
+        sample_socket = s_raw if mode == "S" else t_raw
+        try:
+            exponent = max(-16, min(15, int(info.get("exponent", 0) or 0)))
+        except (TypeError, ValueError):
+            exponent = 0
+        # GX multiplies the wrapped texcoord by (sample_byte / 256) * 2^exp.
+        # Preview samples are normalized byte / 255, hence the 255/256 term.
+        factor = (2.0 ** exponent) * (255.0 / 256.0)
+        k_socket = ensure_math(
+            "sample_k", "MULTIPLY",
+            sample_socket if sample_socket is not None else 0.0,
+            factor, (x + 700.0, y - 80.0), label="Scale Factor")
+        # The sampled scale multiplies both coordinates.  Blender's UV V axis
+        # is flipped against GX T, so scaling T about 0 becomes scaling V
+        # about the top edge: offset = (u * k, (v - 1) * k, 0).
+        source = _indirect_coord_source(target_node)
+        sub = ensure_vmath("uv_sub", "SUBTRACT", source, (0.0, 1.0, 0.0),
+                           (x + 860.0, y - 200.0), label="GX V flip")
+        axes = ensure_combine("uv_k", (x + 860.0, y - 320.0),
+                              k_socket, k_socket, 0.0,
+                              label="Scale XY")
+        offset_socket = ensure_vmath(
+            "uv_mul", "MULTIPLY", sub, axes,
+            (x + 1040.0, y - 200.0), label="Scale UV")
+        return finish(offset_socket)
 
     # Matrix math lives in a reusable ``indMtx N`` node group.  Editing the
     # indirect matrix only updates the constants inside that group; neither
@@ -13694,26 +13918,7 @@ def _indirect_offset(tree, texture_node, slot, info, location,
     scale_node.inputs[1].default_value = (scale_x, scale_y, 1.0)
     tag(scale_node, "offset_scale")
 
-    # Remove only the parts of this stage that the new settings dropped.
-    # The bump-alpha raster chain shares the bmd_it{stage}_ prefix but is
-    # owned by the TEV raster inputs, not by the indirect lookup math.
-    leftovers = []
-    for node in tree.nodes:
-        if not node.name.startswith(prefix):
-            continue
-        if node.name[len(prefix):] in used:
-            continue
-        if node.name.startswith(prefix + "bump"):
-            continue
-        leftovers.append(node.name)
-    for name in leftovers:
-        node = tree.nodes.get(name)
-        if node is not None:
-            try:
-                tree.nodes.remove(node)
-            except (ReferenceError, RuntimeError):
-                pass
-    return scale_node.outputs["Vector"]
+    return finish(scale_node.outputs["Vector"])
 
 
 def _uv_node(tree, material, index, slot=None):
@@ -14196,6 +14401,14 @@ TEV_CONTEXT_STAGE_PROP = "bmd_tev_context_stage"
 def _indirect_entry_active(entry):
     if not entry:
         return False
+    mode = str(entry.get("matrix_mode") or "")
+    if not mode:
+        raw = entry.get("matrix_id", entry.get("matrix", 0))
+        mode = bc.indirect_matrix_mode(raw)
+    if bc.normalize_indirect_matrix_mode(mode) in ("S", "T"):
+        # S/T modes ignore the matrix coefficients; the sampled channel and
+        # the selected matrix's exponent always produce an offset.
+        return True
     values = entry.get("ind_matrix") or ()
     try:
         return not all(abs(float(value)) < 1e-9 for value in values)
@@ -14211,8 +14424,9 @@ def _indirect_context_signature(entry):
     # readout, never the sampled UV offset.  Keeping them out of the key
     # avoids needlessly splitting/rebuilding the target texture context when
     # Bump Alpha changes.
-    keys = ("format", "bias", "matrix", "texcoord", "texmap",
-            "scale_s", "scale_t", "wrap_s", "wrap_t", "exponent")
+    keys = ("format", "bias", "matrix", "matrix_id", "matrix_mode",
+            "texcoord", "texmap", "scale_s", "scale_t", "wrap_s",
+            "wrap_t", "exponent")
 
     def norm(value):
         if isinstance(value, (list, tuple)):
@@ -14645,23 +14859,35 @@ def _apply_indirect_offsets(material, data, stages, slot_nodes,
         if target_node is None:
             continue
         matrix_values = indirect.get("ind_matrix") or ()
-        try:
-            if all(abs(float(value)) < 1e-9 for value in matrix_values):
-                # A zero matrix adds no offset.  Skip the whole sample branch
-                # instead of leaving a dead texture/swizzle chain behind.
-                continue
-        except (TypeError, ValueError):
-            pass
+        if "matrix_mode" in indirect:
+            matrix_mode = bc.normalize_indirect_matrix_mode(
+                indirect.get("matrix_mode"))
+        else:
+            matrix_mode = bc.indirect_matrix_mode(
+                indirect.get("matrix_id", 1))
+        if matrix_mode == "OFFSET":
+            try:
+                if all(abs(float(value)) < 1e-9 for value in matrix_values):
+                    # A zero offset matrix adds no offset.  Skip the whole
+                    # sample branch instead of leaving dead nodes behind.
+                    continue
+            except (TypeError, ValueError):
+                pass
         map_slot = int(indirect["texmap"])
         if not 0 <= map_slot < 8:
             continue
         texcoord = int(indirect["texcoord"])
-        try:
-            has_channels = any(
-                abs(float(matrix_values[index])) >= 1e-9
-                for index in (0, 1, 3, 4))
-        except (IndexError, TypeError, ValueError):
+        if matrix_mode in ("S", "T"):
+            # S/T modes always read the sampled channel, even when the
+            # stored matrix coefficients are all zero.
             has_channels = True
+        else:
+            try:
+                has_channels = any(
+                    abs(float(matrix_values[index])) >= 1e-9
+                    for index in (0, 1, 3, 4))
+            except (IndexError, TypeError, ValueError):
+                has_channels = True
         # A texture sampled by any TEV Stage is owned by that Stage.  The
         # Indirect lookup gets an independent texture node and its own
         # texcoord chain, never a link into the Stage's MTX/UV nodes.
@@ -14921,6 +15147,7 @@ def update_indirect_preview(material, layout=True):
             # Value edits and UV/texgen swaps keep every existing node in
             # place; only newly created nodes are inserted into free slots.
             _restore_and_place_new_nodes(tree, snapshot)
+    _mark_preview_synced(material)
     return True
 
 
@@ -15982,6 +16209,7 @@ def build_import_nodes(material, data, images, scale=0.01, samplers=None):
     if not stages:
         build_standard_material_nodes(material, data, images)
         sync_frontface_culling(material)
+        _mark_preview_synced(material)
         return
 
     tex_names = data.get("texNames") or [None] * 8
@@ -16025,6 +16253,7 @@ def build_import_nodes(material, data, images, scale=0.01, samplers=None):
 
     _build_tev_chain(material, data, anchor, slot_nodes, stages, special,
                      blend_kind, bsdf, stage_nodes=stage_nodes)
+    _mark_preview_synced(material)
 
 
 def rebuild_tev_preview(material):

@@ -864,13 +864,20 @@ INDIRECT_BIAS_ITEMS = [
      "Shift the vertical and depth offsets by -0.5"),
     ("7", "All", "Shift all sampled offsets by -0.5"),
 ]
-# Keep the disabled entry first so existing .blend files keep their saved
-# enum index.  The editor never offers it; effects are removed with Remove.
+# Keep the disabled entry first and the three offset entries next so existing
+# .blend files keep their saved enum indices.  The remaining values are the
+# GX S-scale (5-7) and T-scale (9-11) forms of the same three matrix slots.
 INDIRECT_MATRIX_ITEMS = [
     ("0", "None", "Indirect matrix disabled"),
-    ("1", "Matrix 0", "Use indirect matrix 0"),
-    ("2", "Matrix 1", "Use indirect matrix 1"),
-    ("3", "Matrix 2", "Use indirect matrix 2"),
+    ("1", "Matrix 0", "Use indirect matrix 0 as a UV offset"),
+    ("2", "Matrix 1", "Use indirect matrix 1 as a UV offset"),
+    ("3", "Matrix 2", "Use indirect matrix 2 as a UV offset"),
+    ("5", "Matrix 0 (S)", "Scale coordinates by the S sample with matrix 0"),
+    ("6", "Matrix 1 (S)", "Scale coordinates by the S sample with matrix 1"),
+    ("7", "Matrix 2 (S)", "Scale coordinates by the S sample with matrix 2"),
+    ("9", "Matrix 0 (T)", "Scale coordinates by the T sample with matrix 0"),
+    ("10", "Matrix 1 (T)", "Scale coordinates by the T sample with matrix 1"),
+    ("11", "Matrix 2 (T)", "Scale coordinates by the T sample with matrix 2"),
 ]
 # Dropdown values for active effects.  ``matrix_id`` keeps the full list
 # (including None) for old-file compatibility; the editor stores this one.
@@ -879,6 +886,74 @@ INDIRECT_MATRIX_CHOICES = [
     ("2", "Matrix 1", "Use indirect matrix 1"),
     ("3", "Matrix 2", "Use indirect matrix 2"),
 ]
+INDIRECT_MATRIX_MODES = ("OFFSET", "S", "T")
+INDIRECT_MATRIX_MODE_ITEMS = [
+    ("OFFSET", "Offset",
+     "Add the matrix result to both texture coordinates"),
+    ("S", "S",
+     "Scale both coordinates by the sampled S value"),
+    ("T", "T",
+     "Scale both coordinates by the sampled T value"),
+]
+# Raw GX IndTexMtxId values: Off (0), offset matrices (1-3),
+# S-scale matrices (5-7) and T-scale matrices (9-11).
+INDIRECT_ACTIVE_MATRIX_IDS = frozenset((1, 2, 3, 5, 6, 7, 9, 10, 11))
+
+
+def indirect_matrix_is_active(value):
+    """True when *value* is a usable GX IndTexMtxId (not Off)."""
+    try:
+        return int(value) in INDIRECT_ACTIVE_MATRIX_IDS
+    except (TypeError, ValueError):
+        return False
+
+
+def indirect_matrix_mode(value):
+    """GX scale mode (``OFFSET``, ``S`` or ``T``) for a raw IndTexMtxId."""
+    try:
+        raw = int(value)
+    except (TypeError, ValueError):
+        return "OFFSET"
+    if 5 <= raw <= 7:
+        return "S"
+    if 9 <= raw <= 11:
+        return "T"
+    return "OFFSET"
+
+
+def normalize_indirect_matrix_mode(value):
+    """Return a supported matrix mode identifier (default ``OFFSET``)."""
+    mode = str(value or "OFFSET").upper()
+    return mode if mode in INDIRECT_MATRIX_MODES else "OFFSET"
+
+
+def indirect_matrix_slot(value, default=1):
+    """1-based matrix slot (1-3) selected by a raw IndTexMtxId."""
+    try:
+        raw = int(value)
+    except (TypeError, ValueError):
+        return default
+    if 1 <= raw <= 3:
+        return raw
+    if 5 <= raw <= 7:
+        return raw - 4
+    if 9 <= raw <= 11:
+        return raw - 8
+    return default
+
+
+def indirect_matrix_id(mode, slot):
+    """Raw IndTexMtxId combining a matrix mode with slot 1-3."""
+    mode = normalize_indirect_matrix_mode(mode)
+    try:
+        slot = max(1, min(3, int(slot)))
+    except (TypeError, ValueError):
+        slot = 1
+    if mode == "S":
+        return slot + 4
+    if mode == "T":
+        return slot + 8
+    return slot
 INDIRECT_SCALE_ITEMS = [
     (str(index), f"{1 << index}x", f"Multiply the sample by {1 << index}")
     for index in range(9)
@@ -1539,7 +1614,37 @@ def _indirect_matrix_choice_changed(self, context):
             return
         blender_mat.begin_sync()
         try:
-            self.matrix_id = self.matrix_choice
+            mode = normalize_indirect_matrix_mode(
+                getattr(self, "matrix_mode", "OFFSET"))
+            try:
+                slot = int(self.matrix_choice)
+            except (TypeError, ValueError):
+                slot = 1
+            self.matrix_mode = mode
+            self.matrix_id = str(indirect_matrix_id(mode, slot))
+            self.enabled = True
+        finally:
+            blender_mat.end_sync()
+        blender_mat.schedule_indirect_update(self.id_data)
+    except Exception:
+        pass
+
+
+def _indirect_matrix_mode_changed(self, context):
+    """Mode switch: keep the matrix slot and update the raw GX matrix id."""
+    try:
+        from . import blender_mat
+        if blender_mat.sync_suppressed():
+            return
+        blender_mat.begin_sync()
+        try:
+            mode = normalize_indirect_matrix_mode(self.matrix_mode)
+            try:
+                slot = int(self.matrix_choice)
+            except (TypeError, ValueError):
+                slot = 1
+            self.matrix_mode = mode
+            self.matrix_id = str(indirect_matrix_id(mode, slot))
             self.enabled = True
         finally:
             blender_mat.end_sync()
@@ -1626,10 +1731,14 @@ def _indirect_enabled_changed(self, context):
         blender_mat.begin_sync()
         try:
             if self.enabled:
-                if int(self.matrix_id) == 0:
-                    choice = str(self.matrix_choice)
-                    self.matrix_id = (choice if choice in
-                                      {"1", "2", "3"} else "1")
+                if not indirect_matrix_is_active(self.matrix_id):
+                    mode = normalize_indirect_matrix_mode(self.matrix_mode)
+                    try:
+                        slot = int(self.matrix_choice)
+                    except (TypeError, ValueError):
+                        slot = 1
+                    self.matrix_mode = mode
+                    self.matrix_id = str(indirect_matrix_id(mode, slot))
             else:
                 self.matrix_id = "0"
         finally:
@@ -2219,6 +2328,12 @@ class BMDIndirectTevStage(PropertyGroup):
         description="2x3 matrix that converts the sampled offsets into the "
                     "UV offset",
         update=_indirect_matrix_choice_changed, options=set())
+    matrix_mode: EnumProperty(
+        name="Matrix Mode", items=INDIRECT_MATRIX_MODE_ITEMS,
+        default="OFFSET",
+        description="Apply the matrix as a UV offset, or scale the texture "
+                    "coordinates by the sampled S or T value",
+        update=_indirect_matrix_mode_changed, options=set())
     wrap_s: EnumProperty(
         name="Wrap Horizontal", items=INDIRECT_WRAP_ITEMS, default="0",
         description="Wrap mode for the horizontal sample coordinate",
