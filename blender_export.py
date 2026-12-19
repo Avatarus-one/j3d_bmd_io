@@ -11,6 +11,9 @@ import zlib
 
 import bpy
 import numpy as np
+from bpy.props import BoolProperty, StringProperty
+from bpy.types import Operator
+from bpy_extras.io_utils import ExportHelper
 
 from . import blender_common as bc
 from . import bmd_metadata
@@ -1377,3 +1380,86 @@ class _MaterialCollector:
             for t in mat3.required_uv_sets(d):
                 if mesh.loop_uvs[t] is None:
                     mesh.loop_uvs[t] = np.zeros((len(mesh.faces) * 3, 2), np.float32)
+
+
+class EXPORT_OT_bmd(Operator, ExportHelper):
+    """Export meshes (and their armature) as a J3D BMD3 model"""
+    bl_idname = "export_scene.bmd"
+    bl_label = "Export BMD"
+    bl_options = set()
+
+    filename_ext = ".bmd"
+    filter_glob: StringProperty(default="*.bmd", options={"HIDDEN"})
+
+    convert_units: BoolProperty(
+        name="Convert Units", default=True,
+        description="Convert Blender units to J3D model units (scale 100). ")
+    use_selection: BoolProperty(name="Selected Only", default=True,
+                                description="Export only selected objects (select the armature and meshes)")
+    apply_modifiers: BoolProperty(name="Apply Modifiers", default=False,
+                                  description="Apply modifiers (except armature) before exporting")
+    # Plain text field on purpose: a FILE_PATH property adds a browse button, and Blender cannot
+    # open a file selector from inside the (already open) export file selector.
+    source_file: StringProperty(name="Original BMD", default="",
+                                description="Path of the file this model was imported from. Only needed "
+                                            "when the path remembered at import no longer exists; used "
+                                            "to restore textures that are gone from Blender")
+    allow_missing_textures: BoolProperty(name="Allow Missing Textures", default=False,
+                                         description="Export even if textures of the imported model "
+                                                     "are gone (shifts texture indices!)")
+
+    def invoke(self, context, _event):
+        mesh = bc.export_target_mesh(context, "bmd")
+        self.convert_units = bc.saved_convert_units(context, mesh)
+        last = bc.last_export_path(mesh, "bmd")
+        fallback = mesh.name if mesh is not None else "model"
+        self.filepath = last or bpy.path.ensure_ext(fallback, self.filename_ext)
+        result = ExportHelper.invoke(self, context, _event)
+        self.convert_units = bc.saved_convert_units(context, mesh)
+        return result
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.prop(self, "convert_units")
+        layout.prop(self, "use_selection")
+        layout.prop(self, "apply_modifiers")
+        layout.prop(self, "source_file")
+        layout.prop(self, "allow_missing_textures")
+
+    def execute(self, context):
+        from .j3d.common import J3DError
+        scale = 100.0 if self.convert_units else 1.0
+        armatures, meshes, valid = bc.bmd_export_objects(
+            context, self.use_selection)
+
+        if not valid:
+            self.report({"ERROR"}, bc.BMD_NO_MESH_ERROR)
+            return {"CANCELLED"}
+
+        owner = armatures[0] if armatures else (
+            meshes[0] if meshes else None)
+        formats = bc.ensure_vertex_formats(owner) if owner is not None else None
+        if formats is not None:
+            position_format = formats.position_format
+            normal_format = formats.normal_format
+            uv_format = formats.uv_format
+            position_frac = formats.position_frac
+            normal_frac = formats.normal_frac
+            uv_frac = formats.uv_frac
+        else:
+            position_format = normal_format = uv_format = "AUTO"
+            position_frac, normal_frac, uv_frac = 6, 14, 14
+        try:
+            export_bmd(
+                context, self.filepath, scale, self.use_selection,
+                self.apply_modifiers, self.source_file,
+                self.allow_missing_textures, True,
+                self.report, False, False,
+                position_format, normal_format, uv_format,
+                position_frac, normal_frac, uv_frac)
+        except (ExportError, J3DError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        bc.remember_convert_units(context, self.convert_units, owner)
+        return {"FINISHED"}

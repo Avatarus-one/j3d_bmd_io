@@ -321,12 +321,11 @@ def _draw_textures_content(layout, mat, owner):
                 selector, owner, slot, owner_index, owner_slot.image)
             type_cell = row.row(align=True)
             type_cell.ui_units_x = 4.6
-            # Unused textures keep their own generator; the selector must
-            # stay editable for them instead of keying off active stages.
-            type_cell.enabled = bool(bm._slot_texcoords_for(mat, data, slot))
+            # Every material texture slot can choose its TEV texcoord source,
+            # defaulting to UV0 even before the slot is used by a TEV stage.
             type_cell.menu(
                 TEXTURE_SOURCE_MENUS[slot].__name__,
-                text=bm.texture_slot_source_label(mat, slot) or "\u2014",
+                text=bm.texture_slot_source_label(mat, slot),
                 icon=bm.texture_slot_source_icon(mat, slot, owner))
             matrix_index = bm.texture_matrix_index(mat, slot)
             matrix_label = (bm.texture_matrix_short_label(data, matrix_index)

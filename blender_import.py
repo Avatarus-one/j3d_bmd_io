@@ -9,6 +9,10 @@ import zlib
 
 import bpy
 import numpy as np
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty,
+                       StringProperty)
+from bpy.types import Operator, OperatorFileListElement, PropertyGroup
+from bpy_extras.io_utils import ImportHelper
 from mathutils import Matrix
 
 from . import blender_common as bc
@@ -676,3 +680,356 @@ def _create_mesh_object(coll, arm_obj, bone_names, bmd, md, materials, base, sca
                 groups[joint] = vg
             vg.add(verts_idx, float(weight), "REPLACE")
     return obj
+
+
+_PENDING_BMD_IMPORT = None
+
+
+def _select_imported_model(context, arm):
+    """Leave the imported model active and selected after a BMD import.
+
+    Every sidebar panel resolves its target from the active/selected model.
+    Making the imported armature active (orange outline) instead of only
+    selected (red outline) keeps Vertex Formats, Textures and Animations on the
+    file that was just imported.
+    """
+    if arm is None:
+        return
+
+    view_layer = context.view_layer
+    for obj in view_layer.objects:
+        obj.select_set(False)
+
+    view_layer.objects.active = arm
+    arm.select_set(True)
+
+
+
+class IMPORT_OT_bmd(Operator, ImportHelper):
+    """Import a J3D BMD3/BDL4 model"""
+    bl_idname = "import_scene.bmd"
+    bl_label = "Import BMD"
+    bl_options = {"UNDO"}
+
+    filename_ext = ".bmd"
+    filter_glob: StringProperty(default="*.bmd;*.bdl", options={"HIDDEN"})
+    files: CollectionProperty(type=OperatorFileListElement, options={"HIDDEN", "SKIP_SAVE"})
+    directory: StringProperty(subtype="DIR_PATH", options={"HIDDEN"})
+
+    convert_units: BoolProperty(
+        name="Convert Units", default=True,
+        description="Convert J3D model units to Blender units (scale 0.01).")
+    import_meshes: BoolProperty(
+        name="Import Meshes", default=True,
+        description="Import the armature and mesh objects")
+    import_shaders: BoolProperty(
+        name="Import Shaders", default=True,
+        description="Import MAT3 TEV shaders")
+    bone_axis: EnumProperty(name="Bone Orientation", items=bc.BONE_AXIS_ITEMS, default="X")
+    import_textures: BoolProperty(name="Import Textures", default=True)
+    import_shape_keys: BoolProperty(
+        name="Import Shape Keys", default=True,
+        description="Import compatible BLS shape keys found next to the model")
+    import_animations: BoolProperty(
+        name="Import Animations", default=True,
+        description="Import BCK, BLK, BTP, BPK, BRK and BTK animations found "
+                    "next to the model (BLK needs successfully imported BLS "
+                    "shape keys)")
+
+    def invoke(self, context, event):
+        self.convert_units = bc.saved_convert_units(context)
+        return ImportHelper.invoke(self, context, event)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.prop(self, "convert_units")
+        bone_row = layout.row()
+        bone_row.enabled = self.import_meshes
+        bone_row.prop(self, "bone_axis")
+        layout.prop(self, "import_meshes")
+        layout.prop(self, "import_shaders")
+        layout.prop(self, "import_textures")
+        mesh_options = layout.column()
+        mesh_options.enabled = self.import_meshes
+        mesh_options.prop(self, "import_shape_keys")
+        mesh_options.prop(self, "import_animations")
+
+    def execute(self, context):
+        from . import blender_bti
+        from .j3d import model as j3d
+        from .j3d.common import J3DError
+        global _PENDING_BMD_IMPORT
+
+        scale = 0.01 if self.convert_units else 1.0
+        paths = []
+        if self.files:
+            paths = [os.path.join(self.directory, f.name) for f in self.files]
+        if not paths:
+            paths = [self.filepath]
+
+        if self.import_textures:
+            missing = []
+            suggested = None
+            files = []
+            for p in paths:
+                try:
+                    with open(p, "rb") as handle:
+                        textures = j3d.parse_textures(handle.read(), load_data=False)
+                    names, folder = blender_bti.check_external_textures(textures, p)
+                except (OSError, J3DError) as exc:
+                    self.report({"ERROR"}, f"{os.path.basename(p)}: {exc}")
+                    return {"CANCELLED"}
+
+                external_names = list(dict.fromkeys(
+                    t.name for t in textures if t.external))
+                files.append({
+                    "path": p,
+                    "external": external_names,
+                    "missing": names,
+                })
+                for name in names:
+                    if name not in missing:
+                        missing.append(name)
+                if names and suggested is None and folder is not None:
+                    suggested = folder
+
+            if missing and not bpy.app.background:
+                _PENDING_BMD_IMPORT = {
+                    "paths": paths,
+                    "scale": scale,
+                    "bone_axis": self.bone_axis,
+                    "import_textures": self.import_textures,
+                    "import_meshes": self.import_meshes,
+                    "import_shaders": self.import_shaders,
+                    "import_shape_keys": self.import_shape_keys,
+                    "import_animations": self.import_animations,
+                    "convert_units": self.convert_units,
+                    "files": files,
+                    "missing": missing,
+                    "suggested": suggested,
+                }
+                try:
+                    bpy.ops.import_scene.bmd_texc("INVOKE_DEFAULT")
+                except RuntimeError as exc:
+                    # The dialog could not be shown; keep going with placeholders.
+                    consumed = _PENDING_BMD_IMPORT is None
+                    _PENDING_BMD_IMPORT = None
+                    if consumed:
+                        return {"FINISHED"}
+                    self.report({"WARNING"},
+                                "Import Settings could not be shown; missing external "
+                                f"textures will use placeholders: {exc}")
+                else:
+                    return {"FINISHED"}
+
+        last_arm = None
+        for p in paths:
+            try:
+                arm = import_bmd(
+                    context, p, scale, self.bone_axis,
+                    self.import_textures, report=self.report,
+                    import_meshes=self.import_meshes,
+                    import_shaders=self.import_shaders)
+            except J3DError as exc:
+                self.report({"ERROR"}, f"{os.path.basename(p)}: {exc}")
+                return {"CANCELLED"}
+
+            last_arm = arm
+
+            bls_imported = None
+            if self.import_meshes and self.import_shape_keys:
+                from . import bls_import
+                bls_imported = bls_import.import_shape_keys_for_bmd(
+                    context, arm, p, scale, report=self.report)
+
+            if self.import_meshes and self.import_animations:
+                from . import anim_import_ui
+                try:
+                    count = anim_import_ui.import_animations_for_bmd(
+                        context, arm, p, scale, report=self.report,
+                        bls_ok=bool(bls_imported))
+                except Exception as exc:
+                    self.report({"WARNING"},
+                                f"{os.path.basename(p)}: animation import "
+                                f"failed: {exc}")
+                else:
+                    if count:
+                        self.report(
+                            {"INFO"},
+                            f"{os.path.basename(p)}: imported {count} "
+                            "animation file(s)")
+
+        _select_imported_model(context, last_arm)
+        bc.remember_convert_units(context, self.convert_units, last_arm)
+        return {"FINISHED"}
+
+
+class BMDImportFileState(PropertyGroup):
+    expanded: BoolProperty(default=True)
+
+
+class IMPORT_OT_bmd_texc(Operator):
+    bl_idname = "import_scene.bmd_texc"
+    bl_label = "Import Settings"
+    bl_description = "Choose the folder that contains the external .bti textures"
+    bl_options = {"UNDO", "INTERNAL"}
+
+    texc_dir: StringProperty(
+        name="texc Path", subtype="DIR_PATH", default="",
+        description="Path to external .bti textures (Normally inside STG_00)")
+    file_states: CollectionProperty(type=BMDImportFileState, options={"HIDDEN"})
+
+    @classmethod
+    def poll(cls, context):
+        return bool(_PENDING_BMD_IMPORT)
+
+    def invoke(self, context, _event):
+        pending = _PENDING_BMD_IMPORT
+        self.texc_dir = str(pending["suggested"]) if pending and pending.get("suggested") else ""
+        self.file_states.clear()
+        if pending:
+            files = pending.get("files") or [
+                {"path": path} for path in pending.get("paths", ())]
+            for _info in files:
+                self.file_states.add()
+        return context.window_manager.invoke_props_dialog(
+            self, width=560, confirm_text="Import")
+
+    def draw(self, context):
+        layout = self.layout
+        pending = _PENDING_BMD_IMPORT
+
+        if not pending:
+            layout.label(text="No pending BMD import", icon="ERROR")
+            return
+
+        from . import blender_bti
+
+        files = pending.get("files")
+        if not files:
+            # Compatibility with a pending import created before the tree was added.
+            files = [{
+                "path": path,
+                "external": list(pending.get("missing", ())),
+                "missing": list(pending.get("missing", ())),
+            } for path in pending.get("paths", ())]
+
+        section = layout.box()
+        section.label(text="External Textures", icon="IMAGE_DATA")
+        section.label(text="This BMD file references external textures:")
+
+        tree = section.box()
+        for index, info in enumerate(files):
+            if index:
+                tree.separator()
+
+            state = self.file_states[index] if index < len(self.file_states) else None
+            expanded = state.expanded if state is not None else True
+
+            header = tree.row(align=True)
+            header.alignment = "LEFT"
+            if state is not None:
+                header.prop(
+                    state, "expanded", text=os.path.basename(info["path"]),
+                    icon="TRIA_DOWN" if expanded else "TRIA_RIGHT", emboss=False)
+            else:
+                header.label(
+                    text=os.path.basename(info["path"]),
+                    icon="TRIA_DOWN" if expanded else "TRIA_RIGHT")
+            if not expanded:
+                continue
+
+            external = info.get("external") or ()
+            if not external:
+                row = tree.row(align=True)
+                row.label(text="", icon="BLANK1")
+                row.label(text="No external textures", icon="INFO")
+                continue
+
+            availability = blender_bti.texture_availability(
+                info["path"], external, self.texc_dir or None)
+            for name in external:
+                row = tree.row(align=True)
+                row.label(text="", icon="BLANK1")
+                row.label(text=name, icon="IMAGE_DATA")
+                status = row.row()
+                status.alignment = "RIGHT"
+                if availability.get(name) is not None:
+                    status.label(text="OK", icon="CHECKMARK")
+                else:
+                    status.label(text="missing", icon="ERROR")
+
+        section.separator()
+        field = section.column()
+        field.use_property_split = True
+        field.prop(self, "texc_dir")
+
+    def execute(self, context):
+        global _PENDING_BMD_IMPORT
+        from .j3d.common import J3DError
+
+        pending = _PENDING_BMD_IMPORT
+        if not pending:
+            self.report({"ERROR"}, "No pending BMD import")
+            return {"CANCELLED"}
+
+        texc_dir = self.texc_dir.strip() or None
+        if texc_dir and not os.path.isdir(texc_dir):
+            self.report({"WARNING"},
+                        f"texc folder not found: {texc_dir}; missing textures will use "
+                        "placeholders")
+            texc_dir = None
+
+        last_arm = None
+        for path in pending["paths"]:
+            try:
+                arm = import_bmd(
+                    context, path, pending["scale"], pending["bone_axis"],
+                    pending["import_textures"], report=self.report,
+                    texc_dir=texc_dir,
+                    import_meshes=pending.get("import_meshes", True),
+                    import_shaders=pending.get("import_shaders", True))
+            except J3DError as exc:
+                _PENDING_BMD_IMPORT = None
+                self.report({"ERROR"}, f"{os.path.basename(path)}: {exc}")
+                return {"CANCELLED"}
+
+            last_arm = arm
+
+            bls_imported = None
+            if (pending.get("import_meshes", True)
+                    and pending.get("import_shape_keys", True)):
+                from . import bls_import
+                bls_imported = bls_import.import_shape_keys_for_bmd(
+                    context, arm, path, pending["scale"],
+                    report=self.report)
+
+            if (pending.get("import_meshes", True)
+                    and pending.get("import_animations", True)):
+                from . import anim_import_ui
+                try:
+                    count = anim_import_ui.import_animations_for_bmd(
+                        context, arm, path, pending["scale"],
+                        report=self.report,
+                        bls_ok=bool(bls_imported))
+                except Exception as exc:
+                    self.report({"WARNING"},
+                                f"{os.path.basename(path)}: animation import "
+                                f"failed: {exc}")
+                else:
+                    if count:
+                        self.report(
+                            {"INFO"},
+                            f"{os.path.basename(path)}: imported {count} "
+                            "animation file(s)")
+
+        _PENDING_BMD_IMPORT = None
+        _select_imported_model(context, last_arm)
+        bc.remember_convert_units(
+            context, pending.get("convert_units", True), last_arm)
+        return {"FINISHED"}
+
+    def cancel(self, context):
+        global _PENDING_BMD_IMPORT
+        _PENDING_BMD_IMPORT = None

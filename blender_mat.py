@@ -6400,7 +6400,11 @@ def _indirect_slot_entries(data, slot):
 
 
 def texture_slot_texcoords(data, slot):
-    """Texcoord generators read by one texture slot (TEV and Indirect)."""
+    """Texcoord generators read by TEV stages for one texture slot.
+
+    Indirect stages own their IndTexOrder texcoord and are intentionally not
+    included: the Textures tab only describes TEV-stage texture sampling.
+    """
     result = []
     orders = (data or {}).get("tevOrder") or []
     for stage_index, stage in _used_stages(data or {}):
@@ -6415,10 +6419,6 @@ def texture_slot_texcoords(data, slot):
             texcoord = int(orders[stage_index][0])
         except (IndexError, TypeError, ValueError):
             continue
-        if texcoord not in result:
-            result.append(texcoord)
-    for entry in _indirect_slot_entries(data, slot):
-        texcoord = int(entry["texcoord"])
         if texcoord not in result:
             result.append(texcoord)
     return result
@@ -6471,6 +6471,25 @@ def remember_texture_texcoord(material, slot, texcoord):
     _write_texture_texcoord_map(material, mapping)
 
 
+def _active_indirect_texcoords(data):
+    """Texcoord entries referenced by active Indirect stages."""
+    try:
+        used = {index for index, _stage in _used_stages(data or {})}
+        result = set()
+        for entry in _indirect_stages(data or {}):
+            if int(entry.get("tev_stage", -1)) not in used:
+                continue
+            try:
+                texcoord = int(entry.get("texcoord"))
+            except (TypeError, ValueError):
+                continue
+            if 0 <= texcoord < 8:
+                result.add(texcoord)
+        return result
+    except (TypeError, ValueError, KeyError):
+        return set()
+
+
 def _slot_texcoords_for(material, data, slot):
     result = texture_slot_texcoords(data, slot)
     if result:
@@ -6478,6 +6497,9 @@ def _slot_texcoords_for(material, data, slot):
     mapped = _texture_texcoord_map(material).get(str(int(slot)))
     coords = (data or {}).get("texCoord") or []
     if mapped is None or not 0 <= mapped < len(coords) or not coords[mapped]:
+        return []
+    if mapped in _active_indirect_texcoords(data):
+        # Never surface an Indirect stage's generator in the Textures tab.
         return []
     owners = _texcoord_owners(data or {}).get(mapped, set())
     if owners and owners != {int(slot)}:
@@ -6514,10 +6536,10 @@ def texture_slot_texcoord(material, data, slot):
 
 
 def texture_slot_source_label(material, slot):
-    """``UV0``/``Normal``/... for a texture's generator, or ``None``."""
+    """``UV0``/``Normal``/... for a texture's generator, or ``"UV0"``."""
     data = material_data(material)
     if data is None:
-        return None
+        return "UV0"
     for texcoord in _slot_texcoords_for(material, data, slot):
         info = _texgen_info(data, texcoord)
         if info.get("source") == 0:
@@ -6525,14 +6547,14 @@ def texture_slot_source_label(material, slot):
         kind = _texgen_kind_label(info)
         if kind:
             return kind
-    return None
+    return "UV0"
 
 
 def texture_slot_source_kind(material, slot):
     """Return ``(kind, uv_channel)`` for a texture slot's texgen source."""
     data = material_data(material)
     if data is None:
-        return None, None
+        return "UV", 0
     coords = data.get("texCoord") or []
     for texcoord in _slot_texcoords_for(material, data, slot):
         if not 0 <= texcoord < len(coords) or not coords[texcoord]:
@@ -6549,7 +6571,7 @@ def texture_slot_source_kind(material, slot):
         for identifier, value in _MATRIX_SOURCE_VALUES.items():
             if source == value:
                 return identifier, 0
-    return None, None
+    return "UV", 0
 
 
 def texture_slot_source_icon(material, slot, owner=None):
@@ -6559,8 +6581,6 @@ def texture_slot_source_icon(material, slot, owner=None):
         if bc.uv_channel_exists(material, channel, owner):
             return "UV"
         return "NOT_FOUND"
-    if kind is None:
-        return "NOT_FOUND"
     return "UV_DATA"
 
 
@@ -6569,10 +6589,6 @@ def set_texture_slot_source(material, slot, kind, uv):
     data = material_data(material)
     if data is None:
         return False
-    texcoords = _slot_texcoords_for(material, data, slot)
-    if not texcoords:
-        return False
-    remember_texture_texcoord(material, slot, texcoords[0])
     if kind == "UV":
         try:
             uv = max(0, min(7, int(uv)))
@@ -6583,8 +6599,18 @@ def set_texture_slot_source(material, slot, kind, uv):
         source = _MATRIX_SOURCE_VALUES.get(str(kind))
         if source is None:
             return False
+    texcoords = _slot_texcoords_for(material, data, slot)
+    created = False
+    if not texcoords:
+        index = texture_slot_texcoord(material, data, slot)
+        if index < 0:
+            return False
+        texcoords = [int(index)]
+        created = True
+    else:
+        remember_texture_texcoord(material, slot, texcoords[0])
     coords = list(data.get("texCoord") or [])
-    changed = False
+    changed = created
     for texcoord in texcoords:
         if not 0 <= texcoord < len(coords) or not coords[texcoord]:
             continue
@@ -6623,24 +6649,8 @@ def texture_matrix_index(material, slot):
     data = material_data(material)
     if not data:
         return None
-    orders = data.get("tevOrder") or []
-    for stage_index, stage in _used_stages(data):
-        if not _stage_uses_texture(stage):
-            continue
-        if (stage_index < len(orders) and orders[stage_index]
-                and int(orders[stage_index][1]) == int(slot)):
-            info = _texgen_info(data, int(orders[stage_index][0]))
-            index = info.get("matrix_index")
-            if index is None:
-                return None
-            index = int(index)
-            if info.get("matrix_post"):
-                index += bc.BTK_NORMAL_MATRIX_COUNT
-            return index
-    # A texture used only by an Indirect stage has its generator in the
-    # indirect texcoord entry, not in a TEV stage order.
-    for entry in _indirect_slot_entries(data, slot):
-        info = _texgen_info(data, int(entry["texcoord"]))
+    for texcoord in _slot_texcoords_for(material, data, slot):
+        info = _texgen_info(data, int(texcoord))
         index = info.get("matrix_index")
         if index is None:
             return None
@@ -6648,22 +6658,8 @@ def texture_matrix_index(material, slot):
         if info.get("matrix_post"):
             index += bc.BTK_NORMAL_MATRIX_COUNT
         return index
-    # A texture that no active stage currently samples keeps its own
-    # generator reference from the last assignment.
-    mapped = _texture_texcoord_map(material).get(str(int(slot)))
-    if mapped is not None:
-        coords = data.get("texCoord") or []
-        if 0 <= mapped < len(coords) and coords[mapped]:
-            info = _texgen_info(data, mapped)
-            index = info.get("matrix_index")
-            if index is None:
-                return None
-            index = int(index)
-            if info.get("matrix_post"):
-                index += bc.BTK_NORMAL_MATRIX_COUNT
-            return index
-    # A texture that no TEV/Indirect stage uses can still have a preview
-    # matrix assigned from the material panel.
+    # A texture that no TEV stage uses can still have a preview matrix
+    # assigned from the material panel.
     mapping = _texture_matrix_map(material)
     if str(int(slot)) in mapping:
         value = mapping[str(int(slot))]
@@ -6698,38 +6694,11 @@ def set_texture_matrix(material, slot, matrix_index):
                    and int(orders[stage_index][1]) == int(slot))]
     indirect_entries = _indirect_slot_entries(data, slot)
     if not stages and indirect_entries:
-        # The texture is sampled only through an Indirect stage.  Its matrix
-        # lives in the shared texcoord entry used by that lookup; changing it
-        # must not "adopt" an unused TEV stage (that corrupts the TEV graph).
-        coords = [entry for entry in (data.get("texCoord") or [])]
-        while len(coords) < 8:
-            coords.append(None)
-        if indirect_entries:
-            remember_texture_texcoord(
-                material, slot, int(indirect_entries[0]["texcoord"]))
-        changed = False
-        for entry in indirect_entries:
-            texcoord = int(entry["texcoord"])
-            if not 0 <= texcoord < len(coords) or not coords[texcoord]:
-                continue
-            row = list(coords[texcoord])
-            while len(row) < 3:
-                row.append(0xFF)
-            if int(row[2]) != source_value:
-                row[2] = source_value
-                changed = True
-            if changed:
-                coords[texcoord] = row
-        if not changed:
-            return True
-        data["texCoord"] = coords
-        _write_shader_data(material, data)
-        sync_shader_parameters(material, force=True,
-                               only=lambda prop: prop.startswith("tex"))
-        update_indirect_preview(material)
-        return True
+        # Indirect stages own their IndTexOrder generator; the Textures tab
+        # must not edit it.
+        return False
     if not stages:
-        # The texture is not sampled by any TEV/Indirect stage.  Keep the
+        # The texture is not sampled by any TEV stage.  Keep the
         # assignment for the preview and the panel instead of refusing it.
         mapping = _texture_matrix_map(material)
         mapping[str(int(slot))] = None if identity else int(matrix_index)

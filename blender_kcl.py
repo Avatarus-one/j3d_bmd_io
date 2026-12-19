@@ -12,6 +12,9 @@ import re
 
 import bpy
 import numpy as np
+from bpy.props import BoolProperty, IntProperty, StringProperty
+from bpy.types import Operator
+from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 from . import blender_common as bc
 from .j3d import kcl
@@ -254,3 +257,112 @@ def export_kcl(context, filepath, scale=100.0, use_selection=True, apply_modifie
     if report:
         report({"INFO"}, f"Wrote {len(tris)} collision triangles ({len(blob)} bytes) to "
                          f"{os.path.basename(filepath)}. Keep using the original room.plc.")
+
+
+class IMPORT_OT_kcl(Operator, ImportHelper):
+    """Import a Twilight Princess collision mesh (room.kcl, optionally with room.plc)"""
+    bl_idname = "import_scene.kcl"
+    bl_label = "Import KCL"
+    bl_options = {"UNDO"}
+
+    filename_ext = ".kcl"
+    filter_glob: StringProperty(default="*.kcl", options={"HIDDEN"})
+
+    convert_units: BoolProperty(
+        name="Convert Units", default=True,
+        description="Convert J3D units to Blender units (scale 0.01)")
+    plc_file: StringProperty(name="PLC File", default="",
+                             description="Attribute table (room.plc). Empty = the .plc next to the "
+                                         "file. Only used to describe the attributes")
+
+    def invoke(self, context, event):
+        self.convert_units = bc.saved_convert_units(context)
+        result = ImportHelper.invoke(self, context, event)
+        self.convert_units = bc.saved_convert_units(context)
+        return result
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.prop(self, "convert_units")
+        layout.prop(self, "plc_file")
+
+    def execute(self, context):
+        from .j3d.common import J3DError
+        scale = 0.01 if self.convert_units else 1.0
+        try:
+            obj = import_kcl(
+                context, self.filepath, scale, self.plc_file, self.report)
+        except J3DError as exc:
+            self.report({"ERROR"}, f"{os.path.basename(self.filepath)}: {exc}")
+            return {"CANCELLED"}
+
+        if obj is not None and "bmd_convert_units" in obj:
+            del obj["bmd_convert_units"]
+
+        bc.remember_convert_units(context, self.convert_units, obj)
+        return {"FINISHED"}
+
+
+class EXPORT_OT_kcl(Operator, ExportHelper):
+    """Export meshes as a Twilight Princess collision file (room.kcl). Keep the original room.plc"""
+    bl_idname = "export_scene.kcl"
+    bl_label = "Export KCL"
+    bl_options = set()
+
+    filename_ext = ".kcl"
+    filter_glob: StringProperty(default="*.kcl", options={"HIDDEN"})
+
+    convert_units: BoolProperty(
+        name="Convert Units", default=True,
+        description="Convert Blender units to J3D units (scale 100)")
+    use_selection: BoolProperty(name="Selected Only", default=True)
+    apply_modifiers: BoolProperty(name="Apply Modifiers", default=True)
+    default_attr: IntProperty(name="Default Attribute", default=0, min=0, max=65535,
+                              description="Attribute (row of room.plc) for faces that have no "
+                                          "KCL_<n> material")
+    keep_area: BoolProperty(name="Keep Original Area", default=True,
+                            description="Reuse the area and block size of the imported file when the "
+                                        "new geometry still fits into it")
+
+    def invoke(self, context, event):
+
+        kcl_objs, _valid = kcl_export_objects(
+            context, self.use_selection)
+        target = kcl_objs[0] if kcl_objs else None
+        self.convert_units = bc.saved_convert_units(context, target)
+
+        if target is not None:
+            mesh = target
+        else:
+            mesh = bc.export_target_mesh(context, "kcl")
+        last = bc.last_export_path(mesh, "kcl")
+        fallback = mesh.name if mesh is not None else "room"
+        self.filepath = last or bpy.path.ensure_ext(fallback, self.filename_ext)
+        result = ExportHelper.invoke(self, context, event)
+        self.convert_units = bc.saved_convert_units(context, target)
+        return result
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.prop(self, "convert_units")
+        layout.prop(self, "use_selection")
+        layout.prop(self, "apply_modifiers")
+        layout.prop(self, "default_attr")
+        layout.prop(self, "keep_area")
+
+    def execute(self, context):
+        from .j3d.common import J3DError
+        scale = 100.0 if self.convert_units else 1.0
+        objs, _valid = kcl_export_objects(
+            context, self.use_selection)
+        target = objs[0] if objs else None
+        try:
+            export_kcl(context, self.filepath, scale, self.use_selection,
+                                   self.apply_modifiers, self.default_attr, self.keep_area, self.report)
+        except (KclExportError, J3DError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        bc.remember_convert_units(context, self.convert_units, target)
+        return {"FINISHED"}

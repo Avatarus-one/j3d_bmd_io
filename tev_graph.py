@@ -249,9 +249,8 @@ def _texture_source_label_for_node(node):
     material = _material_for_node(node)
     if material is None:
         return "UV0"
-    label = bm.texture_slot_source_label(
+    return bm.texture_slot_source_label(
         material, _int(getattr(node, "texmap", 0), 0))
-    return label or "UV0"
 
 
 def _texture_source_icon_for_node(node):

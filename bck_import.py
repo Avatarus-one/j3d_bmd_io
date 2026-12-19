@@ -341,7 +341,6 @@ def import_bck(context, filepath, scale=0.01, set_scene_range=True, report=None,
     ad.action = action
 
     cyclic = bck.loop_mode == anim.LOOP_LOOP
-    sheared = []
 
     for j in range(njoints):
         bone = bones.get(j)
@@ -349,11 +348,8 @@ def import_bck(context, filepath, scale=0.01, set_scene_range=True, report=None,
         if bone is None:
             continue
 
-        shear = _key_joint(arm_obj, bone, samples[j], frames, s, fix,
-                           cyclic=cyclic)
-
-        if shear > 1e-4:
-            sheared.append(bone.name)
+        _key_joint(arm_obj, bone, samples[j], frames, s, fix,
+                   cyclic=cyclic)
 
     # Blender 4.4+ actions use slots.  Creating F-curves directly does not bind
     # the new slot to the armature, so the action would not be evaluated.
@@ -367,16 +363,6 @@ def import_bck(context, filepath, scale=0.01, set_scene_range=True, report=None,
         # Keep the closing frame in the action for the preview without making
         # it part of the played range.  The file repeats the first frame there.
         _add_closing_keys(action, frame_end + 1)
-
-    if sheared and report:
-        names = ", ".join(sheared[:8])
-
-        if len(sheared) > 8:
-            names += ", ..."
-
-        report({"WARNING"},
-               "Animation is approximate for joints with a non-uniform rest "
-               "scale (Blender pose bones cannot store shear): " + names)
 
     if set_scene_range:
         context.scene.frame_start = 0
