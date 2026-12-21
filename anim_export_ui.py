@@ -9,6 +9,7 @@ exported in one batch, optionally into ``bck`` / ``blk`` / ``btp`` / ``bpk`` /
 
 from __future__ import annotations
 
+import json
 import os
 
 import bpy
@@ -25,7 +26,6 @@ from . import anim_registry as registry_data
 from . import bck_export
 from . import blk_export
 from . import blender_common as bc
-from . import bls_export_ui
 from . import bpk_export
 from . import brk_export
 from . import btk_export
@@ -43,6 +43,37 @@ FORMAT_BTK = registry_data.FORMAT_BTK
 MAX_TREE_ROWS = 12
 MAX_KEY_ROWS = 8
 _SYNCING = False
+_BLS_KEY_SELECTION_PROP = "bmd_bls_export_keys"
+
+
+def _stored_key_selection(target):
+    """Return the per-mesh BLS key selection stored on *target*."""
+    if target is None:
+        return {}
+    raw = target.get(_BLS_KEY_SELECTION_PROP)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(name): bool(value) for name, value in data.items()}
+
+
+def _store_key_selection(settings, target=None):
+    """Store the current BLS key selection on *target* (per mesh)."""
+    target = (target if target is not None
+              else getattr(settings, "target", None))
+    if target is None or settings is None:
+        return
+    data = {item.name: bool(item.include) for item in settings.keys}
+    try:
+        target[_BLS_KEY_SELECTION_PROP] = json.dumps(
+            data, separators=(",", ":"))
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -55,6 +86,94 @@ def _get_settings(context=None):
     return getattr(scene, "bmd_anim_export_settings", None)
 
 
+def _animation_model_owners(context, settings=None):
+    """BMD settings owners for the animations selected in *settings*."""
+    owners = []
+
+    def add(obj):
+        if obj is None:
+            return
+        owner = None
+        if obj.type == "MESH":
+            arm = bc.target_armature(obj)
+            if arm is not None and bc.is_bmd_object(arm):
+                owner = arm
+            elif bc.is_bmd_object(obj):
+                owner = obj
+        elif obj.type == "ARMATURE" and bc.is_bmd_object(obj):
+            owner = obj
+        if owner is not None and owner not in owners:
+            owners.append(owner)
+
+    if settings is not None:
+        for item in settings.meshes:
+            if getattr(item, "include", True):
+                add(_mesh(item.name))
+    if not owners:
+        active = getattr(context, "active_object", None)
+        if active is not None:
+            add(active)
+        for obj in getattr(context, "selected_objects", ()) or ():
+            add(obj)
+    if not owners:
+        from . import bti_export
+        for arm in bti_export._context_bmd_armatures(context):
+            add(arm)
+    return owners
+
+
+def _export_archive_fallback(context=None, owners=None):
+    if owners is None:
+        owners = _animation_model_owners(context)
+    for owner in owners:
+        archive = bc.bmd_import_archive_dir(owner)
+        if archive:
+            return archive
+    return ""
+
+
+def _export_folder_fallback(context=None, owners=None):
+    """archive_dir, then bmd_last_export folder, then bmd_source folder."""
+    archive = _export_archive_fallback(context, owners)
+    if archive:
+        return archive
+    from . import bti_export
+    return bti_export.export_path_fallback(context)
+
+
+def _browse_dir_start_directory(current, context=None, mesh_name=""):
+    current = str(current or "").strip()
+    expanded = os.path.expanduser(current) if current else ""
+    if expanded:
+        absolute = os.path.abspath(expanded)
+        if os.path.isdir(absolute):
+            return os.path.join(absolute, "")
+    folder = ""
+    if mesh_name:
+        folder = _mesh_export_fallback(context, _mesh(mesh_name))
+    if not folder:
+        folder = _export_folder_fallback(context)
+    if folder and os.path.isdir(folder):
+        return os.path.join(os.path.abspath(folder), "")
+    return expanded
+
+
+def _selected_export_directory(selected):
+    selected = str(selected or "").strip()
+    if not selected:
+        return ""
+    expanded = os.path.expanduser(selected)
+    absolute = os.path.abspath(expanded)
+    if os.path.isdir(absolute):
+        return expanded
+    if os.path.isfile(absolute):
+        return os.path.dirname(absolute)
+    if (not selected.endswith(("/", "\\"))
+            and os.path.splitext(os.path.basename(selected))[1]):
+        return os.path.dirname(expanded)
+    return expanded
+
+
 def _mesh(name):
     obj = bpy.data.objects.get(name) if name else None
 
@@ -62,6 +181,82 @@ def _mesh(name):
         return None
 
     return obj
+
+
+def _mesh_item(settings, mesh_name):
+    if settings is None or not mesh_name:
+        return None
+    for item in settings.meshes:
+        if item.name == mesh_name:
+            return item
+    return None
+
+
+def _mesh_owner(mesh_obj):
+    if mesh_obj is None:
+        return None
+    return registry_data.owner_for(mesh_obj) or mesh_obj
+
+
+def _stored_anim_dir(mesh_obj):
+    owner = _mesh_owner(mesh_obj)
+    if owner is None:
+        return ""
+    folder = bc.anim_dir_value(owner)
+    if not folder and owner is not mesh_obj:
+        folder = bc.anim_dir_value(mesh_obj)
+    return folder
+
+
+def _mesh_export_fallback(context, mesh_obj):
+    """archive_dir, then last BMD export folder, then bmd_source folder."""
+    owner = _mesh_owner(mesh_obj)
+    if owner is None:
+        return ""
+    candidates = [owner]
+    if mesh_obj is not None and mesh_obj is not owner:
+        candidates.append(mesh_obj)
+    for candidate in candidates:
+        archive = bc.bmd_import_archive_dir(candidate)
+        if archive:
+            return archive
+    for candidate in candidates:
+        last = str(bc.last_export_path(candidate, "bmd") or "").strip()
+        if not last:
+            continue
+        path = os.path.abspath(os.path.expanduser(last))
+        folder = path if os.path.isdir(path) else os.path.dirname(path)
+        if folder:
+            return folder
+    for candidate in candidates:
+        source = str(candidate.get("bmd_source", "") or "").strip()
+        if not source:
+            continue
+        folder = os.path.dirname(os.path.abspath(os.path.expanduser(source)))
+        if folder:
+            return folder
+    return ""
+
+
+def _initial_mesh_folder(context, mesh_obj):
+    stored = _stored_anim_dir(mesh_obj)
+    if stored:
+        return stored
+    return _mesh_export_fallback(context, mesh_obj)
+
+
+def _mesh_folder_for_export(context, settings, mesh_name):
+    mesh_item = _mesh_item(settings, mesh_name)
+    if mesh_item is not None:
+        folder = bpy.path.abspath(str(mesh_item.folder or "")).strip()
+        if folder:
+            return folder
+    mesh_obj = _mesh(mesh_name)
+    stored = _stored_anim_dir(mesh_obj)
+    if stored:
+        return bpy.path.abspath(str(stored)).strip()
+    return bpy.path.abspath(
+        _mesh_export_fallback(context, mesh_obj)).strip()
 
 
 def _entry(mesh_obj, name):
@@ -233,7 +428,7 @@ def _store_keys(settings):
     mesh_obj = _mesh(settings.keys_mesh)
 
     if mesh_obj is not None:
-        bls_export_ui._store_key_selection(settings, mesh_obj)
+        _store_key_selection(settings, mesh_obj)
 
 
 def _key_include_changed(self, context):
@@ -261,7 +456,7 @@ def _populate_keys(settings, mesh_obj):
         settings.keys.clear()
         settings.active_key = 0
         settings.keys_mesh = mesh_obj.name if mesh_obj is not None else ""
-        stored = (bls_export_ui._stored_key_selection(mesh_obj)
+        stored = (_stored_key_selection(mesh_obj)
                   if mesh_obj is not None else {})
 
         if mesh_obj is not None and mesh_obj.data is not None:
@@ -274,6 +469,44 @@ def _populate_keys(settings, mesh_obj):
                     item.include = stored.get(block.name, True)
     finally:
         _SYNCING = previous
+
+
+def _sync_mesh_folder(settings, mesh_item, folder, set_field=False):
+    """Store one model's folder in anim_dir and keep its rows in sync."""
+    global _SYNCING
+
+    text = str(folder or "").strip()
+    mesh_obj = _mesh(mesh_item.name)
+    owner = _mesh_owner(mesh_obj)
+    previous = _SYNCING
+    _SYNCING = True
+
+    try:
+        if set_field and mesh_item.folder != text:
+            mesh_item.folder = text
+        if owner is not None:
+            try:
+                bc._set_bmd_model_path(owner, "anim_dir", text)
+            except Exception:
+                pass
+        if settings is not None and owner is not None:
+            for other in settings.meshes:
+                if other.name == mesh_item.name:
+                    continue
+                if _mesh_owner(_mesh(other.name)) == owner:
+                    if other.folder != text:
+                        other.folder = text
+    finally:
+        _SYNCING = previous
+
+
+def _mesh_folder_changed(self, context):
+    if _SYNCING:
+        return
+    settings = _get_settings(context)
+    if settings is None:
+        return
+    _sync_mesh_folder(settings, self, self.folder)
 
 
 def _active_row_changed(self, context):
@@ -312,6 +545,13 @@ class BMD_ANIM_ExportMeshItem(PropertyGroup):
         name="Export mesh", default=True,
         update=_mesh_include_changed, options=set())
     expanded: BoolProperty(name="Expanded", default=True, options=set())
+    folder: StringProperty(
+        name="Export Path",
+        description="Folder that receives this model's exported animations",
+        default="",
+        update=_mesh_folder_changed,
+        options=set(),
+    )
 
 
 class BMD_ANIM_ExportAnimItem(PropertyGroup):
@@ -340,37 +580,7 @@ class BMD_ANIM_ExportKeyItem(PropertyGroup):
         update=_key_include_changed, options=set())
 
 
-def _bck_target(settings):
-    """Mesh that owns the first BCK track in the export list."""
-    if settings is None:
-        return None
-
-    for item in settings.animations:
-        if FORMAT_BCK in item.types:
-            return _mesh(item.mesh_name)
-
-    return None
-
-
-def _convert_units_changed(self, context):
-    """Remember the user's Convert Units choice across dialogs."""
-    if _SYNCING:
-        return
-
-    settings = _get_settings(context)
-    bc.remember_convert_units(
-        context, self.convert_units, _bck_target(settings))
-
-
 class BMD_ANIM_ExportSettings(PropertyGroup):
-    folder: StringProperty(
-        name="Export Folder",
-        description="Folder that receives the exported .bck, .blk, .btp, .bpk, "
-                    ".brk and .btk files",
-        subtype="DIR_PATH",
-        default="",
-        options=set(),
-    )
     export_bck: BoolProperty(
         name="BCK",
         description="Export joint animations",
@@ -411,20 +621,6 @@ class BMD_ANIM_ExportSettings(PropertyGroup):
         description="Export texture matrix animations",
         default=True,
         update=_formats_changed,
-        options=set(),
-    )
-    arc_hierarchy: BoolProperty(
-        name="Create .arc hierarchy",
-        description="Write animations into bck/, blk/, btp/, bpk/, brk/ and "
-                    "btk/ sub-folders",
-        default=False,
-        options=set(),
-    )
-    convert_units: BoolProperty(
-        name="Convert Units",
-        description="Convert Blender units to J3D units (scale 100)",
-        default=True,
-        update=_convert_units_changed,
         options=set(),
     )
     bck_available: BoolProperty(default=True, options=set())
@@ -575,6 +771,7 @@ def _populate(settings, context):
             mesh_item.name = obj.name
             mesh_item.include = True
             mesh_item.expanded = True
+            mesh_item.folder = _initial_mesh_folder(context, obj)
 
             for entry, bck, blk, btp, bpk, brk, btk in rows:
                 has_bck = has_bck or bck
@@ -612,11 +809,6 @@ def _populate(settings, context):
             settings.selected_mesh = settings.meshes[0].name
             _populate_keys(settings, _mesh(settings.selected_mesh))
 
-        first_bck_mesh = next(
-            (_mesh(item.mesh_name) for item in settings.animations
-             if FORMAT_BCK in item.types), None)
-        settings.convert_units = bc.saved_convert_units(
-            context, first_bck_mesh)
     finally:
         _SYNCING = previous
 
@@ -673,18 +865,35 @@ class BMD_ANIM_UL_export_tree(UIList):
                 return
 
             row = layout.row(align=True)
-            row.alignment = "LEFT"
-            check = row.row(align=True)
+            split = row.split(factor=0.5, align=True)
+
+            left = split.column(align=True)
+            left_row = left.row(align=True)
+            left_row.alignment = "LEFT"
+            check = left_row.row(align=True)
             check.enabled = _mesh_can_export(settings, mesh_item.name)
             check.prop(mesh_item, "include", text="")
 
             if _mesh_animations(settings, mesh_item.name):
-                row.prop(
+                left_row.prop(
                     mesh_item, "expanded", text="",
                     icon=("TRIA_DOWN" if mesh_item.expanded else "TRIA_RIGHT"),
                     emboss=False)
 
-            row.label(text=mesh_item.name, icon="MESH_DATA")
+            left_row.label(text=mesh_item.name, icon="MESH_DATA")
+
+            right = split.column(align=True)
+            path_row = right.row(align=True)
+            path_row.prop(mesh_item, "folder", text="")
+            if hasattr(path_row, "operator"):
+                try:
+                    folder_op = path_row.operator(
+                        "export_anim.j3d_select_folder", text="",
+                        icon="FILEBROWSER")
+                except Exception:
+                    folder_op = None
+                if folder_op is not None and hasattr(folder_op, "mesh_name"):
+                    folder_op.mesh_name = mesh_item.name
             return
 
         if not (0 <= item.anim_index < len(settings.animations)):
@@ -758,7 +967,7 @@ def _selected_mesh_names(settings):
     return {item.name for item in settings.meshes if item.include}
 
 
-def _conflicting_export_paths(settings):
+def _conflicting_export_paths(settings, context=None):
     """File paths that would be written more than once with current checks."""
     if settings is None:
         return []
@@ -776,8 +985,9 @@ def _conflicting_export_paths(settings):
         if entry is None:
             continue
         name = registry_data.entry_display_name(entry)
+        folder = _mesh_folder_for_export(context, settings, item.mesh_name)
         for fmt in _visible_formats(settings, mesh_obj, entry):
-            path = _output_path(settings, name, fmt.lower())
+            path = _output_path(settings, name, fmt.lower(), folder)
             key = os.path.normcase(os.path.abspath(path))
             if key in seen:
                 if path not in conflicts:
@@ -796,13 +1006,9 @@ def _claim_export_path(path, claimed):
     return True
 
 
-def _output_path(settings, name, extension):
-    folder = bpy.path.abspath(settings.folder).strip()
-
-    if settings.arc_hierarchy:
-        folder = os.path.join(folder, extension)
-
-    return os.path.join(folder, f"{_safe_stem(name)}.{extension}")
+def _output_path(settings, name, extension, folder=None):
+    base = bpy.path.abspath(str(folder or "")).strip()
+    return os.path.join(base, extension, f"{_safe_stem(name)}.{extension}")
 
 
 def _export_bck_action(context, arm_obj, action, entry, path, scale,
@@ -845,7 +1051,7 @@ def _mesh_key_names(mesh_obj):
     if not names:
         return []
 
-    stored = bls_export_ui._stored_key_selection(mesh_obj)
+    stored = _stored_key_selection(mesh_obj)
 
     if not stored:
         return names
@@ -854,18 +1060,12 @@ def _mesh_key_names(mesh_obj):
 
 
 def _export_all(context, settings, operator):
-    folder = bpy.path.abspath(settings.folder).strip()
-
-    if not folder:
-        operator.report({"ERROR"}, "Select an export folder first")
-        return {"CANCELLED"}
-
     if not (settings.export_bck or settings.export_blk
             or settings.export_btp or settings.export_bpk
             or settings.export_brk or settings.export_btk):
         operator.report(
             {"ERROR"},
-            "Select BCK, BLK, BTP, BPK, BRK, BTK or any combination")
+            "No animation formats selected for export")
         return {"CANCELLED"}
 
     selected_meshes = {mesh_item.name for mesh_item in settings.meshes
@@ -888,10 +1088,22 @@ def _export_all(context, settings, operator):
         operator.report({"ERROR"}, "Select at least one animation to export")
         return {"CANCELLED"}
 
-    try:
-        os.makedirs(folder, exist_ok=True)
+    folders_by_mesh = {}
 
-        if settings.arc_hierarchy:
+    for mesh_name in sorted({job[0] for job in jobs}):
+        folder = _mesh_folder_for_export(context, settings, mesh_name)
+        if not folder:
+            operator.report(
+                {"ERROR"},
+                f"Select an export path first ({mesh_name})")
+            return {"CANCELLED"}
+        folders_by_mesh[mesh_name] = folder
+
+    export_folders = sorted(set(folders_by_mesh.values()))
+
+    try:
+        for folder in export_folders:
+            os.makedirs(folder, exist_ok=True)
             for fmt, enabled in ((FORMAT_BCK, settings.export_bck),
                                  (FORMAT_BLK, settings.export_blk),
                                  (FORMAT_BTP, settings.export_btp),
@@ -904,8 +1116,6 @@ def _export_all(context, settings, operator):
     except OSError as exc:
         operator.report({"ERROR"}, f"Could not create the export folder: {exc}")
         return {"CANCELLED"}
-
-    scale = 100.0 if settings.convert_units else 1.0
     claimed_paths = set()
     skipped_paths = []
     done_bck = set()
@@ -922,6 +1132,8 @@ def _export_all(context, settings, operator):
 
         if mesh_obj is None or entry is None:
             continue
+
+        mesh_folder = folders_by_mesh[mesh_name]
 
         if settings.export_bck:
             owner = registry_data.owner_for(mesh_obj)
@@ -946,12 +1158,15 @@ def _export_all(context, settings, operator):
                     done_bck.add(dedupe)
                     path = _output_path(
                         settings,
-                        registry_data.entry_display_name(entry), "bck")
+                        registry_data.entry_display_name(entry), "bck",
+                        mesh_folder)
                     if not _claim_export_path(path, claimed_paths):
                         skipped_paths.append(path)
                         break
 
                     try:
+                        scale = (100.0 if bc.saved_convert_units(
+                            context, owner) else 1.0)
                         _export_bck_action(
                             context, owner, action, entry, path, scale,
                             operator)
@@ -982,7 +1197,8 @@ def _export_all(context, settings, operator):
 
                 path = _output_path(
                     settings,
-                    registry_data.entry_display_name(entry), "blk")
+                    registry_data.entry_display_name(entry), "blk",
+                    mesh_folder)
                 if not _claim_export_path(path, claimed_paths):
                     skipped_paths.append(path)
                     break
@@ -1035,7 +1251,8 @@ def _export_all(context, settings, operator):
                     if pairs:
                         path = _output_path(
                             settings,
-                            registry_data.entry_display_name(entry), "btp")
+                            registry_data.entry_display_name(entry), "btp",
+                            mesh_folder)
                         if not _claim_export_path(path, claimed_paths):
                             skipped_paths.append(path)
                             continue
@@ -1094,7 +1311,8 @@ def _export_all(context, settings, operator):
                     if pairs:
                         path = _output_path(
                             settings,
-                            registry_data.entry_display_name(entry), "bpk")
+                            registry_data.entry_display_name(entry), "bpk",
+                            mesh_folder)
                         if not _claim_export_path(path, claimed_paths):
                             skipped_paths.append(path)
                             continue
@@ -1145,7 +1363,8 @@ def _export_all(context, settings, operator):
                     if register_entries or konst_entries:
                         path = _output_path(
                             settings,
-                            registry_data.entry_display_name(entry), "brk")
+                            registry_data.entry_display_name(entry), "brk",
+                            mesh_folder)
                         if not _claim_export_path(path, claimed_paths):
                             skipped_paths.append(path)
                             continue
@@ -1191,7 +1410,8 @@ def _export_all(context, settings, operator):
                     if entries:
                         path = _output_path(
                             settings,
-                            registry_data.entry_display_name(entry), "btk")
+                            registry_data.entry_display_name(entry), "btk",
+                            mesh_folder)
                         if not _claim_export_path(path, claimed_paths):
                             skipped_paths.append(path)
                             continue
@@ -1221,13 +1441,59 @@ def _export_all(context, settings, operator):
         operator.report({"ERROR"}, "Nothing was exported")
         return {"CANCELLED"}
 
-    settings.folder = folder
-    bc.remember_convert_units(
-        context, settings.convert_units, _bck_target(settings))
+    targets = ", ".join(export_folders)
     operator.report(
         {"INFO"},
-        f"Exported {written} animation file(s) to {folder}")
+        f"Exported {written} animation file(s) to {targets}")
     return {"FINISHED"}
+
+
+class BMD_ANIM_OT_select_export_folder(Operator):
+    bl_idname = "export_anim.j3d_select_folder"
+    bl_label = "Select Export Folder"
+    bl_description = "Choose this model's animation export folder"
+    bl_options = {"INTERNAL"}
+
+    filepath: StringProperty(name="Export Folder", subtype="DIR_PATH")
+    mesh_name: StringProperty(default="", options={"HIDDEN"})
+
+    def invoke(self, context, _event):
+        settings = _get_settings(context)
+        mesh_name = str(getattr(self, "mesh_name", "") or "")
+        item = _mesh_item(settings, mesh_name)
+        if item is None and not mesh_name:
+            if settings is not None:
+                item = _mesh_item(settings, settings.selected_mesh)
+                if item is None and len(settings.meshes):
+                    item = settings.meshes[0]
+        if item is not None:
+            current = str(item.folder or "")
+            self.filepath = _browse_dir_start_directory(
+                current, context, item.name)
+        else:
+            self.filepath = _browse_dir_start_directory("", context)
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        settings = _get_settings(context)
+        if settings is not None:
+            folder = _selected_export_directory(self.filepath)
+            mesh_name = str(getattr(self, "mesh_name", "") or "")
+            item = _mesh_item(settings, mesh_name)
+            if item is None and not mesh_name:
+                item = _mesh_item(settings, settings.selected_mesh)
+                if item is None and len(settings.meshes):
+                    item = settings.meshes[0]
+            if item is not None:
+                _sync_mesh_folder(settings, item, folder, set_field=True)
+        try:
+            for window in context.window_manager.windows:
+                for area in window.screen.areas:
+                    area.tag_redraw()
+        except Exception:
+            pass
+        return {"FINISHED"}
 
 
 class BMD_ANIM_OT_export(Operator):
@@ -1249,13 +1515,6 @@ class BMD_ANIM_OT_export(Operator):
             return {"CANCELLED"}
 
         _scan_scene(context)
-
-        if not settings.folder:
-            blend_path = bpy.data.filepath
-
-            if blend_path:
-                settings.folder = os.path.dirname(blend_path)
-
         _populate(settings, context)
         return context.window_manager.invoke_props_dialog(
             self, width=760, confirm_text="Export")
@@ -1285,8 +1544,6 @@ class BMD_ANIM_OT_export(Operator):
         if invalid_target:
             layout.label(text="Incorrect target", icon="ERROR")
 
-        layout.prop(settings, "folder", text="Export Folder")
-
         row = layout.row(align=True)
         row.alignment = "LEFT"
         # Six compact format cells so the row does not stretch across the
@@ -1304,12 +1561,6 @@ class BMD_ANIM_OT_export(Operator):
             cell = formats.row(align=True)
             cell.enabled = available
             cell.prop(settings, prop, text=label)
-
-        layout.prop(settings, "arc_hierarchy")
-
-        convert = layout.row()
-        convert.enabled = settings.export_bck
-        convert.prop(settings, "convert_units")
 
         layout.separator()
         layout.label(text="Animations", icon="ACTION")
@@ -1330,7 +1581,7 @@ class BMD_ANIM_OT_export(Operator):
                    for item in settings.animations):
             layout.label(text="Select at least one animation", icon="ERROR")
 
-        conflicts = _conflicting_export_paths(settings)
+        conflicts = _conflicting_export_paths(settings, context)
         if conflicts:
             names = ", ".join(os.path.basename(path) for path in conflicts)
             layout.label(text=f"Conflicting file names: {names}",
@@ -1372,6 +1623,7 @@ CLASSES = (
     BMD_ANIM_ExportSettings,
     BMD_ANIM_UL_export_tree,
     BMD_ANIM_UL_export_keys,
+    BMD_ANIM_OT_select_export_folder,
     BMD_ANIM_OT_export,
 )
 

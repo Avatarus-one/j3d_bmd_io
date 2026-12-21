@@ -4771,9 +4771,7 @@ def ensure_indirect_defaults(material):
     data = material_data(material)
     if data is None:
         return
-    recovered = _recover_indirect_from_source(material)
-    defaults["indirect"] = (recovered if recovered is not None
-                            else data.get("indirect"))
+    defaults["indirect"] = data.get("indirect")
     try:
         material[SHADER_DEFAULTS_PROP] = json.dumps(
             defaults, separators=(",", ":"))
@@ -7812,26 +7810,6 @@ def _indirect_valid(info):
         return False
 
 
-def _recover_indirect_from_source(material):
-    """Restore corrupt indirect data from the model's BMD source file."""
-    owner = _material_owner(material)
-    source = str(owner.get("bmd_source", "")) if owner is not None else ""
-    if not source or not os.path.isfile(source):
-        return None
-    try:
-        from .j3d import model as j3dmodel
-        with open(source, "rb") as handle:
-            model = j3dmodel.parse(handle.read())
-    except Exception:
-        return None
-    name = str(material.get("bmd_name") or bc.strip_blender_suffix(material.name))
-    try:
-        index = model.material_names.index(name)
-    except ValueError:
-        return None
-    return model.materials[index].get("indirect")
-
-
 INDIRECT_TEXGEN_NAMES = {
     0: "Position", 1: "Normal", 2: "Binormal", 3: "Tangent",
 }
@@ -8358,15 +8336,6 @@ def sync_indirect_properties(material, data=None):
         # between filling the editor and the first redraw.
         _write_shader_data(material, data)
     info = _indirect_info(data)
-    if not _indirect_valid(info):
-        recovered = _recover_indirect_from_source(material)
-        if recovered:
-            stored = material_data(material)
-            if stored is not None:
-                stored["indirect"] = recovered
-                _write_shader_data(material, stored)
-                data = stored
-                info = _indirect_info(data)
     _set_indirect_props(material, info)
     _mark_panel_synced(material, PANEL_SYNC_INDIRECT)
     _mark_panel_synced(material, PANEL_SYNC_INDIRECT_TEXCOORD)
@@ -8408,12 +8377,8 @@ def write_indirect_props(material, sync_tev=True):
     if active:
         info = _collect_indirect(material)
         if not _indirect_valid(info):
-            recovered = _recover_indirect_from_source(material)
-            if not recovered:
-                return False
-            info = _indirect_info({"indirect": recovered})
-            _set_indirect_props(material, info)
-        data["indirect"] = mat3_json._indirect_in(info).hex()
+            return False
+        data["indirect"] = mat3_json._indirect_in(info, strict=False).hex()
     else:
         # An enabled block without stages or TEV mappings is not a valid
         # indirect setup; keep the MAT3 block disabled until it is configured.
@@ -10984,10 +10949,39 @@ _TEXGEN_KINDS = {0: "Pos", 1: "Normal", 2: "Binormal", 3: "Tangent"}
 # does not matter); ViewProjmap uses the full view * model point transform.
 _TEXGEN_VIEW_EFFECTS = (1, 6, 7)        # ENVMAP_BASIC / ENVMAP_OLD / ENVMAP
 _TEXGEN_VIEW_POINT_EFFECTS = (3, 9)     # VIEWPROJMAP_BASIC / VIEWPROJMAP
+# J3DModelData flag UsePostTexMtx (0x20) selects calcPostTexMtx() instead of
+# calc().  In TP its loader enables that flag for BMDE/BMDV/BMWE/BMWR, plus
+# BMDP and the BMD3 branch of BMDL; Wind Waker's JSystem has no PostTexMtx
+# path at all.  BMDE/BMDV/BMWE also set the shape TexMtxLoadType 0x2000,
+# which loads the shape normal matrix into GX_TEXMTX0 and makes the final
+# texGen result identical to the ordinary calc() path for every effect.
+# Only the PostTexMtx folders without 0x2000 differ in the preview:
+# effects 1/6/7 have no view transform (the post matrix is SRT-only), while
+# effects 5/10/11 receive inverse(view) instead of the model matrix.
+_TEXGEN_POST_IDENTITY_FOLDERS = frozenset({"bmwr", "bmdp", "bmdl"})
+_TEXGEN_POST_INVERSE_EFFECTS = (5, 10, 11)
 
 
-def _texgen_view_mode(effect):
+def _preview_post_tex_mtx(material):
+    """True for folders using PostTexMtx without shape TexMtxLoadType 0x2000."""
+    owner = _material_preview_owner(material)
+    if owner is None:
+        return False
+    try:
+        folder = bc.bmd_folder_value(owner)
+    except Exception:
+        return False
+    return str(folder).strip().casefold() in _TEXGEN_POST_IDENTITY_FOLDERS
+
+
+def _texgen_view_mode(effect, post=False):
     """How the texgen source vector must be moved into view space."""
+    if post:
+        if effect in _TEXGEN_POST_INVERSE_EFFECTS:
+            return "inverse_vector"
+        if effect in _TEXGEN_VIEW_POINT_EFFECTS:
+            return "point"
+        return ""
     if effect in _TEXGEN_VIEW_POINT_EFFECTS:
         return "point"
     if effect in _TEXGEN_VIEW_EFFECTS:
@@ -11105,8 +11099,10 @@ def _ensure_texgen_group_interface(group, source):
 def _build_texgen_group_nodes(group, source, gen_type, view, final):
     """(Re)build the generated math inside *group*.
 
-    *view* is ``""`` (world space), ``"vector"`` (camera rotation only) or
-    ``"point"`` (full world to camera transform).  The group interface is
+    *view* is ``""`` (world space), ``"vector"`` (camera rotation only),
+    ``"point"`` (full world to camera transform) or ``"inverse_vector"``
+    (inverse camera rotation used by PostTexMtx folders without shape
+    TexMtxLoadType 0x2000 for effects 5/10/11).  The group interface is
     intentionally untouched: external links target its sockets, so recreating
     the interface would detach the group node.
     """
@@ -11140,7 +11136,29 @@ def _build_texgen_group_nodes(group, source, gen_type, view, final):
             return
         vector = geometry.outputs[output]
 
-    if view:
+    if view == "inverse_vector":
+        # PostTexMtx effects 5/10/11 receive inverse(view) rotation in JSystem.
+        # Convert the Blender world vector to J3D world axes (x, z, -y), apply
+        # the Blender-camera-space Z flip, rotate by inverse camera rotation
+        # through a CAMERA -> WORLD vector transform, then convert back to
+        # J3D world axes.
+        world_sep = group.nodes.new("ShaderNodeSeparateXYZ")
+        _hide_node_options(world_sep)
+        world_sep.location = (-1040.0, 0.0)
+        group.links.new(vector, world_sep.inputs["Vector"])
+        cam_in = group.nodes.new("ShaderNodeCombineXYZ")
+        cam_in.location = (-880.0, 0.0)
+        group.links.new(world_sep.outputs["X"], cam_in.inputs["X"])
+        group.links.new(world_sep.outputs["Z"], cam_in.inputs["Y"])
+        group.links.new(world_sep.outputs["Y"], cam_in.inputs["Z"])
+        transform = group.nodes.new("ShaderNodeVectorTransform")
+        transform.vector_type = "VECTOR"
+        transform.convert_from = "CAMERA"
+        transform.convert_to = "WORLD"
+        transform.location = (-700.0, 0.0)
+        group.links.new(cam_in.outputs["Vector"], transform.inputs["Vector"])
+        vector = transform.outputs["Vector"]
+    elif view:
         transform = group.nodes.new("ShaderNodeVectorTransform")
         transform.vector_type = "POINT" if view == "point" else "VECTOR"
         transform.convert_from = "WORLD"
@@ -11168,7 +11186,7 @@ def _build_texgen_group_nodes(group, source, gen_type, view, final):
     combine_position = group.nodes.new("ShaderNodeCombineXYZ")
     combine_position.location = (-40.0, 0.0)
     group.links.new(scaled("X", y=120.0), combine_position.inputs["X"])
-    if view:
+    if view in ("vector", "point"):
         group.links.new(scaled("Y"), combine_position.inputs["Y"])
         group.links.new(scaled("Z", -1.0, y=-120.0),
                         combine_position.inputs["Z"])
@@ -11224,7 +11242,8 @@ def _new_texgen_group(material, slot, info, kind, matrix, existing=None):
     source = int(info.get("source", 0) or 0)
     gen_type = info.get("gen_type")
     effect = _texgen_effect(matrix)[0]
-    view = _texgen_view_mode(effect)
+    view = _texgen_view_mode(
+        effect, post=_preview_post_tex_mtx(material))
     signature = _texgen_group_signature(source, gen_type, view)
     inputs = ([("Unit Scale", "NodeSocketFloat")] if source == 0 else [])
     label = _matrix_label(info)
@@ -17130,13 +17149,25 @@ def _texture_match_name(value):
     return name.casefold()
 
 
+def _texture_match_aliases(value):
+    """Normalised texture name plus the base of a ``name:index`` annotation."""
+    name = _texture_match_name(value)
+    names = {name} if name else set()
+    if ":" in name:
+        base, _sep, tail = name.rpartition(":")
+        if base and tail.isdigit():
+            names.add(base)
+    return names
+
+
 def _slot_match_names(slot, image):
     """Every name a preset may use for this texture slot."""
-    names = {_texture_match_name(getattr(slot, "name", "")),
-             _texture_match_name(getattr(slot, "key", ""))}
+    names = set()
+    for value in (getattr(slot, "name", ""), getattr(slot, "key", "")):
+        names.update(_texture_match_aliases(value))
     if image is not None:
-        names.add(_texture_match_name(image.get("bmd_name")))
-        names.add(_texture_match_name(bc.clean_texture_name(image)))
+        names.update(_texture_match_aliases(image.get("bmd_name")))
+        names.update(_texture_match_aliases(bc.clean_texture_name(image)))
     names.discard("")
     return names
 
@@ -17183,12 +17214,23 @@ def _material_unit_scale(material, owner=None):
     return (1.0 / scale) if scale else 100.0
 
 
+def _texture_reference_parts(value):
+    """Split SuperBMD ``name:instance``; plain names have no instance."""
+    raw = str(value or "").strip()
+    base, sep, suffix = raw.rpartition(":")
+    if sep and base and suffix.isdigit():
+        return raw, base, int(suffix)
+    return raw, raw, None
+
+
 def _preset_texture_slots(owner, names):
     """Resolve preset texture names to TEX1 indices of *owner*.
 
-    Missing textures are not an error: a slot for every name the preset needs is
-    appended to the model's texture list (empty, with the preset's name), so the
-    user can drop an image into it.  Returns ``(mapping, created, empty)``.
+    SuperBMD texture references use ``name:occurrence`` (zero-based among all
+    TEX1 entries with that name), which disambiguates duplicate texture names.
+    Missing textures are not an error: a slot for every name the preset needs
+    is appended (empty, with the base name), so the user can drop an image into
+    it. Returns ``(mapping, created, empty)``.
     """
     mapping, created, empty = {}, [], []
     if owner is None:
@@ -17197,32 +17239,60 @@ def _preset_texture_slots(owner, names):
         textures = bc.ensure_texture_list(owner)
     except Exception:
         return mapping, created, empty
+
+    occurrences = {}
     filled, blank = {}, {}
-    for index, slot in enumerate(textures):
+
+    def register(index, slot):
         image = _slot_image(slot)
-        target = filled if image is not None else blank
+        present = image is not None
         for match in _slot_match_names(slot, image):
-            target.setdefault(match, index)
+            occurrences.setdefault(match, []).append((index, present))
+            (filled if present else blank).setdefault(match, index)
+
+    for index, slot in enumerate(textures):
+        register(index, slot)
+
     for name in names:
         name = str(name or "")
         if not name or name in mapping:
             continue
-        match = _texture_match_name(name)
-        if match in filled:
-            mapping[name] = filled[match]
-            continue
-        if match in blank:
-            mapping[name] = blank[match]
-            empty.append(name)
-            continue
+        _raw, base, instance = _texture_reference_parts(name)
+        if instance is not None:
+            key = _texture_match_name(base)
+            sequence = occurrences.get(key, [])
+            if 0 <= instance < len(sequence):
+                index, present = sequence[instance]
+                mapping[name] = index
+                if not present:
+                    empty.append(name)
+                continue
+        else:
+            aliases = _texture_match_aliases(name)
+            match = next((alias for alias in aliases if alias in filled), None)
+            if match is not None:
+                mapping[name] = filled[match]
+                continue
+            match = next((alias for alias in aliases if alias in blank), None)
+            if match is not None:
+                mapping[name] = blank[match]
+                empty.append(name)
+                continue
+
+        slot_name = base if instance is not None else name
         slot = textures.add()
-        slot.name = name
+        slot.name = slot_name
         try:
             slot.sampler_ready = True
         except Exception:
             pass
-        mapping[name] = len(textures) - 1
+        index = len(textures) - 1
+        mapping[name] = index
         created.append(name)
+        for match in _texture_match_aliases(slot_name):
+            occurrences.setdefault(match, []).append((index, False))
+            blank.setdefault(match, index)
+
     if created:
         try:
             bc.sync_texture_legacy(owner)

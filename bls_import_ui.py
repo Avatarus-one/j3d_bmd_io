@@ -78,9 +78,11 @@ def _get_settings(context=None):
 CONVERTED_DELTA_SCALE = 0.01
 
 
-def _delta_scale(settings):
-    """Return the BLS delta scale selected by the Convert Units checkbox."""
-    return CONVERTED_DELTA_SCALE if settings.convert_units else 1.0
+def _delta_scale(context, target):
+    """Return the BLS delta scale detected automatically for *target*."""
+    context = context if context is not None else bpy.context
+    convert_units = bc.saved_convert_units(context, target)
+    return CONVERTED_DELTA_SCALE if convert_units else 1.0
 
 
 def _refresh_file_includes(settings):
@@ -150,7 +152,7 @@ def _reanalyse_session(context):
         _SESSION,
         bls_import.existing_keys(settings.target),
         _target_vertex_count(settings.target),
-        delta_scale=_delta_scale(settings),
+        delta_scale=_delta_scale(context, settings.target),
     )
     _apply_session_to_settings(settings, _SESSION)
     _redraw(context)
@@ -260,31 +262,9 @@ def _prepare_draw_collisions(settings):
 
 def _target_changed(self, context):
     """The target mesh changed: re-run duplicate/conflict detection."""
-    global _SYNCING
-
     if _SYNCING:
         return
 
-    settings = _get_settings(context)
-
-    if settings is not None:
-        _SYNCING = True
-
-        try:
-            settings.convert_units = bc.saved_convert_units(
-                context, settings.target)
-        finally:
-            _SYNCING = False
-
-    _reanalyse_session(context)
-
-
-def _convert_units_changed(self, context):
-    """The Convert Units checkbox changed: re-run duplicate detection."""
-    if _SYNCING:
-        return
-
-    bc.remember_convert_units(context, self.convert_units, self.target)
     _reanalyse_session(context)
 
 
@@ -440,14 +420,6 @@ class BMD_SK_Settings(PropertyGroup):
 
     # UIList selection state.
     active_tree_row: IntProperty(default=0, min=0)
-
-    convert_units: BoolProperty(
-        name='Convert Units',
-        description='Convert shape key positions from J3D units to Blender units '
-                    '(0.01 scale). Disable for model-unit meshes',
-        default=True,
-        update=_convert_units_changed,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -638,8 +610,6 @@ def _begin_import(context, paths, operator):
         if target is not None:
             settings.target = target
 
-    settings.convert_units = bc.saved_convert_units(context, settings.target)
-
     window = context.window
     if window is not None:
         window.cursor_set('WAIT')
@@ -650,7 +620,7 @@ def _begin_import(context, paths, operator):
             recursive=True,
             existing_keys=bls_import.existing_keys(settings.target),
             vertex_count=_target_vertex_count(settings.target),
-            delta_scale=_delta_scale(settings),
+            delta_scale=_delta_scale(context, settings.target),
         )
     except Exception as exc:
         operator.report({'ERROR'}, f'Could not read BLS: {exc}')
@@ -673,15 +643,12 @@ def _begin_import(context, paths, operator):
 
     if matched is not None:
         mesh, _match_scale = matched
-        convert_units = bc.saved_convert_units(context, mesh)
 
-        if (mesh is not settings.target or
-                convert_units != settings.convert_units):
+        if mesh is not settings.target:
             _SYNCING = True
 
             try:
                 settings.target = mesh
-                settings.convert_units = convert_units
             finally:
                 _SYNCING = False
 
@@ -689,7 +656,7 @@ def _begin_import(context, paths, operator):
                 session,
                 bls_import.existing_keys(mesh),
                 _target_vertex_count(mesh),
-                delta_scale=_delta_scale(settings),
+                delta_scale=_delta_scale(context, mesh),
             )
 
     _SESSION = session
@@ -704,7 +671,7 @@ def _begin_import(context, paths, operator):
 
 class BMD_SK_OT_import_files(Operator, ImportHelper):
     bl_idname = 'bmd_shape_keys.import_files'
-    bl_label = 'Import BLS'
+    bl_label = 'Import Shape Keys'
     bl_description = 'Import J3D Shape Keys from .bls files'
     bl_options = set()
 
@@ -736,7 +703,7 @@ class BMD_SK_OT_import_files(Operator, ImportHelper):
 
 class BMD_SK_OT_import_folder(Operator):
     bl_idname = 'bmd_shape_keys.import_folder'
-    bl_label = 'Import BLS Folder'
+    bl_label = 'Import Shape Keys from Folder'
     bl_description = ('Import J3D Shape Keys (.bls) from folder and all subfolders')
     bl_options = set()
 
@@ -765,17 +732,9 @@ def _wrap_label(layout, text, width=88, icon='NONE'):
 
 
 def _draw_target_and_options(layout, settings):
-    box = layout.box()
-    box.label(text='Import settings', icon='PREFERENCES')
-
-    target_row = box.row()
+    target_row = layout.row()
     target_row.alert = settings.target is None
     target_row.prop(settings, 'target')
-
-    box.prop(settings, 'convert_units')
-
-    note = box.column(align=True)
-    note.active = False
 
 
 def _draw_summary(layout, settings):
@@ -1003,6 +962,8 @@ def _draw_tree(layout, settings):
         maxrows=MAX_TREE_ROWS,
     )
 
+    _draw_summary(layout, settings)
+
     if _DRAW_COLLIDING_NAMES:
         _wrap_label(
             layout,
@@ -1035,7 +996,7 @@ class BMD_SK_OT_settings(Operator):
             _SESSION,
             bls_import.existing_keys(settings.target),
             _target_vertex_count(settings.target),
-            delta_scale=_delta_scale(settings),
+            delta_scale=_delta_scale(context, settings.target),
         )
         _apply_session_to_settings(settings, _SESSION)
 
@@ -1050,7 +1011,6 @@ class BMD_SK_OT_settings(Operator):
             return
 
         _draw_target_and_options(layout, settings)
-        _draw_summary(layout, settings)
         _draw_tree(layout, settings)
 
     def execute(self, context):
@@ -1113,7 +1073,7 @@ class BMD_SK_OT_settings(Operator):
                 context,
                 settings.target,
                 jobs,
-                delta_scale=_delta_scale(settings),
+                delta_scale=_delta_scale(context, settings.target),
                 base_key_name=bls_import.session_base_key_name(session),
             )
         except Exception as exc:
@@ -1121,7 +1081,7 @@ class BMD_SK_OT_settings(Operator):
             return {'CANCELLED'}
 
         if session.files:
-            settings.target["bmd_bls_source"] = session.files[0].path
+            bc.set_bmd_bls_name(settings.target, session.files[0].name)
 
         parts = [f'created: {stats["created"]}']
 
@@ -1148,8 +1108,6 @@ class BMD_SK_OT_settings(Operator):
 
         _SESSION = None
 
-        bc.remember_convert_units(
-            context, settings.convert_units, settings.target)
         return {'FINISHED'}
 
 

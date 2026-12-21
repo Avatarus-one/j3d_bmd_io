@@ -10,7 +10,7 @@ import numpy as np
 from . import blender_common as bc
 from .bck_common import (AnimError, find_armature, rest_chain_unchanged,
                          rest_local)
-from .blender_export import (joint_index_owners, ordered_bones,
+from .bmd_export import (joint_index_owners, ordered_bones,
                              remap_joint_references)
 from .j3d import anim
 from .j3d.model import matrix_to_euler

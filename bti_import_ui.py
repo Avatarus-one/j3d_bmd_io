@@ -12,15 +12,23 @@ from . import bti_import
 from .j3d.common import J3DError
 
 
+def _import_texture_path(context, path, report):
+    """Import one .bti or .gtx file and return the last created image."""
+    if os.path.splitext(str(path))[1].casefold() == ".gtx":
+        images = bti_import.import_gtx(context, path, report)
+        return images[-1] if images else None
+    return bti_import.import_bti(context, path, report)
+
+
 class IMPORT_OT_bti(Operator, ImportHelper):
-    """Import J3D textures (.bti) as Blender images"""
+    """Import J3D textures (.bti /.gtx) as Blender images"""
 
     bl_idname = "import_image.bti"
-    bl_label = "Import BTI"
+    bl_label = "Import Textures"
     bl_options = {"UNDO"}
 
     filename_ext = ".bti"
-    filter_glob: StringProperty(default="*.bti", options={"HIDDEN"})
+    filter_glob: StringProperty(default="*.bti;*.gtx", options={"HIDDEN"})
     filepath: StringProperty(
         name="File Path",
         description="Filepath used for importing the file",
@@ -51,7 +59,7 @@ class IMPORT_OT_bti(Operator, ImportHelper):
 
         for path in paths:
             try:
-                bti_import.import_bti(context, path, self.report)
+                _import_texture_path(context, path, self.report)
             except (J3DError, OSError) as exc:
                 self.report({"ERROR"}, f"{os.path.basename(path)}: {exc}")
                 return {"CANCELLED"}
@@ -60,14 +68,14 @@ class IMPORT_OT_bti(Operator, ImportHelper):
 
 
 class IMPORT_OT_bti_node(Operator, ImportHelper):
-    """Import a .bti texture and assign it to the active Image Texture node"""
+    """Import a .bti/.gtx texture and assign it to the active Image Texture node"""
 
     bl_idname = "import_image.bti_node"
-    bl_label = "Import BTI"
+    bl_label = "Import Textures"
     bl_options = {"UNDO"}
 
     filename_ext = ".bti"
-    filter_glob: StringProperty(default="*.bti", options={"HIDDEN"})
+    filter_glob: StringProperty(default="*.bti;*.gtx", options={"HIDDEN"})
     filepath: StringProperty(
         name="File Path",
         description="Filepath used for importing the file",
@@ -113,7 +121,7 @@ class IMPORT_OT_bti_node(Operator, ImportHelper):
 
         for path in paths:
             try:
-                image = bti_import.import_bti(context, path, self.report)
+                image = _import_texture_path(context, path, self.report)
             except (J3DError, OSError) as exc:
                 self.report({"ERROR"}, f"{os.path.basename(path)}: {exc}")
                 return {"CANCELLED"}
@@ -140,7 +148,55 @@ class IMPORT_OT_bti_node(Operator, ImportHelper):
         return {"FINISHED"}
 
 
+class IMPORT_OT_gtx(Operator, ImportHelper):
+    """Import Wii U / TPHD GX2 textures (.gtx) as Blender images"""
+
+    bl_idname = "import_image.gtx"
+    bl_label = "Import GTX"
+    bl_options = {"UNDO"}
+
+    filename_ext = ".gtx"
+    filter_glob: StringProperty(default="*.gtx", options={"HIDDEN"})
+    filepath: StringProperty(
+        name="File Path",
+        description="Filepath used for importing the file",
+        maxlen=1024,
+        subtype="FILE_PATH",
+        options={"SKIP_SAVE", "HIDDEN"},
+    )
+    files: CollectionProperty(type=OperatorFileListElement,
+                              options={"HIDDEN", "SKIP_SAVE"})
+    directory: StringProperty(subtype="DIR_PATH", options={"HIDDEN"})
+
+    def invoke(self, context, event):
+        if self.filepath:
+            return self.execute(context)
+
+        return ImportHelper.invoke(self, context, event)
+
+    def execute(self, context):
+        paths = ([os.path.join(self.directory, file.name)
+                  for file in self.files] if self.files else [])
+
+        if not paths:
+            paths = [self.filepath]
+
+        if not paths[0]:
+            self.report({"ERROR"}, "No texture file selected")
+            return {"CANCELLED"}
+
+        for path in paths:
+            try:
+                bti_import.import_gtx(context, path, self.report)
+            except (J3DError, OSError) as exc:
+                self.report({"ERROR"}, f"{os.path.basename(path)}: {exc}")
+                return {"CANCELLED"}
+
+        return {"FINISHED"}
+
+
 CLASSES = (
     IMPORT_OT_bti,
     IMPORT_OT_bti_node,
+    IMPORT_OT_gtx,
 )

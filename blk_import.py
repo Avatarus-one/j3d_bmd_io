@@ -171,7 +171,7 @@ def collect_target_candidates(context, selected=None):
         if mesh is None or mesh.type != "MESH" or mesh in seen:
             return
 
-        source = mesh.get("bmd_bls_source", "")
+        source = bc.resolve_bmd_bls_path(mesh)
 
         if not source:
             return
@@ -183,8 +183,7 @@ def collect_target_candidates(context, selected=None):
 
         seen.add(mesh)
         candidates.append(
-            bc.TargetCandidate(
-                mesh, mesh, info[0], bpy.path.abspath(str(source))))
+            bc.TargetCandidate(mesh, mesh, info[0], source))
 
     add(selected)
 

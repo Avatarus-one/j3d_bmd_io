@@ -972,8 +972,19 @@ def _draw_animation_content(layout, mat, owner):
     box.menu("BMD_MT_btp_add_track", text="Add Track", icon="ADD")
 
 
-def _draw_bmd_prop(layout, data, prop, label, factor=0.42, alert=False):
+def _draw_bmd_prop(layout, data, prop, label, factor=0.37, alert=False,
+                   expand=False):
     """Label + property field with a fixed-width label column."""
+    if expand:
+        row = layout.row(align=True)
+        row.alert = alert
+        split = row.split(factor=factor)
+        label_col = split.row(align=True)
+        label_col.alignment = "RIGHT"
+        label_col.label(text=label)
+        values = split.row(align=True)
+        values.prop(data, prop, expand=True)
+        return
     row = layout.split(factor=factor)
     row.alert = alert
     row.alignment = "RIGHT"
@@ -981,9 +992,45 @@ def _draw_bmd_prop(layout, data, prop, label, factor=0.42, alert=False):
     row.prop(data, prop, text="")
 
 
+def _draw_bmd_toggle(layout, data, prop, label, factor=0.37, icon=""):
+    """Boolean toggle button aligned to the field column."""
+    row = layout.row(align=True)
+    split = row.split(factor=factor)
+    split.label(text="")
+    values = split.row(align=True)
+    kwargs = {"text": label, "toggle": True}
+    if icon:
+        kwargs["icon"] = icon
+    values.prop(data, prop, **kwargs)
+
+
+def _draw_bmd_xyz_row(layout, data, prop, label, factor=0.33):
+    """Three-component numeric vector aligned to the field column."""
+    row = layout.row(align=True)
+    split = row.split(factor=factor)
+    label_col = split.row(align=True)
+    label_col.alignment = "RIGHT"
+    label_col.label(text=label)
+    values = split.row(align=True)
+    for index, axis in enumerate(("X", "Y", "Z")):
+        values.prop(data, prop, index=index, text=axis)
+
+
+def _draw_bmd_xyz_enum_row(layout, data, props, label, factor=0.33):
+    """Three compact enum dropdowns on one line aligned to the field column."""
+    row = layout.row(align=True)
+    split = row.split(factor=factor)
+    label_col = split.row(align=True)
+    label_col.alignment = "RIGHT"
+    label_col.label(text=label)
+    values = split.row(align=True)
+    for prop in props:
+        values.prop(data, prop, text="")
+
+
 def _draw_bmd_image_settings(layout, img):
-    """Image (pixel block) settings: format, mips, external storage."""
-    _draw_bmd_prop(layout, img.bmd, "mip_count", "Mip Levels", 0.3)
+    """Image (pixel block) settings: mips and external storage."""
+    _draw_bmd_prop(layout, img.bmd, "mip_count", "Mip Levels")
     row = layout.split(factor=0.3)
     row.label(text="")
     row.prop(img.bmd, "external")
@@ -991,13 +1038,13 @@ def _draw_bmd_image_settings(layout, img):
 
 def _draw_slot_sampler(layout, slot):
     """GX sampler state of one TEX1 entry."""
-    _draw_bmd_prop(layout, slot, "wrap_s", "Wrap S", 0.3)
-    _draw_bmd_prop(layout, slot, "wrap_t", "Wrap T", 0.3)
-    _draw_bmd_prop(layout, slot, "min_filter", "Min Filter", 0.3)
-    _draw_bmd_prop(layout, slot, "mag_filter", "Mag Filter", 0.3)
-    _draw_bmd_prop(layout, slot, "min_lod", "Min LOD", 0.3)
-    _draw_bmd_prop(layout, slot, "max_lod", "Max LOD", 0.3)
-    _draw_bmd_prop(layout, slot, "lod_bias", "LOD Bias", 0.3)
+    _draw_bmd_prop(layout, slot, "wrap_s", "Wrap S")
+    _draw_bmd_prop(layout, slot, "wrap_t", "Wrap T")
+    _draw_bmd_prop(layout, slot, "min_filter", "Min Filter")
+    _draw_bmd_prop(layout, slot, "mag_filter", "Mag Filter")
+    _draw_bmd_prop(layout, slot, "min_lod", "Min LOD")
+    _draw_bmd_prop(layout, slot, "max_lod", "Max LOD")
+    _draw_bmd_prop(layout, slot, "lod_bias", "LOD Bias")
 
 
 class IMAGE_PT_bmd(Panel):
@@ -1019,7 +1066,9 @@ class IMAGE_PT_bmd(Panel):
             self.layout.label(text="Not a BMD texture", icon="INFO")
             return
 
-        _draw_bmd_prop(self.layout, img.bmd, "format", "GX Format", 0.3)
+        _draw_bmd_prop(self.layout, img.bmd, "format", "GX Format")
+        _draw_bmd_prop(self.layout, img.bmd, "gx2_format", "GX2 Format")
+        _draw_bmd_prop(self.layout, img.bmd, "gx2_comp_map", "Channel Map")
         _draw_bmd_image_settings(self.layout, img)
         external_path = img.get("bmd_external_path")
         if external_path:
@@ -1076,14 +1125,6 @@ def menu_node_material_rebuild(self, context):
     op.material_name = material.name
 
 
-def _draw_format_box(layout, title, items):
-    box = layout.box()
-    box.label(text=title)
-    row = box.row(align=True)
-    for idname, text, icon in items:
-        row.operator(idname, text=text, icon=icon)
-
-
 class BMD_PT_j3d(Panel):
     bl_idname = "BMD_PT_j3d"
     bl_label = "Import / Export"
@@ -1094,21 +1135,96 @@ class BMD_PT_j3d(Panel):
 
     def draw(self, context):
         layout = self.layout
+        layout.use_property_decorate = False
 
-        _draw_format_box(layout, "Model (.bmd/.bdl)", (
-            ("import_scene.bmd", "Import", "IMPORT"),
-            ("export_scene.bmd", "Export", "EXPORT"),
-        ))
+        model_buttons = layout.column(align=True)
+        import_row = model_buttons.row(align=True)
+        import_row.operator("import_scene.bmd", text="Import Models",
+                            icon="IMPORT")
+        export_row = model_buttons.row(align=True)
+        export_row.enabled = _has_exportable_models(context)
+        export_row.operator("export_scene.bmd", text="Export Models",
+                            icon="EXPORT")
+        owner = _export_settings_owner(context)
+        if owner is None:
+            layout.label(text="Select a BMD or KCL model", icon="INFO")
+            return
 
-        _draw_format_box(layout, "Shape Keys (.bls)", (
-            ("bmd_shape_keys.import_files", "Import", "IMPORT"),
-            ("bmd_shape_keys.export_files", "Export", "EXPORT"),
-        ))
+        if bc.is_kcl_object(owner):
+            column = layout.column(align=True)
+            if "kcl_source" not in owner:
+                _draw_bmd_toggle(column, owner, "bmd_convert_units", "Convert Units", 0.25)
+            _draw_bmd_prop(column, owner, "kcl_thickness", "Thickness", 0.25)
+            _draw_bmd_xyz_row(column, owner, "kcl_area_min", "Area Min", 0.25)
+            _draw_bmd_xyz_enum_row(column, owner,("kcl_area_size_x", "kcl_area_size_y", "kcl_area_size_z"), "Area Size", 0.25)
+            _draw_bmd_prop(column, owner, "kcl_block_size", "Block Size", 0.25)
+            _draw_bmd_toggle(column, owner, "kcl_visualize_area", "Visualize Area", 0.25, icon="CUBE")
+            action_row = column.row(align=True)
+            action_split = action_row.split(factor=0.25)
+            action_split.label(text="")
+            action_values = action_split.row(align=True)
+            action_values.operator("bmd.kcl_set_auto_area", text="Set Auto Area", icon="FILE_REFRESH")
+            column.separator()
+            header, body = column.panel("bmd_settings_paths",
+                                        default_closed=True)
+            header.label(text="Export Paths")
+            if body:
+                paths = body.column(align=True)
+                _draw_bmd_path_row(paths, owner, "kcl_dir", "KCL Path", 0.25)
+                _draw_bmd_path_row(paths, owner, "plc_dir", "PLC Path", 0.25)
+            return
 
-        _draw_format_box(layout, "Collision (.kcl)", (
-            ("import_scene.kcl", "Import", "IMPORT"),
-            ("export_scene.kcl", "Export", "EXPORT"),
-        ))
+        column = layout.column()
+        _draw_bmd_prop(column, owner, "bmd_profile", "Export Target", expand=True)
+        if bc.bmd_scale_value(owner) is None:
+            _draw_bmd_toggle(column, owner, "bmd_convert_units", "Convert Units")
+        if bc.bmd_profile_value(owner) != "GC":
+            _draw_bmd_prop(column, owner, "bmd_material_version", "MAT Version", expand=True)
+
+        column.separator()
+        header, body = column.panel("bmd_settings_paths",
+                                    default_closed=True)
+        header.label(text="Export Paths")
+        if body:
+            paths = body.column(align=True)
+            _draw_bmd_path_row(paths, owner, "archive_dir", "Archive Path")
+            _draw_bmd_prop(paths, owner, "bmd_folder", "BMD Subfolder")
+            if bc.bmd_profile_value(owner) == "WiiU":
+                _draw_bmd_path_row(paths, owner, "gmx_dir", "GMX Path")
+                _draw_bmd_path_row(paths, owner, "gtx_dir", "GTX Path")
+            if _has_external_bti(owner):
+                _draw_bmd_path_row(paths, owner, "bti_dir", "BTI Path")
+                if bc.bmd_profile_value(owner) == "WiiU":
+                    _draw_bmd_path_row(paths, owner, "bti_gtx_dir", "BTI.GTX Path")
+            if _has_shape_keys_beyond_base(owner):
+                _draw_bmd_prop(paths, owner, "bls_name", "BLS Name")
+            if _owner_has_animations(owner):
+                _draw_bmd_path_row(paths, owner, "anim_dir", "Animations")
+
+        column.separator()
+        header, body = column.panel("bmd_settings_vertex_formats",
+                                    default_closed=True)
+        header.label(text="Vertex Formats")
+        if not body:
+            return
+        formats = bc.ensure_vertex_formats(owner, read_only=True)
+        if formats is None:
+            body.label(text="Select a BMD model", icon="INFO")
+            return
+        position_col = body.column(align=True)
+        _draw_bmd_prop(position_col, formats, "position_format", "Positions",
+                       expand=True)
+        if formats.position_format == "S16":
+            _draw_bmd_prop(position_col, formats, "position_frac", "Fraction")
+        normal_col = body.column(align=True)
+        _draw_bmd_prop(normal_col, formats, "normal_format", "Normals",
+                       expand=True)
+        if formats.normal_format == "S16":
+            _draw_bmd_prop(normal_col, formats, "normal_frac", "Fraction")
+        uv_col = body.column(align=True)
+        _draw_bmd_prop(uv_col, formats, "uv_format", "UVs", expand=True)
+        if formats.uv_format == "S16":
+            _draw_bmd_prop(uv_col, formats, "uv_frac", "Fraction")
 
 
 class BMD_OT_initialize_bmd(Operator):
@@ -1145,11 +1261,11 @@ class BMD_OT_initialize_kcl(Operator):
             self.report({"ERROR"}, "Select a custom mesh first")
             return {"CANCELLED"}
 
-        from . import blender_kcl
+        from . import kcl_export
 
         for mesh in meshes:
             try:
-                blender_kcl.initialize_as_kcl(mesh)
+                kcl_export.initialize_as_kcl(mesh, context)
             except Exception as exc:
                 self.report({"ERROR"}, f"{mesh.name}: {exc}")
 
@@ -1662,7 +1778,7 @@ class BMD_PT_animations(Panel):
             registry, "animations",
             registry, "active_index",
             item_dyntip_propname="tooltip",
-            rows=6,
+            rows=8,
         )
         column = row.column(align=True)
         column.operator("bmd_shape_keys.animation_new", text="", icon="ADD")
@@ -1679,6 +1795,8 @@ class BMD_PT_animations(Panel):
         column.operator("bmd_shape_keys.animation_retarget", text="",
                         icon="ARMATURE_DATA")
         column.separator()
+        column.operator("bmd_shape_keys.import_files", text="",
+                        icon="SHAPEKEY_DATA")
         column.operator("import_anim.j3d", text="", icon="IMPORT")
         export_row = column.row(align=True)
         export_row.enabled = has_animations
@@ -1761,6 +1879,31 @@ def _selected_model(context):
         _LAST_MODEL = None
         return None
     return model
+
+
+def _export_settings_owner(context):
+    """BMD model or KCL mesh shown by the Export Settings panel."""
+    active = getattr(context, "active_object", None)
+    if active is not None:
+        if active.type == "MESH" and bc.is_kcl_object(active):
+            return active
+        if active.type in {"MESH", "ARMATURE"}:
+            model = _model_target(active)
+            if model is not None and bc.is_bmd_object(model):
+                return model
+            return None
+
+    selected = list(getattr(context, "selected_objects", ()) or ())
+    for obj in selected:
+        if obj.type == "MESH" and bc.is_kcl_object(obj):
+            return obj
+        model = _model_target(obj)
+        if model is not None and bc.is_bmd_object(model):
+            return model
+
+    if active is not None or selected:
+        return None
+    return _selected_model(context)
 
 
 def _texture_owner(context):
@@ -2265,40 +2408,139 @@ class BMD_OT_texture_move(Operator):
         return {"FINISHED"}
 
 
-class BMD_PT_formats(Panel):
-    bl_label = "Vertex Formats"
-    bl_order = 2
-    bl_options = {"DEFAULT_CLOSED"}
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "J3D"
+_EXPORT_PATH_FIELDS = frozenset({
+    "archive_dir", "gmx_dir", "gtx_dir", "bti_dir", "bti_gtx_dir",
+    "kcl_dir", "plc_dir", "anim_dir",
+})
 
-    @classmethod
-    def poll(cls, context):
-        return True
 
-    def draw(self, context):
-        layout = self.layout
-        layout.use_property_decorate = False
-        owner = _selected_model(context)
-        if owner is None:
-            layout.label(text="Select a BMD model", icon="INFO")
-            return
-        formats = bc.ensure_vertex_formats(owner, read_only=True)
-        if formats is None:
-            layout.label(text="Select a BMD model", icon="INFO")
-            return
-        _draw_bmd_prop(layout, formats, "position_format", "Positions", 0.3)
-        if formats.position_format == "S16":
-            _draw_bmd_prop(layout, formats, "position_frac", "Fraction", 0.3)
-            layout.label(text="16-bit positions: BLS blend shapes will not deform",
-                         icon="ERROR")
-        _draw_bmd_prop(layout, formats, "normal_format", "Normals", 0.3)
-        if formats.normal_format == "S16":
-            _draw_bmd_prop(layout, formats, "normal_frac", "Fraction", 0.3)
-        _draw_bmd_prop(layout, formats, "uv_format", "UVs", 0.3)
-        if formats.uv_format == "S16":
-            _draw_bmd_prop(layout, formats, "uv_frac", "Fraction", 0.3)
+def _has_external_bti(owner):
+    """True when the model texture list contains an external .bti image."""
+    if owner is None:
+        return False
+    try:
+        slots = bc.texture_list(owner)
+    except Exception:
+        return False
+    for slot in slots:
+        image = getattr(slot, "image", None)
+        if image is None:
+            key = str(getattr(slot, "key", "") or "")
+            if key:
+                image = bc.image_by_key(key)
+        if image is None:
+            continue
+        try:
+            if ("bmd" not in image
+                    and not any(str(key).startswith("bmd_")
+                                for key in image.keys())):
+                continue
+            if bool(image.bmd.external):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _draw_bmd_path_row(layout, owner, prop, label, factor=0.37):
+    """Path row aligned like the other Export Settings fields plus browser."""
+    row = layout.row(align=True)
+    split = row.split(factor=factor)
+    label_col = split.row(align=True)
+    label_col.alignment = "RIGHT"
+    label_col.label(text=label)
+    values = split.row(align=True)
+    values.prop(owner, prop, text="")
+    op = values.operator("bmd.export_path_browse", text="",
+                         icon="FILEBROWSER")
+    if op is not None:
+        if hasattr(op, "owner_name"):
+            op.owner_name = owner.name
+        if hasattr(op, "target"):
+            op.target = prop
+
+
+class BMD_OT_export_path_browse(Operator):
+    """Browse a BMD export folder, starting at the model's last export."""
+    bl_idname = "bmd.export_path_browse"
+    bl_label = "Select Export Folder"
+    bl_description = "Choose a folder for this BMD export path"
+    bl_options = {"INTERNAL"}
+
+    target: StringProperty(default="", options={"HIDDEN"})
+    owner_name: StringProperty(default="", options={"HIDDEN"})
+    filepath: StringProperty(name="Path", subtype="DIR_PATH")
+
+    def _owner(self, context):
+        if self.owner_name:
+            return bpy.data.objects.get(self.owner_name)
+        return _export_settings_owner(context)
+
+    def invoke(self, context, _event):
+        from . import bti_export_ui
+        owner = self._owner(context)
+        current = ""
+        prop = self.target if self.target in _EXPORT_PATH_FIELDS else ""
+        if owner is not None and prop:
+            current = str(getattr(owner, prop, "") or "")
+        if not current and prop == "anim_dir" and owner is not None:
+            archive = bc.bmd_import_archive_dir(owner)
+            if archive and os.path.isdir(archive):
+                self.filepath = os.path.join(os.path.abspath(archive), "")
+                context.window_manager.fileselect_add(self)
+                return {"RUNNING_MODAL"}
+        self.filepath = bti_export_ui._browse_dir_start_directory(
+            current, context)
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        from . import bti_export_ui
+        owner = self._owner(context)
+        prop = self.target if self.target in _EXPORT_PATH_FIELDS else ""
+        if owner is not None and prop:
+            setattr(owner, prop, bti_export_ui._selected_export_directory(
+                self.filepath))
+        bti_export_ui._tag_export_dialog_redraw(context)
+        return {"FINISHED"}
+
+
+def _has_shape_keys_beyond_base(owner):
+    """True when the model has a mesh with non-basis shape keys."""
+    if owner is None:
+        return False
+    if getattr(owner, "type", None) == "MESH":
+        meshes = [owner]
+    elif getattr(owner, "type", None) == "ARMATURE":
+        meshes = [obj for obj in bpy.data.objects
+                  if obj.type == "MESH" and bc.target_armature(obj) is owner]
+    else:
+        return False
+    for mesh_obj in meshes:
+        data = getattr(mesh_obj, "data", None)
+        shape_keys = getattr(data, "shape_keys", None) if data is not None else None
+        if shape_keys is not None and len(shape_keys.key_blocks) >= 2:
+            return True
+    return False
+
+
+def _owner_has_animations(owner):
+    """True when the model has at least one registered animation with keys."""
+    if owner is None:
+        return False
+    try:
+        from . import anim_registry as anim
+        if "j3d_animations" not in owner:
+            return False
+        registry = anim.registry_for(owner)
+        if registry is None:
+            return False
+        for entry in registry.animations:
+            if any(anim._track_has_keys(track) for track in entry.tracks):
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def _draw_texture_details(layout, owner, index, boxed=True):
@@ -2317,11 +2559,21 @@ def _draw_texture_details(layout, owner, index, boxed=True):
     if slot.image is None:
         target.label(text="No image (skipped on export)", icon="ERROR")
     else:
-        _draw_bmd_prop(target, slot, "name", "BMD Name", 0.3)
+        _draw_bmd_prop(target, slot, "name", "BMD Name")
         image_settings = slot.image.bmd
-        _draw_bmd_prop(target, image_settings, "format", "GX Format", 0.3)
-        _draw_bmd_prop(target, image_settings, "mip_count", "Mip Levels", 0.3)
-        _draw_bmd_prop(target, image_settings, "external", "External Texture", 0.3)
+        profile = bc.bmd_profile_value(owner)
+        if profile == "WiiU":
+            _draw_bmd_prop(target, image_settings, "gx2_format",
+                           "GX2 Format")
+            _draw_bmd_prop(target, image_settings, "gx2_comp_map",
+                           "Channel Map")
+        else:
+            _draw_bmd_prop(target, image_settings, "format",
+                           "GX Format")
+        _draw_bmd_prop(target, image_settings, "mip_count",
+                       "Mip Levels")
+        _draw_bmd_prop(target, image_settings, "external",
+                       "External .bti")
     image_col = target.column()
 
     if slot.image is not None:
@@ -2344,6 +2596,35 @@ def _draw_texture_details(layout, owner, index, boxed=True):
     _draw_slot_sampler(settings, slot)
 
 
+def _has_exportable_textures():
+    try:
+        from . import bti_export
+        return bool(bti_export.has_exportable_textures())
+    except Exception:
+        return False
+
+
+def _has_exportable_models(context=None):
+    try:
+        from . import bmd_export_ui
+        return bool(bmd_export_ui.has_exportable_models(context))
+    except Exception:
+        return False
+
+
+def _export_button_row(layout):
+    row = getattr(layout, "row", None)
+    if callable(row):
+        try:
+            return row(align=True)
+        except TypeError:
+            try:
+                return row()
+            except Exception:
+                pass
+    return layout
+
+
 class BMD_PT_textures(Panel):
     bl_label = "Textures"
     bl_order = 3
@@ -2364,8 +2645,10 @@ class BMD_PT_textures(Panel):
             row = layout.row(align=True)
             row.operator("import_image.bti", text="Import Textures",
                          icon="IMPORT")
-            row.operator("export_scene.bti", text="Export Textures",
-                         icon="EXPORT")
+            export_row = _export_button_row(row)
+            export_row.enabled = _has_exportable_textures()
+            export_row.operator("export_scene.bti", text="Export Textures",
+                                icon="EXPORT")
             return
         coll = bc.texture_list(owner)
         row = layout.row()
@@ -2383,7 +2666,9 @@ class BMD_PT_textures(Panel):
         down.direction = "DOWN"
         column.separator()
         column.operator("import_image.bti", text="", icon="IMPORT")
-        column.operator("export_scene.bti", text="", icon="EXPORT")
+        export_cell = _export_button_row(column)
+        export_cell.enabled = _has_exportable_textures()
+        export_cell.operator("export_scene.bti", text="", icon="EXPORT")
         if not len(coll):
             layout.label(text="No textures in this model", icon="INFO")
             return
@@ -2392,24 +2677,26 @@ class BMD_PT_textures(Panel):
 
 
 def menu_import(self, context):
-    self.layout.operator("import_scene.bmd", text="J3D Model (.bmd/.bdl)")
-    self.layout.operator("import_image.bti", text="J3D Textures (.bti)")
+    self.layout.operator("import_scene.bmd",
+                         text="J3D Model (.bmd/.bdl/.kcl)")
+    self.layout.operator("import_image.bti", text="J3D Textures (.bti/.gtx)")
     self.layout.operator("import_anim.j3d", text="J3D Animations (.bck/.blk/.btp/.bpk/.brk/.btk)")
-    self.layout.operator("import_scene.kcl", text="TP Collision (.kcl)")
     self.layout.operator("bmd_shape_keys.import_files", text="J3D Shape Keys (.bls)")
     self.layout.operator("bmd_shape_keys.import_folder", text="J3D Shape Keys from Folder (.bls)")
 
 
 def menu_image_import_bti(self, context):
-    self.layout.operator("import_image.bti", text="Import J3D Texture (.bti)")
+    self.layout.operator("import_image.bti", text="Import J3D Texture (.bti/.gtx)")
 
 
 def menu_export(self, context):
-    self.layout.operator("export_scene.bmd", text="J3D Model (.bmd)")
-    self.layout.operator("export_scene.bti", text="J3D Textures (.bti)")
+    models_row = _export_button_row(self.layout)
+    models_row.enabled = _has_exportable_models(context)
+    models_row.operator("export_scene.bmd", text="J3D Scene (.bmd/.bls/.kcl)")
+    export_row = _export_button_row(self.layout)
+    export_row.enabled = _has_exportable_textures()
+    export_row.operator("export_scene.bti", text="J3D External Textures (.bti/.gtx)")
     self.layout.operator("export_anim.j3d", text="J3D Animations (.bck/.blk/.btp/.bpk/.brk/.btk)")
-    self.layout.operator("export_scene.kcl", text="TP Collision (.kcl)")
-    self.layout.operator("bmd_shape_keys.export_files", text="J3D Shape Keys (.bls)")
 
 
 def _run_material_create(operator, context):
@@ -4564,6 +4851,7 @@ CLASSES = (
     BMD_OT_color_track_retarget,
     BMD_OT_btp_set_index,
     BMD_OT_material_track_remove,
+    BMD_OT_export_path_browse,
     BMD_OT_material_track_center_edit,
     BMD_OT_material_track_color_edit,
     BMD_OT_shader_color_edit_raw,
@@ -4572,7 +4860,6 @@ CLASSES = (
     BMD_OT_material_track_insert_key,
     BMD_OT_btp_insert_key,
     BMD_PT_utility,
-    BMD_PT_formats,
     BMD_PT_textures,
     BMD_PT_animations,
 )
@@ -4582,8 +4869,11 @@ def _register_child_ui():
     from . import (anim_registry, anim_copy_ui, anim_export_ui, anim_import_ui,
                    anim_retarget_ui,
                    bti_export_ui, bti_import_ui,
-                   bls_import_ui, bls_export_ui)
+                   bls_import_ui, bmd_export_ui)
 
+    for c in bmd_export_ui.CLASSES:
+        bpy.utils.register_class(c)
+    bmd_export_ui.register_properties()
     for c in anim_registry.CLASSES:
         bpy.utils.register_class(c)
     anim_registry.register_properties()
@@ -4603,22 +4893,22 @@ def _register_child_ui():
         bpy.utils.register_class(c)
     for c in bti_export_ui.CLASSES:
         bpy.utils.register_class(c)
+    bti_export_ui.register_properties()
     for c in bls_import_ui.CLASSES:
-        bpy.utils.register_class(c)
-    for c in bls_export_ui.CLASSES:
         bpy.utils.register_class(c)
     bpy.types.Scene.bmd_shape_keys_settings = PointerProperty(
         type=bls_import_ui.BMD_SK_Settings)
-    bpy.types.Scene.bmd_shape_keys_export_settings = PointerProperty(
-        type=bls_export_ui.BMD_SK_ExportSettings)
 
 
 def _unregister_child_ui():
     from . import (anim_registry, anim_copy_ui, anim_export_ui, anim_import_ui,
                    anim_retarget_ui,
                    bti_export_ui, bti_import_ui,
-                   bls_import_ui, bls_export_ui)
+                   bls_import_ui, bmd_export_ui)
 
+    bmd_export_ui.unregister_properties()
+    for c in reversed(bmd_export_ui.CLASSES):
+        bpy.utils.unregister_class(c)
     anim_registry.unregister_properties()
     anim_copy_ui.unregister_properties()
     anim_import_ui.unregister_properties()
@@ -4632,16 +4922,13 @@ def _unregister_child_ui():
         bpy.utils.unregister_class(c)
     for c in reversed(anim_import_ui.CLASSES):
         bpy.utils.unregister_class(c)
+    bti_export_ui.unregister_properties()
     for c in reversed(bti_export_ui.CLASSES):
         bpy.utils.unregister_class(c)
     for c in reversed(bti_import_ui.CLASSES):
         bpy.utils.unregister_class(c)
-    if hasattr(bpy.types.Scene, "bmd_shape_keys_export_settings"):
-        del bpy.types.Scene.bmd_shape_keys_export_settings
     if hasattr(bpy.types.Scene, "bmd_shape_keys_settings"):
         del bpy.types.Scene.bmd_shape_keys_settings
-    for c in reversed(bls_export_ui.CLASSES):
-        bpy.utils.unregister_class(c)
     for c in reversed(bls_import_ui.CLASSES):
         bpy.utils.unregister_class(c)
     for c in reversed(anim_registry.CLASSES):

@@ -47,6 +47,12 @@ class ExportModel:
         self.textures = []
         self.sub_version = b"SVR3" + b"\xff" * 12
         self.file_tag = b"bmd3"
+        # Material chunk version for writers that support MAT4 (TPHD/WiiU).
+        # GC models are written as MAT3; WiiU models honour the MAT version.
+        self.material_version = "MAT3"
+        # Export profile: "GC" embeds TEX1 pixels, "WiiU" writes stripped
+        # TPHD TEX1 entries backed by a .bmd.gtx sidecar.
+        self.profile = "GC"
         # {attr: (comp_count, comp_type, frac_bits)} of the imported file; None = write floats
         self.vtx_formats = None
         # global position table used by the "single mesh / original order" path
@@ -108,11 +114,14 @@ def _build_strips(tri):
     return strips
 
 
-def _chunk(tag, body):
+def _chunk(tag, body, profile="GC"):
     out = bytearray(tag)
     out += struct.pack(">I", 0)
     out += body
-    pad_to(out, 32)
+    if str(profile) == "WiiU":
+        out += _padding_bytes(out, 32)
+    else:
+        pad_to(out, 32)
     struct.pack_into(">I", out, 4, len(out))
     return bytes(out)
 
@@ -159,6 +168,7 @@ def _build_hierarchy(joints, nodes_by_joint):
 
 
 def write(model):
+    profile = str(getattr(model, "profile", "GC") or "GC")
     joints = model.joints
     if not joints:
         raise J3DError("Model has no joints")
@@ -563,7 +573,7 @@ def write(model):
     struct.pack_into(">IIIIIIII", shp, 0x0C, sec_off["shape"], sec_off["remap"], 0,
                      sec_off["attr"], sec_off["mtxtab"], sec_off["prim"], sec_off["group"],
                      sec_off["packet"])
-    shp_chunk = _chunk(b"SHP1", bytes(shp[8:]))
+    shp_chunk = _chunk(b"SHP1", bytes(shp[8:]), profile)
 
     # ------------------------- VTX1 ----------------------------
     arrays = []  # (slot, attr, cnt, type, frac, bytes)
@@ -588,7 +598,10 @@ def write(model):
     chunk = bytearray(b"VTX1") + struct.pack(">I", 0) + struct.pack(">I", 0x40)
     chunk += struct.pack(">13I", *slot_offsets)
     chunk += body
-    pad_to(chunk, 32)
+    if profile == "WiiU":
+        chunk += _padding_bytes(chunk, 32)
+    else:
+        pad_to(chunk, 32)
     struct.pack_into(">I", chunk, 4, len(chunk))
     vtx_chunk = bytes(chunk)
     model.exported_formats = {
@@ -621,7 +634,7 @@ def write(model):
         evp += wts + mats
     else:
         evp += struct.pack(">4I", 0, 0, 0, 0)
-    evp_chunk = _chunk(b"EVP1", bytes(evp[8:]))
+    evp_chunk = _chunk(b"EVP1", bytes(evp[8:]), profile)
 
     # ------------------------- DRW1 ----------------------------
     n = len(drws)
@@ -631,7 +644,7 @@ def write(model):
     drw += bytes(w for w, _ in drws)
     drw += b"\0" * (o_idx - len(drw))
     drw += struct.pack(f">{n}H", *[i for _, i in drws])
-    drw_chunk = _chunk(b"DRW1", bytes(drw[8:]))
+    drw_chunk = _chunk(b"DRW1", bytes(drw[8:]), profile)
 
     # ------------------------- JNT1 ----------------------------
     # Like the original files: only the root joint carries a bounding box, in model space.
@@ -656,13 +669,18 @@ def write(model):
     jnt = bytearray(b"JNT1") + struct.pack(">IHHIII", 0, nj, 0xFFFF, o_data, o_remap, o_names)
     jnt += jdata + struct.pack(f">{nj}H", *range(nj))
     jnt += b"\0" * (o_names - len(jnt)) + names
-    jnt_chunk = _chunk(b"JNT1", bytes(jnt[8:]))
+    jnt_chunk = _chunk(b"JNT1", bytes(jnt[8:]), profile)
 
     # ------------------------- TEX1 ----------------------------
-    tex_chunk, tex_index = _build_tex1(model.textures)
+    tex_chunk, tex_index = _build_tex1(model.textures,
+                                       getattr(model, "profile", "GC"))
 
-    # ------------------------- MAT3 ----------------------------
-    mat_chunk = mat3.build_mat3(model.materials, model.material_names, tex_index)
+    # ------------------------- MAT3 / MAT4 ----------------------
+    match_version = str(getattr(model, "material_version", "MAT3") or "MAT3").upper()
+    if match_version == "MAT4":
+        mat_chunk = mat3.build_mat4(model.materials, model.material_names, tex_index)
+    else:
+        mat_chunk = mat3.build_mat3(model.materials, model.material_names, tex_index)
 
     # ------------------------- INF1 ----------------------------
     by_joint = {}
@@ -680,7 +698,7 @@ def write(model):
                                            total_groups, len(pos_u), 0x18)
     for t, i in hier:
         inf += struct.pack(">HH", t, i)
-    inf_chunk = _chunk(b"INF1", bytes(inf[8:]))
+    inf_chunk = _chunk(b"INF1", bytes(inf[8:]), profile)
 
     chunks = [inf_chunk, vtx_chunk, evp_chunk, drw_chunk, jnt_chunk, shp_chunk, mat_chunk, tex_chunk]
     total = 32 + sum(len(c) for c in chunks)
@@ -692,11 +710,61 @@ def write(model):
     return bytes(out)
 
 
-def _build_tex1(textures):
+def _padding_bytes(buffer, alignment=32):
+    """TPHD style alignment padding ("This is padding data to align")."""
+    need = (-len(buffer)) % alignment
+    if not need:
+        return b""
+    text = mat3.MAT4_PADDING_TEXT
+    repeats = (need + len(text) - 1) // len(text)
+    return (text * repeats)[:need]
+
+
+def _build_tex1_stripped(textures):
+    """Build a TPHD TEX1 chunk without pixel payloads.
+
+    Every entry keeps its 32-byte GX texture header.  Stripped GTX-backed
+    entries store the offset to the TEX1 string table in both palette and data
+    offsets (imageOffset != 0), while external-BTI entries keep imageOffset 0.
+    """
+    n = len(textures)
+    names = write_string_table([t.name for t in textures])
+    hdr_off = 0x20 if n else 0
+    name_off = (hdr_off + 0x20 * n) if n else 0x20
+    body = bytearray(b"TEX1")
+    body += struct.pack(">IHHII", 0, n, 0xFFFF, hdr_off, name_off)
+    body += _padding_bytes(body, hdr_off or 0x20)
+    for i, t in enumerate(textures):
+        fmt = t.format
+        h, w = t.rgba.shape[:2]
+        mips = max(1, int(t.mip_count))
+        external = bool(getattr(t, "external", False))
+        rel = name_off - (hdr_off + 0x20 * i)
+        data_offset = 0 if external else rel
+        if (getattr(t, "max_lod_custom", False)
+                or t.raw_data is not None or external):
+            max_lod = t.max_lod
+        else:
+            max_lod = (mips - 1) * 8
+        body += gx.pack_texture_header(gx.TextureHeader(
+            fmt, t.transparency, w, h, t.wrap_s, t.wrap_t,
+            0, 0, 0, rel, t.flags10, t.min_filter, t.mag_filter,
+            min(max(t.min_lod, -128), 127),
+            min(max(max_lod, -128), 127),
+            mips, 0, t.lod_bias, data_offset))
+    body += names
+    body += _padding_bytes(body, 32)
+    struct.pack_into(">I", body, 4, len(body))
+    return bytes(body), {t.key: i for i, t in enumerate(textures)}
+
+
+def _build_tex1(textures, profile="GC"):
     n = len(textures)
     if n > 0xFFFF:
         raise J3DError(f"Too many textures ({n}): the TEX1 entry count is "
                        "16-bit (max 65535)")
+    if str(profile) == "WiiU":
+        return _build_tex1_stripped(textures)
     names = write_string_table([t.name for t in textures])
     hdr_off = 0x20
     name_off = hdr_off + 0x20 * n

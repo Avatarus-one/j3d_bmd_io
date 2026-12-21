@@ -94,7 +94,7 @@ def _target_changed(self, context):
 
     settings.convert_units = bc.saved_convert_units(context, settings.target)
     mesh = _mesh_for_target(context, settings.target)
-    source = mesh.get("bmd_bls_source", "") if mesh is not None else ""
+    source = bc.resolve_bmd_bls_path(mesh) if mesh is not None else ""
     settings.bls_filepath = str(source) if source else ""
     _refresh(settings)
 
@@ -765,7 +765,7 @@ def begin_import(context, paths, operator):
     settings.target = target
     settings.convert_units = bc.saved_convert_units(context, target)
     mesh = _mesh_for_target(context, target)
-    source = mesh.get("bmd_bls_source", "") if mesh is not None else ""
+    source = bc.resolve_bmd_bls_path(mesh) if mesh is not None else ""
     settings.bls_filepath = str(source) if source else ""
 
     _populate(settings, parsed)
@@ -1125,10 +1125,9 @@ def _open_settings_dialog():
 
 
 class BMD_ANIM_OT_import(Operator, ImportHelper):
-    """Import J3D joint, shape-key, texture, color, TEV and texture-matrix
-    animations (.bck/.blk/.btp/.bpk/.brk/.btk)"""
+    """Import BCK, BLK, BTP, BPK, BRK and BTK animations"""
     bl_idname = "import_anim.j3d"
-    bl_label = "Import Animations"
+    bl_label = "Import J3D Animations"
     bl_options = {"UNDO"}
 
     filename_ext = ".bck"
@@ -1510,11 +1509,12 @@ class BMD_ANIM_OT_settings(Operator):
             except Exception:
                 pass
 
-        if (blk_selected and settings.bls_filepath.strip()
+        if (blk_selected and mesh is not None
+                and settings.bls_filepath.strip()
                 and os.path.isfile(bpy.path.abspath(
                     settings.bls_filepath.strip()))):
-            mesh["bmd_bls_source"] = bpy.path.abspath(
-                settings.bls_filepath.strip())
+            bc.set_bmd_bls_name(
+                mesh, bpy.path.abspath(settings.bls_filepath.strip()))
 
         _ANIM_SESSION.clear()
 

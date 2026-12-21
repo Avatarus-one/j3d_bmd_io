@@ -8,7 +8,7 @@ The file is a big-endian "KCL" with prisms:
 * an octree of 16-bit prism-index lists used for every spatial query.
 
 The attribute index of a prism refers to an entry of the companion ``room.plc`` file (20 bytes per
-entry).  This module never edits the PLC: attributes are plain integers.
+entry).  Attributes are plain integers; this module can read and write the PLC container as well.
 
 Layout facts (derived from ``dBgWKCol`` in the Dusklight source):
 
@@ -108,6 +108,27 @@ def read_plc_codes(data):
     return [struct.unpack_from(">5I", data, 8 + 20 * i) for i in range(num)]
 
 
+def write_plc(codes):
+    """Build a PLC file from an iterable of 5-tuples of u32 entries."""
+    entries = []
+    for code in codes or ():
+        values = tuple(int(v) & 0xFFFFFFFF for v in code)
+        if len(values) != 5:
+            raise J3DError("PLC entries must contain five u32 values")
+        entries.append(values)
+    if len(entries) > 0xFFFF:
+        raise J3DError("Too many PLC entries")
+    out = bytearray(b"SPLC")
+    out += struct.pack(">HH", 0x14, len(entries))
+    for values in entries:
+        out += struct.pack(">5I", *values)
+    # Real files are padded to a 32-byte boundary with 0xFF bytes.
+    pad = (32 - (len(out) % 32)) % 32
+    if pad:
+        out += b"\xff" * pad
+    return bytes(out)
+
+
 # --------------------------------------------------------------------------
 # triangle geometry
 # --------------------------------------------------------------------------
@@ -193,15 +214,16 @@ def _build_cell(tris, tri_min, tri_max, idx, origin, shift):
     return _Node(kids)
 
 
-def _choose_area(tris, template):
-    """Area origin, power-of-two sizes and root block shift."""
-    lo, hi = tris.reshape(-1, 3).min(axis=0), tris.reshape(-1, 3).max(axis=0)
+def auto_area(lo, hi):
+    """Choose an octree area origin, power-of-two sizes and block shift.
+
+    ``lo``/``hi`` are the geometry bounds in raw KCL coordinates.  The same
+    padding rule as the exporter is used so every triangle stays inside the
+    area and edge cells.
+    """
+    lo = np.asarray(lo, np.float64)
+    hi = np.asarray(hi, np.float64)
     pad = EDGE_MARGIN + 1.0
-    if template is not None:
-        tmin = np.array(template.area_min, np.float64)
-        tsize = np.array(template.area_size, np.float64)
-        if (lo - pad >= tmin).all() and (hi + pad < tmin + tsize).all():
-            return tmin, [int(s) for s in tsize], int(template.block_shift)
     amin = np.floor(lo - pad)
     extent = hi + pad - amin
     size = [1 << max(int(np.ceil(np.log2(max(e, 2.0)))), 4) for e in extent]
@@ -209,11 +231,28 @@ def _choose_area(tris, template):
     return amin, size, shift
 
 
-def write(tris, attrs, template=None):
+def _choose_area(tris, template):
+    """Area origin, power-of-two sizes and root block shift."""
+    lo, hi = tris.reshape(-1, 3).min(axis=0), tris.reshape(-1, 3).max(axis=0)
+    if template is not None:
+        tmin = np.array(template.area_min, np.float64)
+        tsize = np.array(template.area_size, np.float64)
+        # The octree only needs each triangle's centroid inside the area; large
+        # triangles may legitimately extend past the stored bounds.
+        centres = tris.mean(axis=1) if len(tris) else np.zeros((0, 3))
+        eps = 1e-4
+        if ((centres >= tmin - eps).all()
+                and (centres <= tmin + tsize + eps).all()):
+            return tmin, [int(s) for s in tsize], int(template.block_shift)
+    return auto_area(lo, hi)
+
+
+def write(tris, attrs, template=None, thickness=None):
     """Build a KCL file from triangles ``(T,3,3)`` and attribute indices ``(T,)``.
 
     ``template`` (a :class:`KclData` read from the original file) keeps the original area and
-    block size when the new geometry still fits into them.
+    block size when the new geometry still fits into them.  ``thickness`` overrides the header
+    prism thickness (otherwise ``template.thickness`` or 1.0 is used).
     """
     tris = np.asarray(tris, np.float64).reshape(-1, 3, 3)
     attrs = np.asarray(attrs, np.int64)
@@ -319,7 +358,9 @@ def write(tris, attrs, template=None):
     o_nrm = o_pos + 12 * len(pos_t)
     o_pri = o_nrm + 12 * len(nrm_t)
     o_blk = o_pri + 16 * (n + 1)
-    thickness = template.thickness if template is not None else 1.0
+    if thickness is None:
+        thickness = template.thickness if template is not None else 1.0
+    thickness = float(thickness)
     out = bytearray(struct.pack(">4If3f6I", o_pos, o_nrm, o_pri, o_blk, thickness, *amin.tolist(),
                                 *(((~(s - 1)) & 0xFFFFFFFF) for s in size), bshift, xs, xys))
     out += pos_t.astype(">f4").tobytes()

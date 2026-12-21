@@ -11,10 +11,10 @@ This module converts between that shape and the dict the add-on keeps in
 ``material["bmd_material"]`` (the same MAT3 data with the raw file bytes).  No
 Blender dependency: the UI layer passes plain dicts.
 
-Enums are written as numbers.  SuperBMD's ``StringEnumConverter`` accepts
-integer values (``AllowIntegerValues`` defaults to true) and writes the names
-again when it dumps the file, so nothing is lost and the exporter never has to
-guess a member name.
+Exports write SuperBMD's canonical JSON: enum member names (undefined values
+stay numeric) and texture references as ``name:occurrence`` instance names.
+Imports accept that canonical format only; the abandoned old numeric-enum
+format is rejected.
 """
 
 from __future__ import annotations
@@ -128,6 +128,213 @@ def _int(value, default=0):
         return default
 
 
+# SuperBMD StringEnumConverter writes the C# enum member names.  Names are the
+# canonical JSON form; their numeric values are the packed MAT3 enum values.
+_ENUM_MAPS = {
+    "cull": {"None": 0, "Front": 1, "Back": 2, "All": 3},
+    "texgen_type": {
+        "Matrix3x4": 0, "Matrix2x4": 1, "Bump0": 2, "Bump1": 3,
+        "Bump2": 4, "Bump3": 5, "Bump4": 6, "Bump5": 7,
+        "Bump6": 8, "Bump7": 9, "SRTG": 10,
+    },
+    "texgen_src": {
+        "Position": 0, "Normal": 1, "Binormal": 2, "Tangent": 3,
+        "Tex0": 4, "Tex1": 5, "Tex2": 6, "Tex3": 7, "Tex4": 8,
+        "Tex5": 9, "Tex6": 10, "Tex7": 11,
+        "TexCoord0": 12, "TexCoord1": 13, "TexCoord2": 14,
+        "TexCoord3": 15, "TexCoord4": 16, "TexCoord5": 17,
+        "TexCoord6": 18, "Color0": 19, "Color1": 20,
+    },
+    "tex_matrix_source": {
+        "TexMtx0": 30, "TexMtx1": 33, "TexMtx2": 36, "TexMtx3": 39,
+        "TexMtx4": 42, "TexMtx5": 45, "TexMtx6": 48, "TexMtx7": 51,
+        "TexMtx8": 54, "TexMtx9": 57, "Identity": 60,
+    },
+    "texcoord_id": {
+        "TexCoord0": 0, "TexCoord1": 1, "TexCoord2": 2, "TexCoord3": 3,
+        "TexCoord4": 4, "TexCoord5": 5, "TexCoord6": 6, "TexCoord7": 7,
+        "Null": 0xFF,
+    },
+    "texmap_id": {
+        "TexMap0": 0, "TexMap1": 1, "TexMap2": 2, "TexMap3": 3,
+        "TexMap4": 4, "TexMap5": 5, "TexMap6": 6, "TexMap7": 7,
+        "Null": 0xFF, "Disable": 0x100,
+    },
+    "color_channel_id": {
+        "Color0": 0, "Color1": 1, "Alpha0": 2, "Alpha1": 3,
+        "Color0A0": 4, "Color1A1": 5, "ColorZero": 6,
+        "AlphaBump": 7, "AlphaBumpN": 8, "ColorNull": 0xFF,
+    },
+    "combine_color": {
+        "ColorPrev": 0, "AlphaPrev": 1, "C0": 2, "A0": 3,
+        "C1": 4, "A1": 5, "C2": 6, "A2": 7, "TexColor": 8,
+        "TexAlpha": 9, "RasColor": 10, "RasAlpha": 11,
+        "One": 12, "Half": 13, "Konst": 14, "Zero": 15,
+    },
+    "combine_alpha": {
+        "AlphaPrev": 0, "A0": 1, "A1": 2, "A2": 3, "TexAlpha": 4,
+        "RasAlpha": 5, "Konst": 6, "Zero": 7,
+    },
+    "tev_op": {
+        "Add": 0, "Sub": 1, "Comp_R8_GT": 8, "Comp_R8_EQ": 9,
+        "Comp_GR16_GT": 10, "Comp_GR16_EQ": 11,
+        "Comp_BGR24_GT": 12, "Comp_BGR24_EQ": 13,
+        "Comp_RGB8_GT": 14, "Comp_RGB8_EQ": 15,
+        "Comp_A8_GT": 14, "Comp_A8_EQ": 15,
+    },
+    "tev_bias": {"Zero": 0, "AddHalf": 1, "SubHalf": 2},
+    "tev_scale": {"Scale_1": 0, "Scale_2": 1, "Scale_4": 2, "Divide_2": 3},
+    "tev_register": {"TevPrev": 0, "TevReg0": 1, "TevReg1": 2, "TevReg2": 3},
+    "color_src": {"Register": 0, "Vertex": 1},
+    "diffuse_fn": {"None": 0, "Signed": 1, "Clamp": 2},
+    "j3d_attenuation": {
+        "None_0": 0, "Spec": 1, "None_2": 2, "Spot": 3,
+    },
+    "light_id": {
+        "None": 0, "Light0": 1, "Light1": 2, "Light2": 4, "Light3": 8,
+        "Light4": 16, "Light5": 32, "Light6": 64, "Light7": 128,
+    },
+    "const_color_sel": {
+        "KCSel_1": 0x00, "KCSel_7_8": 0x01, "KCSel_3_4": 0x02,
+        "KCSel_5_8": 0x03, "KCSel_1_2": 0x04, "KCSel_3_8": 0x05,
+        "KCSel_1_4": 0x06, "KCSel_1_8": 0x07,
+        "KCSel_K0": 0x0C, "KCSel_K1": 0x0D, "KCSel_K2": 0x0E,
+        "KCSel_K3": 0x0F, "KCSel_K0_R": 0x10, "KCSel_K1_R": 0x11,
+        "KCSel_K2_R": 0x12, "KCSel_K3_R": 0x13, "KCSel_K0_G": 0x14,
+        "KCSel_K1_G": 0x15, "KCSel_K2_G": 0x16, "KCSel_K3_G": 0x17,
+        "KCSel_K0_B": 0x18, "KCSel_K1_B": 0x19, "KCSel_K2_B": 0x1A,
+        "KCSel_K3_B": 0x1B, "KCSel_K0_A": 0x1C, "KCSel_K1_A": 0x1D,
+        "KCSel_K2_A": 0x1E, "KCSel_K3_A": 0x1F,
+    },
+    "const_alpha_sel": {
+        "KASel_1": 0x00, "KASel_7_8": 0x01, "KASel_3_4": 0x02,
+        "KASel_5_8": 0x03, "KASel_1_2": 0x04, "KASel_3_8": 0x05,
+        "KASel_1_4": 0x06, "KASel_1_8": 0x07,
+        "KASel_K0_R": 0x10, "KASel_K1_R": 0x11, "KASel_K2_R": 0x12,
+        "KASel_K3_R": 0x13, "KASel_K0_G": 0x14, "KASel_K1_G": 0x15,
+        "KASel_K2_G": 0x16, "KASel_K3_G": 0x17, "KASel_K0_B": 0x18,
+        "KASel_K1_B": 0x19, "KASel_K2_B": 0x1A, "KASel_K3_B": 0x1B,
+        "KASel_K0_A": 0x1C, "KASel_K1_A": 0x1D, "KASel_K2_A": 0x1E,
+        "KASel_K3_A": 0x1F,
+    },
+    "alpha_op": {"And": 0, "Or": 1, "XOR": 2, "XNOR": 3},
+    "compare_type": {
+        "Never": 0, "Less": 1, "Equal": 2, "LEqual": 3,
+        "Greater": 4, "NEqual": 5, "GEqual": 6, "Always": 7,
+    },
+    "blend_mode": {"None": 0, "Blend": 1, "Logic": 2, "Subtract": 3},
+    "blend_control": {
+        "Zero": 0, "One": 1, "SrcColor": 2, "InverseSrcColor": 3,
+        "SrcAlpha": 4, "InverseSrcAlpha": 5, "DstAlpha": 6,
+        "InverseDstAlpha": 7,
+    },
+    "logic_op": {
+        "Clear": 0, "And": 1, "Copy": 3, "Equiv": 9, "Inv": 10,
+        "InvAnd": 4, "InvCopy": 12, "InvOr": 13, "NAnd": 14,
+        "NoOp": 5, "NOr": 8, "Or": 7, "RevAnd": 2, "RevOr": 11,
+        "Set": 15, "XOr": 6,
+    },
+    "indirect_format": {"ITF_8": 0, "ITF_5": 1, "ITF_4": 2, "ITF_3": 3},
+    "indirect_bias": {
+        "None": 0, "ITB_S": 1, "ITB_T": 2, "ITB_ST": 3, "ITB_U": 4,
+        "ITB_SU": 5, "ITB_TU": 6, "ITB_STU": 7,
+    },
+    "indirect_alpha": {
+        "ITBA_OFF": 0, "ITBA_S": 1, "ITBA_T": 2, "ITBA_U": 3,
+    },
+    "indirect_matrix": {
+        "ITM_OFF": 0, "ITM_0": 1, "ITM_1": 2, "ITM_2": 3,
+        "ITM_S0": 5, "ITM_S1": 6, "ITM_S2": 7,
+        "ITM_T0": 9, "ITM_T1": 10, "ITM_T2": 11,
+    },
+    "indirect_wrap": {
+        "ITW_OFF": 0, "ITW_256": 1, "ITW_128": 2, "ITW_64": 3,
+        "ITW_32": 4, "ITW_16": 5, "ITW_0": 6,
+    },
+    "indirect_scale": {
+        "ITS_1": 0, "ITS_2": 1, "ITS_4": 2, "ITS_8": 3,
+        "ITS_16": 4, "ITS_32": 5, "ITS_64": 6, "ITS_128": 7,
+        "ITS_256": 8,
+    },
+    "tev_stage_id": {f"TevStage{i}": i for i in range(16)},
+}
+
+
+def _enum(value, kind, default=0, strict=True, allow_integer=False):
+    """Resolve a SuperBMD enum member name (or an undefined numeric value).
+
+    SuperBMD's ``StringEnumConverter`` writes enum member names and only keeps
+    an integer when the value is not a defined enum member.  With *strict*
+    (the JSON import path), a numeric value that matches a defined member is
+    rejected: that form belongs to the abandoned old numeric JSON format.
+    """
+    mapping = _ENUM_MAPS[kind]
+    if isinstance(value, str):
+        key = value.strip()
+        if key in mapping:
+            return int(mapping[key])
+        folded = key.casefold()
+        for name, number in mapping.items():
+            if name.casefold() == folded:
+                return int(number)
+        if strict:
+            raise ValueError(f"Unknown SuperBMD {kind} enum value: {value!r}")
+        try:
+            return int(key, 0)
+        except ValueError:
+            return int(default)
+    if value is None:
+        return int(default)
+    if isinstance(value, bool):
+        if strict:
+            raise ValueError(
+                f"Numeric value {value!r} for {kind} is not a SuperBMD enum name")
+        return int(value)
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        if strict:
+            raise ValueError(f"Unknown SuperBMD {kind} enum value: {value!r}")
+        return int(default)
+    if strict and not allow_integer:
+        defined = {int(member) for member in mapping.values()}
+        if number in defined:
+            canonical = next(
+                name for name, member in mapping.items()
+                if int(member) == number)
+            raise ValueError(
+                f"Numeric {kind} value {number} is not supported; "
+                f"use the SuperBMD enum name {canonical!r}")
+    return number
+
+
+def _flag_enum(value, kind, default=0, strict=True):
+    if isinstance(value, str) and "," in value:
+        if strict:
+            raise ValueError(
+                f"Combined enum name {value!r} for {kind} is not supported; "
+                "use a numeric mask")
+        result = 0
+        for part in value.split(","):
+            if part.strip():
+                result |= _enum(part, kind, 0, strict=False)
+        return result
+    return _enum(value, kind, default, strict=strict)
+
+
+def _enum_name(value, kind, default=0):
+    """Numeric MAT3 enum value -> SuperBMD enum member name (or number)."""
+    mapping = _ENUM_MAPS[kind]
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = int(default)
+    for name, member in mapping.items():
+        if int(member) == number:
+            return name
+    return number
+
+
 def _float(value, default=0.0):
     try:
         return float(value)
@@ -216,8 +423,8 @@ def _indirect_out(block):
     return result
 
 
-def _indirect_in(entry):
-    """SuperBMD ``IndTextEntry`` structure -> raw 0x138 block."""
+def _indirect_in(entry, strict=True):
+    """SuperBMD ``IndTexEntry`` structure -> raw 0x138 block."""
     import struct
 
     entry = entry or {}
@@ -229,8 +436,10 @@ def _indirect_in(entry):
     offset = IND_HEADER
     for order in list(entry.get("TevOrders") or [])[:IND_ORDERS]:
         order = order or {}
-        data[offset] = _int(order.get("TexCoord"), 0xFF) & 0xFF
-        data[offset + 1] = _int(order.get("TexMap"), 0xFF) & 0xFF
+        data[offset] = _enum(order.get("TexCoord"), "texcoord_id", 0xFF,
+                             strict=strict) & 0xFF
+        data[offset + 1] = _enum(order.get("TexMap"), "texmap_id", 0xFF,
+                                 strict=strict) & 0xFF
         data[offset + 2:offset + 4] = b"\xff\xff"
         offset += IND_ORDER
     for _ in range(max(0, IND_ORDERS - len(list(entry.get("TevOrders") or [])))):
@@ -256,23 +465,32 @@ def _indirect_in(entry):
     scales = list(entry.get("Scales") or [])
     for index in range(IND_SCALES):
         scale = (scales[index] if index < len(scales) else {}) or {}
-        data[offset] = _int(scale.get("ScaleS"), 0) & 0xFF
-        data[offset + 1] = _int(scale.get("ScaleT"), 0) & 0xFF
+        data[offset] = _enum(scale.get("ScaleS"), "indirect_scale", 0,
+                             strict=strict) & 0xFF
+        data[offset + 1] = _enum(scale.get("ScaleT"), "indirect_scale", 0,
+                                 strict=strict) & 0xFF
         data[offset + 2:offset + 4] = b"\xff\xff"
         offset += IND_SCALE
 
     stages = list(entry.get("TevStages") or [])
     for index in range(IND_STAGES):
         stage = (stages[index] if index < len(stages) else {}) or {}
-        data[offset] = _int(stage.get("TevStage"), index) & 0xFF
-        data[offset + 1] = _int(stage.get("IndTexFormat"), 0) & 0xFF
-        data[offset + 2] = _int(stage.get("IndTexBiasSel"), 0) & 0xFF
-        data[offset + 3] = _int(stage.get("IndTexMtxId"), 0) & 0xFF
-        data[offset + 4] = _int(stage.get("IndTexWrapS"), 0) & 0xFF
-        data[offset + 5] = _int(stage.get("IndTexWrapT"), 0) & 0xFF
+        data[offset] = _enum(stage.get("TevStage"), "tev_stage_id", index,
+                             strict=strict) & 0xFF
+        data[offset + 1] = _enum(stage.get("IndTexFormat"), "indirect_format", 0,
+                                 strict=strict) & 0xFF
+        data[offset + 2] = _enum(stage.get("IndTexBiasSel"), "indirect_bias", 0,
+                                 strict=strict) & 0xFF
+        data[offset + 3] = _enum(stage.get("IndTexMtxId"), "indirect_matrix", 0,
+                                 strict=strict) & 0xFF
+        data[offset + 4] = _enum(stage.get("IndTexWrapS"), "indirect_wrap", 0,
+                                 strict=strict) & 0xFF
+        data[offset + 5] = _enum(stage.get("IndTexWrapT"), "indirect_wrap", 0,
+                                 strict=strict) & 0xFF
         data[offset + 6] = 1 if stage.get("AddPrev") else 0
         data[offset + 7] = 1 if stage.get("UtcLod") else 0
-        data[offset + 8] = _int(stage.get("AlphaSel"), 0) & 0xFF
+        data[offset + 8] = _enum(stage.get("AlphaSel"), "indirect_alpha", 0,
+                                 strict=strict) & 0xFF
         data[offset + 9:offset + 12] = b"\xff\xff\xff"
         offset += IND_STAGE
 
@@ -289,18 +507,66 @@ def _unpack_floats(data, offset, count):
 # MAT3 -> SuperBMD JSON
 # --------------------------------------------------------------------------
 
+def _indirect_to_superbmd(block):
+    """Raw 0x138 indirect block -> SuperBMD JSON object with named enums."""
+    info = _indirect_out(block)
+    for order in info["TevOrders"]:
+        order["TexCoord"] = _enum_name(order["TexCoord"], "texcoord_id")
+        order["TexMap"] = _enum_name(order["TexMap"], "texmap_id")
+    for scale in info["Scales"]:
+        scale["ScaleS"] = _enum_name(scale["ScaleS"], "indirect_scale")
+        scale["ScaleT"] = _enum_name(scale["ScaleT"], "indirect_scale")
+    for stage in info["TevStages"]:
+        stage["TevStage"] = _enum_name(stage["TevStage"], "tev_stage_id")
+        stage["IndTexFormat"] = _enum_name(
+            stage["IndTexFormat"], "indirect_format")
+        stage["IndTexBiasSel"] = _enum_name(
+            stage["IndTexBiasSel"], "indirect_bias")
+        stage["IndTexMtxId"] = _enum_name(
+            stage["IndTexMtxId"], "indirect_matrix")
+        stage["IndTexWrapS"] = _enum_name(
+            stage["IndTexWrapS"], "indirect_wrap")
+        stage["IndTexWrapT"] = _enum_name(
+            stage["IndTexWrapT"], "indirect_wrap")
+        stage["AlphaSel"] = _enum_name(stage["AlphaSel"], "indirect_alpha")
+    return info
+
+
+def _texture_instance_names(values):
+    """Format texture references like SuperBMD: ``name:occurrence`` or ``""``."""
+    values = list(values or [])
+    result = []
+    counts = {}
+    for index in range(TEXTURE_SLOTS):
+        value = values[index] if index < len(values) else None
+        if value in (None, ""):
+            result.append("")
+            continue
+        text = str(value)
+        base, sep, suffix = text.rpartition(":")
+        if sep and base and suffix.isdigit():
+            result.append(text)
+            continue
+        number = counts.get(text, 0)
+        counts[text] = number + 1
+        result.append(f"{text}:{number}")
+    return result
+
+
 def to_superbmd(data, name=None, texture_names=None):
     """One ``bmd_material`` dict -> a SuperBMD material JSON object.
 
-    The result is plain SuperBMD data: the add-on writes no extra preview keys,
-    so the file can be used directly with SuperBMD and re-imported without
-    restoring any preview-only state.
+    Enums and texture references are written in the same form SuperBMD's
+    ``StringEnumConverter`` produces: enum member names (or a number for an
+    undefined enum value) and ``texture:instance`` names.  The result is plain
+    SuperBMD data with no preview-only keys, so the file can be used directly
+    with SuperBMD and re-imported without restoring preview state.
     """
     data = data or {}
 
-    tex_names = list(texture_names or data.get("texNames") or [])
-    tex_names = [tex_names[i] if i < len(tex_names) else None
-                 for i in range(TEXTURE_SLOTS)]
+    if texture_names is None:
+        texture_names = data.get("texNames")
+    tex_names = _texture_instance_names(texture_names)
 
     coords = list(data.get("texCoord") or [])
     coords2 = list(data.get("texCoord2") or [])
@@ -329,15 +595,18 @@ def to_superbmd(data, name=None, texture_names=None):
         if not entry:
             return None
         entry = list(entry)
-        return {"Type": _int(entry[0]),
-                "Source": _int(entry[1]) if len(entry) > 1 else 0,
-                "TexMatrixSource": _int(entry[2]) if len(entry) > 2 else 0}
+        return {
+            "Type": _enum_name(entry[0], "texgen_type"),
+            "Source": _enum_name(entry[1] if len(entry) > 1 else 0, "texgen_src"),
+            "TexMatrixSource": _enum_name(
+                entry[2] if len(entry) > 2 else 0, "tex_matrix_source"),
+        }
 
     def tex_matrix(entry):
         if not entry:
             return None
         return {
-            "Projection": _int(entry.get("projection")),
+            "Projection": _enum_name(entry.get("projection"), "texgen_type"),
             "Type": _int(entry.get("type")),
             "EffectTranslation": [_float(v) for v in (entry.get("center") or [0, 0, 0])],
             "Scale": [_float(v) for v in (entry.get("scale") or [1, 1])],
@@ -350,9 +619,12 @@ def to_superbmd(data, name=None, texture_names=None):
         if not entry:
             return None
         entry = list(entry)
-        return {"TexCoord": _int(entry[0]),
-                "TexMap": _int(entry[1]) if len(entry) > 1 else 0,
-                "ChannelId": _int(entry[2]) if len(entry) > 2 else 0}
+        return {
+            "TexCoord": _enum_name(entry[0], "texcoord_id"),
+            "TexMap": _enum_name(entry[1] if len(entry) > 1 else 0, "texmap_id"),
+            "ChannelId": _enum_name(
+                entry[2] if len(entry) > 2 else 0, "color_channel_id"),
+        }
 
     def tev_stage(entry):
         if not entry:
@@ -362,20 +634,24 @@ def to_superbmd(data, name=None, texture_names=None):
         color_in += [0] * (4 - len(color_in))
         alpha_in += [0] * (4 - len(alpha_in))
         return {
-            "ColorInA": color_in[0], "ColorInB": color_in[1],
-            "ColorInC": color_in[2], "ColorInD": color_in[3],
-            "ColorOp": _int(entry.get("colorOp")),
-            "ColorBias": _int(entry.get("colorBias")),
-            "ColorScale": _int(entry.get("colorScale")),
+            "ColorInA": _enum_name(color_in[0], "combine_color"),
+            "ColorInB": _enum_name(color_in[1], "combine_color"),
+            "ColorInC": _enum_name(color_in[2], "combine_color"),
+            "ColorInD": _enum_name(color_in[3], "combine_color"),
+            "ColorOp": _enum_name(entry.get("colorOp"), "tev_op"),
+            "ColorBias": _enum_name(entry.get("colorBias"), "tev_bias"),
+            "ColorScale": _enum_name(entry.get("colorScale"), "tev_scale"),
             "ColorClamp": _bool(entry.get("colorClamp")),
-            "ColorRegId": _int(entry.get("colorReg")),
-            "AlphaInA": alpha_in[0], "AlphaInB": alpha_in[1],
-            "AlphaInC": alpha_in[2], "AlphaInD": alpha_in[3],
-            "AlphaOp": _int(entry.get("alphaOp")),
-            "AlphaBias": _int(entry.get("alphaBias")),
-            "AlphaScale": _int(entry.get("alphaScale")),
+            "ColorRegId": _enum_name(entry.get("colorReg"), "tev_register"),
+            "AlphaInA": _enum_name(alpha_in[0], "combine_alpha"),
+            "AlphaInB": _enum_name(alpha_in[1], "combine_alpha"),
+            "AlphaInC": _enum_name(alpha_in[2], "combine_alpha"),
+            "AlphaInD": _enum_name(alpha_in[3], "combine_alpha"),
+            "AlphaOp": _enum_name(entry.get("alphaOp"), "tev_op"),
+            "AlphaBias": _enum_name(entry.get("alphaBias"), "tev_bias"),
+            "AlphaScale": _enum_name(entry.get("alphaScale"), "tev_scale"),
             "AlphaClamp": _bool(entry.get("alphaClamp")),
-            "AlphaRegId": _int(entry.get("alphaReg")),
+            "AlphaRegId": _enum_name(entry.get("alphaReg"), "tev_register"),
         }
 
     def channel(entry):
@@ -383,12 +659,14 @@ def to_superbmd(data, name=None, texture_names=None):
             return None
         entry = [_int(v) for v in entry]
         entry += [0] * (8 - len(entry))
-        return {"Enable": bool(entry[0]),
-                "MaterialSrcColor": entry[1],
-                "LitMask": entry[2],
-                "DiffuseFunction": entry[3],
-                "AttenuationFunction": entry[4],
-                "AmbientSrcColor": entry[5]}
+        return {
+            "Enable": bool(entry[0]),
+            "MaterialSrcColor": _enum_name(entry[1], "color_src"),
+            "LitMask": _enum_name(entry[2], "light_id"),
+            "DiffuseFunction": _enum_name(entry[3], "diffuse_fn"),
+            "AttenuationFunction": _enum_name(entry[4], "j3d_attenuation"),
+            "AmbientSrcColor": _enum_name(entry[5], "color_src"),
+        }
 
     def swap_mode(entry):
         if not entry:
@@ -407,12 +685,11 @@ def to_superbmd(data, name=None, texture_names=None):
     result = {
         "Name": str(name or data.get("name") or "material"),
         "Flag": _int(data.get("flags")),
-        "CullMode": _int(data.get("cull")),
+        "CullMode": _enum_name(data.get("cull"), "cull"),
         "ZCompLoc": _bool(data.get("zCompLoc")),
         "Dither": _bool(data.get("dither")),
-        "TextureNames": [None if value in (None, "") else str(value)
-                         for value in tex_names],
-        "IndTexEntry": _indirect_out(indirect),
+        "TextureNames": tex_names,
+        "IndTexEntry": _indirect_to_superbmd(indirect),
         "MaterialColors": _colors_out(data.get("matColor"), 2),
         "ChannelControls": [channel(color_chans[i]) if i < len(color_chans) else None
                             for i in range(4)],
@@ -428,9 +705,11 @@ def to_superbmd(data, name=None, texture_names=None):
                           for i in range(POST_TEX_MATRICES)],
         "TevOrders": [tev_order(orders[i]) if i < len(orders) else None
                       for i in range(TEV_ORDERS)],
-        "ColorSels": [_int(k_color_sel[i]) if i < len(k_color_sel) else 0
+        "ColorSels": [_enum_name(k_color_sel[i], "const_color_sel")
+                      if i < len(k_color_sel) else "KCSel_1"
                       for i in range(TEV_STAGES)],
-        "AlphaSels": [_int(k_alpha_sel[i]) if i < len(k_alpha_sel) else 0
+        "AlphaSels": [_enum_name(k_alpha_sel[i], "const_alpha_sel")
+                      if i < len(k_alpha_sel) else "KASel_1"
                       for i in range(TEV_STAGES)],
         "TevColors": _colors_out(data.get("tevColor"), 4),
         "KonstColors": _colors_out(data.get("kColor"), KONST_COLORS),
@@ -439,7 +718,7 @@ def to_superbmd(data, name=None, texture_names=None):
         "SwapModes": [swap_mode(swap_modes[i]) if i < len(swap_modes) else None
                       for i in range(SWAP_MODES)],
         "SwapTables": [swap_table(swap_tables[i]) if i < len(swap_tables) else None
-                       for i in range(SWAP_TABLES)],
+                       for i in range(16)],
         "FogInfo": {
             "Type": _int(fog.get("type")),
             "Enable": _bool(fog.get("enable")),
@@ -453,21 +732,29 @@ def to_superbmd(data, name=None, texture_names=None):
                                      for v in (fog.get("adjTable") or [0] * 10)][:10],
         },
         "AlphCompare": {
-            "Comp0": alpha_comp[0] if len(alpha_comp) > 0 else 7,
+            "Comp0": _enum_name(
+                alpha_comp[0] if len(alpha_comp) > 0 else 7, "compare_type"),
             "Reference0": alpha_comp[1] if len(alpha_comp) > 1 else 0,
-            "Operation": alpha_comp[2] if len(alpha_comp) > 2 else 1,
-            "Comp1": alpha_comp[3] if len(alpha_comp) > 3 else 7,
+            "Operation": _enum_name(
+                alpha_comp[2] if len(alpha_comp) > 2 else 1, "alpha_op"),
+            "Comp1": _enum_name(
+                alpha_comp[3] if len(alpha_comp) > 3 else 7, "compare_type"),
             "Reference1": alpha_comp[4] if len(alpha_comp) > 4 else 0,
         },
         "BMode": {
-            "Type": blend[0] if len(blend) > 0 else 0,
-            "SourceFact": blend[1] if len(blend) > 1 else 1,
-            "DestinationFact": blend[2] if len(blend) > 2 else 0,
-            "Operation": blend[3] if len(blend) > 3 else 3,
+            "Type": _enum_name(
+                blend[0] if len(blend) > 0 else 0, "blend_mode"),
+            "SourceFact": _enum_name(
+                blend[1] if len(blend) > 1 else 1, "blend_control"),
+            "DestinationFact": _enum_name(
+                blend[2] if len(blend) > 2 else 0, "blend_control"),
+            "Operation": _enum_name(
+                blend[3] if len(blend) > 3 else 3, "logic_op"),
         },
         "ZMode": {
             "Enable": bool(z_mode[0]) if len(z_mode) > 0 else True,
-            "Function": z_mode[1] if len(z_mode) > 1 else 3,
+            "Function": _enum_name(
+                z_mode[1] if len(z_mode) > 1 else 3, "compare_type"),
             "UpdateEnable": bool(z_mode[2]) if len(z_mode) > 2 else True,
         },
         "NBTScale": {
@@ -504,16 +791,16 @@ def from_superbmd(obj, texture_indices=None):
     def tex_coord(entry):
         if not entry:
             return None
-        return [_int(entry.get("Type")),
-                _int(entry.get("Source")),
-                _int(entry.get("TexMatrixSource")),
+        return [_enum(entry.get("Type"), "texgen_type", 0),
+                _enum(entry.get("Source"), "texgen_src", 0),
+                _enum(entry.get("TexMatrixSource"), "tex_matrix_source", 0),
                 0xFF]
 
     def tex_matrix(entry):
         if not entry:
             return None
         return {
-            "projection": _int(entry.get("Projection")),
+            "projection": _enum(entry.get("Projection"), "texgen_type", 0),
             "type": _int(entry.get("Type")),
             "center": [_float(v) for v in (entry.get("EffectTranslation") or [0, 0, 0])][:3],
             "scale": [_float(v) for v in (entry.get("Scale") or [1, 1])][:2],
@@ -525,28 +812,34 @@ def from_superbmd(obj, texture_indices=None):
     def tev_order(entry):
         if not entry:
             return None
-        return [_int(entry.get("TexCoord")), _int(entry.get("TexMap")),
-                _int(entry.get("ChannelId")), 0xFF]
+        return [_enum(entry.get("TexCoord"), "texcoord_id", 0),
+                _enum(entry.get("TexMap"), "texmap_id", 0),
+                _enum(entry.get("ChannelId"), "color_channel_id", 4),
+                0xFF]
 
     def tev_stage(entry):
         if not entry:
             return None
         return {
             "u0": 0xFF,
-            "colorIn": [_int(entry.get("ColorInA")), _int(entry.get("ColorInB")),
-                        _int(entry.get("ColorInC")), _int(entry.get("ColorInD"))],
-            "colorOp": _int(entry.get("ColorOp")),
-            "colorBias": _int(entry.get("ColorBias")),
-            "colorScale": _int(entry.get("ColorScale")),
+            "colorIn": [_enum(entry.get("ColorInA"), "combine_color", 0),
+                        _enum(entry.get("ColorInB"), "combine_color", 0),
+                        _enum(entry.get("ColorInC"), "combine_color", 0),
+                        _enum(entry.get("ColorInD"), "combine_color", 0)],
+            "colorOp": _enum(entry.get("ColorOp"), "tev_op", 0),
+            "colorBias": _enum(entry.get("ColorBias"), "tev_bias", 0),
+            "colorScale": _enum(entry.get("ColorScale"), "tev_scale", 0),
             "colorClamp": 1 if entry.get("ColorClamp") else 0,
-            "colorReg": _int(entry.get("ColorRegId")),
-            "alphaIn": [_int(entry.get("AlphaInA")), _int(entry.get("AlphaInB")),
-                        _int(entry.get("AlphaInC")), _int(entry.get("AlphaInD"))],
-            "alphaOp": _int(entry.get("AlphaOp")),
-            "alphaBias": _int(entry.get("AlphaBias")),
-            "alphaScale": _int(entry.get("AlphaScale")),
+            "colorReg": _enum(entry.get("ColorRegId"), "tev_register", 0),
+            "alphaIn": [_enum(entry.get("AlphaInA"), "combine_alpha", 0),
+                        _enum(entry.get("AlphaInB"), "combine_alpha", 0),
+                        _enum(entry.get("AlphaInC"), "combine_alpha", 0),
+                        _enum(entry.get("AlphaInD"), "combine_alpha", 0)],
+            "alphaOp": _enum(entry.get("AlphaOp"), "tev_op", 0),
+            "alphaBias": _enum(entry.get("AlphaBias"), "tev_bias", 0),
+            "alphaScale": _enum(entry.get("AlphaScale"), "tev_scale", 0),
             "alphaClamp": 1 if entry.get("AlphaClamp") else 0,
-            "alphaReg": _int(entry.get("AlphaRegId")),
+            "alphaReg": _enum(entry.get("AlphaRegId"), "tev_register", 0),
             "u19": 0xFF,
         }
 
@@ -554,11 +847,11 @@ def from_superbmd(obj, texture_indices=None):
         if not entry:
             return None
         return [1 if entry.get("Enable") else 0,
-                _int(entry.get("MaterialSrcColor")),
-                _int(entry.get("LitMask")),
-                _int(entry.get("DiffuseFunction")),
-                _int(entry.get("AttenuationFunction")),
-                _int(entry.get("AmbientSrcColor")),
+                _enum(entry.get("MaterialSrcColor"), "color_src", 0),
+                _flag_enum(entry.get("LitMask"), "light_id", 0),
+                _enum(entry.get("DiffuseFunction"), "diffuse_fn", 0),
+                _enum(entry.get("AttenuationFunction"), "j3d_attenuation", 0),
+                _enum(entry.get("AmbientSrcColor"), "color_src", 0),
                 0xFF, 0xFF]
 
     def swap_mode(entry):
@@ -604,7 +897,7 @@ def from_superbmd(obj, texture_indices=None):
 
     result = {
         "flags": _int(obj.get("Flag")),
-        "cull": _int(obj.get("CullMode")),
+        "cull": _enum(obj.get("CullMode"), "cull", 0),
         "colorChanCount": 2 if uses_channel_1 else 1,
         "matColor": _colors_in(obj.get("MaterialColors"), 2),
         "colorChan": [channel(channels[i]) if i < len(channels) else None
@@ -623,9 +916,11 @@ def from_superbmd(obj, texture_indices=None):
         "texNames": [None if name in (None, "") else str(name)
                      for name in tex_names],
         "kColor": _colors_in(obj.get("KonstColors"), KONST_COLORS),
-        "kColorSel": [_int(color_sels[i]) if i < len(color_sels) else 0
+        "kColorSel": [_enum(color_sels[i], "const_color_sel", 0)
+                      if i < len(color_sels) else 0
                       for i in range(TEV_STAGES)],
-        "kAlphaSel": [_int(alpha_sels[i]) if i < len(alpha_sels) else 0
+        "kAlphaSel": [_enum(alpha_sels[i], "const_alpha_sel", 0)
+                      if i < len(alpha_sels) else 0
                       for i in range(TEV_STAGES)],
         "tevOrder": [tev_order(orders[i]) if i < len(orders) else None
                      for i in range(TEV_ORDERS)],
@@ -635,8 +930,12 @@ def from_superbmd(obj, texture_indices=None):
                      for i in range(TEV_STAGES)],
         "tevSwapMode": [swap_mode(swap_modes[i]) if i < len(swap_modes) else None
                         for i in range(SWAP_MODES)],
-        "tevSwapTable": [swap_table(swap_tables[i]) if i < len(swap_tables) else None
-                         for i in range(SWAP_TABLES)],
+        "tevSwapTable": [
+            swap_table(swap_tables[i])
+            if i < len(swap_tables) and swap_tables[i] is not None
+            else [0, 1, 2, 3]
+            for i in range(SWAP_TABLES)
+        ],
         "fog": {
             "type": _int(fog.get("Type")),
             "enable": 1 if fog.get("Enable") else 0,
@@ -652,17 +951,19 @@ def from_superbmd(obj, texture_indices=None):
         "unknown12": [0xFFFF] * 12,
         "dither": 1 if obj.get("Dither") else 0,
         "alphaComp": [
-            _int(alpha_comp.get("Comp0"), 7),
+            _enum(alpha_comp.get("Comp0"), "compare_type", 7),
             _int(alpha_comp.get("Reference0")),
-            _int(alpha_comp.get("Operation"), 1),
-            _int(alpha_comp.get("Comp1"), 7),
+            _enum(alpha_comp.get("Operation"), "alpha_op", 1),
+            _enum(alpha_comp.get("Comp1"), "compare_type", 7),
             _int(alpha_comp.get("Reference1")),
             0xFF, 0xFF, 0xFF,
         ],
-        "blend": [_int(blend.get("Type")), _int(blend.get("SourceFact"), 1),
-                  _int(blend.get("DestinationFact")), _int(blend.get("Operation"), 3)],
+        "blend": [_enum(blend.get("Type"), "blend_mode", 0),
+                  _enum(blend.get("SourceFact"), "blend_control", 1),
+                  _enum(blend.get("DestinationFact"), "blend_control", 0),
+                  _enum(blend.get("Operation"), "logic_op", 3)],
         "zMode": [1 if z_mode.get("Enable", True) else 0,
-                  _int(z_mode.get("Function"), 3),
+                  _enum(z_mode.get("Function"), "compare_type", 3),
                   1 if z_mode.get("UpdateEnable", True) else 0,
                   0xFF],
         "zCompLoc": 1 if obj.get("ZCompLoc") else 0,

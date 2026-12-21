@@ -6,10 +6,20 @@ Includes BMD/BDL models, BCK animations, BLS shape keys and KCL collision.
 import bpy
 
 from . import blender_common as bc
-from .blender_import import (IMPORT_OT_bmd, BMDImportFileState,
-                             IMPORT_OT_bmd_texc)
-from .blender_export import EXPORT_OT_bmd
-from .blender_kcl import IMPORT_OT_kcl, EXPORT_OT_kcl
+from . import kcl_import
+from .bmd_import_ui import (IMPORT_OT_bmd, BMDImportFileState,
+                            BMDImportSettings, BMDImportTreeRow,
+                            BMD_UL_import_bti_tree, BMD_UL_import_gtx_tree,
+                            IMPORT_OT_bmd_select_texc,
+                            IMPORT_OT_bmd_select_texc_gtx,
+                            IMPORT_OT_bmd_select_gmx,
+                            IMPORT_OT_bmd_select_gtx, IMPORT_OT_bmd_texc,
+                            register_properties as register_bmd_import_properties,
+                            unregister_properties as unregister_bmd_import_properties)
+from .kcl_import import (IMPORT_OT_kcl_settings,
+                         IMPORT_OT_kcl_select_plc, KCLImportSettings,
+                         KCLImportTreeRow, BMD_UL_import_kcl_tree)
+from .kcl_export import BMD_OT_kcl_set_auto_area
 
 
 @bpy.app.handlers.persistent
@@ -51,8 +61,15 @@ def _migrate_texture_lists(*_args):
             pass
 
 
-_classes = (IMPORT_OT_bmd, BMDImportFileState, IMPORT_OT_bmd_texc,
-            EXPORT_OT_bmd, IMPORT_OT_kcl, EXPORT_OT_kcl)
+_classes = (BMDImportFileState, BMDImportTreeRow, BMDImportSettings,
+            BMD_UL_import_bti_tree, BMD_UL_import_gtx_tree,
+            IMPORT_OT_bmd_select_texc, IMPORT_OT_bmd_select_texc_gtx,
+            IMPORT_OT_bmd_select_gmx, IMPORT_OT_bmd_select_gtx,
+            IMPORT_OT_bmd, IMPORT_OT_bmd_texc,
+            KCLImportSettings, KCLImportTreeRow,
+            BMD_UL_import_kcl_tree,
+            IMPORT_OT_kcl_settings, IMPORT_OT_kcl_select_plc,
+            BMD_OT_kcl_set_auto_area)
 _file_handlers = []
 
 
@@ -63,9 +80,9 @@ def _make_file_handlers():
 
         class BMD_FH_import(bpy.types.FileHandler):
             bl_idname = "BMD_FH_import"
-            bl_label = "J3D BMD"
+            bl_label = "J3D Model / Collision"
             bl_import_operator = "import_scene.bmd"
-            bl_file_extensions = ".bmd;.bdl"
+            bl_file_extensions = ".bmd;.bdl;.kcl"
 
             @classmethod
             def poll_drop(cls, context):
@@ -131,16 +148,6 @@ def _make_file_handlers():
             def poll_drop(cls, context):
                 return poll_file_object_drop(context)
 
-        class KCL_FH_import(bpy.types.FileHandler):
-            bl_idname = "KCL_FH_import"
-            bl_label = "TP Collision KCL"
-            bl_import_operator = "import_scene.kcl"
-            bl_file_extensions = ".kcl"
-
-            @classmethod
-            def poll_drop(cls, context):
-                return poll_file_object_drop(context)
-
         class BLS_FH_import(bpy.types.FileHandler):
             bl_idname = "BLS_FH_import"
             bl_label = "J3D Shape Keys"
@@ -172,9 +179,30 @@ def _make_file_handlers():
 
                 return poll_file_object_drop(context)
 
+        class GTX_FH_import(bpy.types.FileHandler):
+            bl_idname = "GTX_FH_import"
+            bl_label = "J3D GTX Texture"
+            bl_import_operator = "import_image.gtx"
+            bl_file_extensions = ".gtx"
+
+            @classmethod
+            def poll_drop(cls, context):
+                area = context.area
+
+                if area is not None:
+                    if area.type == "IMAGE_EDITOR":
+                        return True
+
+                    if area.type == "NODE_EDITOR":
+                        space = context.space_data
+                        return (space is not None and
+                                getattr(space, "tree_type", None) == "ShaderNodeTree")
+
+                return poll_file_object_drop(context)
+
         return [BMD_FH_import, BCK_FH_import, BLK_FH_import, BTP_FH_import,
-                BPK_FH_import, BRK_FH_import, BTK_FH_import, KCL_FH_import,
-                BLS_FH_import, BTI_FH_import]
+                BPK_FH_import, BRK_FH_import, BTK_FH_import,
+                BLS_FH_import, BTI_FH_import, GTX_FH_import]
     except Exception:
         return []
 
@@ -199,6 +227,8 @@ def register():
         pass
     for c in _classes:
         bpy.utils.register_class(c)
+    kcl_import.register_properties()
+    register_bmd_import_properties()
 
     from . import ui
     ui.register()
@@ -263,6 +293,8 @@ def unregister():
             pass
     _file_handlers = []
 
+    kcl_import.unregister_properties()
+    unregister_bmd_import_properties()
     for c in reversed(_classes):
         try:
             bpy.utils.unregister_class(c)

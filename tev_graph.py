@@ -11904,7 +11904,7 @@ def _paste_tev_stage_payload(material, stage_index, payload):
         store_block = bool(active_any)
         if store_block:
             from .j3d import mat3_json
-            new_raw = mat3_json._indirect_in(new_info).hex()
+            new_raw = mat3_json._indirect_in(new_info, strict=False).hex()
             data["indirect"] = new_raw
         else:
             data["indirect"] = None

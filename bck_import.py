@@ -9,7 +9,7 @@ import numpy as np
 
 from . import blender_common as bc
 from .bck_common import AnimError, find_armature, rest_local
-from .blender_export import joint_index_owners, ordered_bones
+from .bmd_export import joint_index_owners, ordered_bones
 from .j3d import anim
 
 
@@ -27,16 +27,14 @@ def _armature_for(obj):
 def _armature_joint_count(arm):
     """Joint count used for BCK compatibility.
 
-    Imported BMD armatures keep the original joint list in ``bmd_bone_names``;
-    bones added or removed later must not change compatibility.  A custom
-    armature (no ``bmd_source``) always uses its current bone count, even if an
-    export has since written ``bmd_bone_names``.
+    Armatures with stored ``bmd_bone_names`` use that joint list; armatures
+    without it use their current bone count.
     """
     if arm is None:
         return 0
 
     names = arm.get("bmd_bone_names", [])
-    if names and arm.get("bmd_source"):
+    if names:
         return len(names)
 
     return len(arm.data.bones)
@@ -103,20 +101,18 @@ def assign_targets(animations, candidates):
 def _bone_joint_map(arm_obj, njoints, report=None):
     """Map BCK joint indices to bones, tolerating duplicates and stale indices.
 
-    Imported bones use their original ``bmd_index``/``bmd_bone_names`` mapping.
-    A custom armature ignores that metadata and uses the current bone hierarchy.
+    Bones use their stored ``bmd_bone_names``/``bmd_index`` mapping when
+    available; armatures without it map to the current bone hierarchy.
     """
-    if arm_obj.get("bmd_source"):
-        names = [str(n) for n in arm_obj.get("bmd_bone_names", [])]
+    names = [str(n) for n in arm_obj.get("bmd_bone_names", [])]
+    if names:
         bones, duplicates = joint_index_owners(arm_obj.data, names)
 
-        if not bones and not names:
+        if not bones:
             ordered = ordered_bones(arm_obj.data, [])
             bones = {index: bone for index, bone in enumerate(ordered)}
             duplicates = []
     else:
-        # Custom armature: ignore any stale bmd_index values written by an
-        # earlier export and map to the current hierarchy.
         ordered = ordered_bones(arm_obj.data, [], use_indices=False)
         bones = {index: bone for index, bone in enumerate(ordered)}
         duplicates = []

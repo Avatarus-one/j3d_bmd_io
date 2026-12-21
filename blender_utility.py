@@ -608,9 +608,8 @@ def _screen_segment_distance(px, py, ax, ay, bx, by):
 def _initialize_armature_data(arm):
     """Give an arbitrary armature the BMD fields needed by the panels.
 
-    Deliberately does not write bone indices or ``bmd_bone_names``: a custom
-    armature must keep using its *current* bone count and hierarchy for BCK
-    compatibility, even after bones are added or removed.
+    Deliberately does not write bone indices or ``bmd_bone_names`` on
+    initialization, so a custom armature starts with its current hierarchy.
     """
     if arm is None or arm.type != "ARMATURE":
         return
@@ -626,6 +625,10 @@ def _initialize_armature_data(arm):
         arm["bmd_textures"] = []
     if "bmd_texture_keys" not in arm:
         arm["bmd_texture_keys"] = []
+    if bc.BMD_MODEL_PROP not in arm:
+        bc.store_bmd_model_metadata(arm, folder=bc.BMD_FOLDER_DEFAULT)
+    if "bmd_convert_units" not in arm and bc.bmd_scale_value(arm) is None:
+        arm["bmd_convert_units"] = True
 
 
 def _new_bmd_armature(context, mesh):

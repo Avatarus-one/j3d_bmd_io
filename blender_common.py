@@ -9,10 +9,12 @@ import numpy as np
 import bpy
 from bpy.props import (BoolProperty, BoolVectorProperty, CollectionProperty,
                        EnumProperty, FloatProperty, FloatVectorProperty,
-                       IntProperty, PointerProperty, StringProperty)
+                       IntProperty, IntVectorProperty, PointerProperty,
+                       StringProperty)
 from bpy.types import PropertyGroup
 
 from .j3d import gx_texture as gx
+from .j3d import gx2_texture as gx2
 from .j3d import material as mat3
 
 
@@ -30,18 +32,21 @@ def context_model_object(context):
     return None
 
 
+# Single custom property storing model-level BMD metadata (JSON):
+#   {"target": "GC"|"WiiU", "material_version": "MAT3"|"MAT4", "folder": "bmdr"}
+BMD_MODEL_PROP = "bmd_settings"
+KCL_MODEL_PROP = "kcl_settings"
+
 # Keys written by the BMD importer/exporter.  ``bmd_vtx`` and
 # ``j3d_animations`` are intentionally absent: older builds created those
 # empty groups on every object, so they are not proof that an object is BMD.
 BMD_ARMATURE_KEYS = frozenset({
-    "bmd_bone_names", "bmd_source", "bmd_vtx_formats", "bmd_inf_flags",
+    "bmd_bone_names", "bmd_vtx_formats", "bmd_inf_flags",
     "bmd_sub_version", "bmd_scale", "bmd_bone_axis", "bmd_textures",
-    "bmd_texture_keys",
+    "bmd_texture_keys", BMD_MODEL_PROP,
 })
 BMD_MESH_KEYS = frozenset({
-    "bmd_shape_nodes", "bmd_joint", "bmd_order", "bmd_shape_index",
-    "bmd_bls_source", "bmd_source", "bmd_vtx_formats", "bmd_scale",
-    "bmd_textures", "bmd_texture_keys",
+    "bmd_shape_nodes",
 })
 # Last datablock name seen by the add-on.  It is copied with the material, so a
 # name mismatch also reveals a copy while still preserving duplicate internal
@@ -88,6 +93,427 @@ def _bmd_scale_get(self):
 def _bmd_convert_units_get(self):
     raw = self.get("bmd_convert_units")
     return True if raw is None else bool(raw)
+
+
+_BROADCASTING_EXPORT_SETTING = False
+
+
+def _export_setting_model_for_object(obj):
+    if obj is None:
+        return None
+    if obj.type == "MESH":
+        if is_kcl_object(obj):
+            return obj
+        arm = target_armature(obj)
+        if arm is not None and is_bmd_object(arm):
+            return arm
+        return obj if is_bmd_object(obj) else None
+    if obj.type == "ARMATURE" and is_bmd_object(obj):
+        return obj
+    return None
+
+
+def _export_selected_targets(source, any_kind=False):
+    """Export Settings owners selected with *source* (active model read/write).
+
+    Returns [] when *source* is not the active/selected export target.
+    """
+    if source is None or getattr(source, "type", None) not in {"MESH", "ARMATURE"}:
+        return []
+    source_is_kcl = bool(source.type == "MESH" and is_kcl_object(source))
+    if not source_is_kcl and not is_bmd_object(source):
+        return []
+    context = bpy.context
+    targets = []
+
+    def add(obj):
+        if obj is None:
+            return
+        target = None
+        if any_kind:
+            if obj.type == "MESH" and is_kcl_object(obj):
+                target = obj
+            else:
+                target = _export_setting_model_for_object(obj)
+        elif source_is_kcl:
+            if obj.type == "MESH" and is_kcl_object(obj):
+                target = obj
+        else:
+            if obj.type == "MESH" and is_kcl_object(obj):
+                return
+            target = _export_setting_model_for_object(obj)
+            if (target is not None and target.type == "MESH"
+                    and is_kcl_object(target)):
+                target = None
+        if target is not None and all(target != existing for existing in targets):
+            targets.append(target)
+
+    add(getattr(context, "active_object", None))
+    for obj in getattr(context, "selected_objects", ()) or ():
+        add(obj)
+    if not any(source == target for target in targets):
+        return []
+    return targets
+
+
+def _propagate_export_setting(source, attr, value, kcl_only=False, any_kind=False):
+    global _BROADCASTING_EXPORT_SETTING
+    if _BROADCASTING_EXPORT_SETTING:
+        return
+    targets = _export_selected_targets(source, any_kind=any_kind)
+    if len(targets) <= 1:
+        return
+    previous = _BROADCASTING_EXPORT_SETTING
+    _BROADCASTING_EXPORT_SETTING = True
+    try:
+        for target in targets:
+            if target == source:
+                continue
+            if kcl_only and not (target.type == "MESH" and is_kcl_object(target)):
+                continue
+            try:
+                setattr(target, attr, value)
+            except Exception:
+                pass
+    finally:
+        _BROADCASTING_EXPORT_SETTING = previous
+
+
+def _vertex_format_owner(settings):
+    try:
+        pointer = settings.as_pointer()
+    except Exception:
+        pointer = None
+    context = bpy.context
+    candidates = []
+    active = getattr(context, "active_object", None)
+    if active is not None:
+        candidates.append(active)
+    candidates.extend(list(getattr(context, "selected_objects", ()) or ()))
+    extra = []
+    for obj in candidates:
+        if getattr(obj, "type", None) == "MESH":
+            arm = target_armature(obj)
+            if arm is not None:
+                extra.append(arm)
+    candidates.extend(extra)
+    seen = set()
+    for obj in candidates:
+        key = obj.name
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            candidate = getattr(obj, "bmd_vtx", None)
+        except Exception:
+            continue
+        if candidate is None:
+            continue
+        try:
+            if pointer is not None and candidate.as_pointer() == pointer:
+                return obj
+            if candidate == settings:
+                return obj
+        except Exception:
+            continue
+    return None
+
+
+def _propagate_vertex_format(settings, prop, value):
+    global _BROADCASTING_EXPORT_SETTING
+    if _BROADCASTING_EXPORT_SETTING:
+        return
+    source = _vertex_format_owner(settings)
+    if source is None:
+        return
+    targets = _export_selected_targets(source)
+    if len(targets) <= 1:
+        return
+    previous = _BROADCASTING_EXPORT_SETTING
+    _BROADCASTING_EXPORT_SETTING = True
+    try:
+        for target in targets:
+            if target == source:
+                continue
+            try:
+                target_settings = ensure_vertex_formats(
+                    target, read_only=False)
+            except Exception:
+                target_settings = None
+            if target_settings is None:
+                continue
+            try:
+                if getattr(target_settings, prop, None) != value:
+                    setattr(target_settings, prop, value)
+            except Exception:
+                pass
+    finally:
+        _BROADCASTING_EXPORT_SETTING = previous
+
+
+def _make_vertex_format_update(prop_name):
+    def update(self, _context):
+        _propagate_vertex_format(self, prop_name, getattr(self, prop_name))
+    return update
+
+
+def _bmd_convert_units_set(self, value):
+    before = _bmd_convert_units_get(self)
+    _store_convert_units(self, value)
+    after = _bmd_convert_units_get(self)
+    if before != after and is_kcl_object(self) and "kcl_source" not in self:
+        from . import kcl_export
+        kcl_export.rescale_kcl_area_for_units(self, before, after)
+    if bmd_scale_value(self) is None and not is_kcl_object(self):
+        _propagate_export_setting(self, "bmd_convert_units", bool(value))
+
+
+def kcl_thickness_value(obj):
+    """Return the KCL prism thickness stored on an object."""
+    if obj is None:
+        return 1.0
+    try:
+        value = float(obj.get("kcl_thickness", 1.0))
+    except (TypeError, ValueError):
+        return 1.0
+    return value if math.isfinite(value) and value >= 0.0 else 1.0
+
+
+def _kcl_thickness_get(self):
+    return kcl_thickness_value(self)
+
+
+def _kcl_thickness_set(self, value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return
+    if not math.isfinite(value):
+        return
+    self["kcl_thickness"] = max(0.0, value)
+
+
+def kcl_area_min_value(obj):
+    """Return raw KCL area minimum coordinates (J3D units)."""
+    if obj is None:
+        return (0.0, 0.0, 0.0)
+    try:
+        raw = list(obj.get("kcl_area_min", (0.0, 0.0, 0.0)))[:3]
+        values = [float(v) for v in raw]
+    except (TypeError, ValueError):
+        return (0.0, 0.0, 0.0)
+    while len(values) < 3:
+        values.append(0.0)
+    return tuple(values)
+
+
+KCL_MIN_AREA_EXP = 2
+KCL_MAX_AREA_EXP = 20
+KCL_AREA_SIZE_VALUES = tuple(1 << exp
+                             for exp in range(KCL_MIN_AREA_EXP,
+                                              KCL_MAX_AREA_EXP + 1))
+KCL_AREA_SIZE_ITEMS = tuple(
+    (str(value), str(value),
+     f"{value} KCL units (2^{exp})")
+    for exp, value in enumerate(KCL_AREA_SIZE_VALUES, KCL_MIN_AREA_EXP))
+
+
+def _normalize_kcl_area_size(raw):
+    try:
+        raw = list(raw)[:3]
+    except TypeError:
+        raw = [KCL_AREA_SIZE_VALUES[0]] * 3
+    values = []
+    for item in raw:
+        try:
+            value = max(1, int(round(float(item))))
+        except (TypeError, ValueError):
+            value = 1
+        if value & (value - 1):
+            value = 1 << (value - 1).bit_length()
+        values.append(max(KCL_AREA_SIZE_VALUES[0],
+                          min(KCL_AREA_SIZE_VALUES[-1], value)))
+    while len(values) < 3:
+        values.append(KCL_AREA_SIZE_VALUES[0])
+    return tuple(values)
+
+
+def kcl_area_size_value(obj):
+    """Return raw KCL area sizes, normalised to powers of two."""
+    if obj is None:
+        return (1, 1, 1)
+    try:
+        raw = obj.get("kcl_area_size", (1, 1, 1))
+    except Exception:
+        raw = (1, 1, 1)
+    return _normalize_kcl_area_size(raw)
+
+
+def kcl_block_shift_value(obj):
+    if obj is None:
+        return 13
+    try:
+        return max(KCL_MIN_AREA_EXP,
+                   min(KCL_MAX_AREA_EXP,
+                       int(obj.get("kcl_block_shift", 13))))
+    except (TypeError, ValueError):
+        return 13
+
+
+def _clamp_kcl_block_shift(obj):
+    sizes = kcl_area_size_value(obj)
+    max_shift = max(KCL_MIN_AREA_EXP,
+                    min(len(bin(size)) - 3 for size in sizes))
+    shift = min(kcl_block_shift_value(obj), max_shift)
+    obj["kcl_block_shift"] = shift
+    return shift
+
+
+def kcl_visualize_area_value(obj):
+    if obj is None:
+        return False
+    try:
+        return bool(obj.get("kcl_visualize_area", False))
+    except Exception:
+        return False
+
+
+def _notify_kcl_area_changed(obj):
+    try:
+        from . import kcl_export
+        kcl_export.update_kcl_area_visual(obj)
+    except Exception:
+        pass
+
+
+def _kcl_area_min_get(self):
+    return kcl_area_min_value(self)
+
+
+def _kcl_area_min_set(self, value):
+    try:
+        values = [float(v) for v in list(value)[:3]]
+    except (TypeError, ValueError):
+        return
+    while len(values) < 3:
+        values.append(0.0)
+    self["kcl_area_min"] = values
+    _notify_kcl_area_changed(self)
+
+
+def _kcl_area_size_get(self):
+    return kcl_area_size_value(self)
+
+
+def _kcl_area_size_set(self, value):
+    try:
+        raw = list(value)[:3]
+    except (TypeError, ValueError):
+        return
+    self["kcl_area_size"] = list(_normalize_kcl_area_size(raw))
+    _clamp_kcl_block_shift(self)
+    _notify_kcl_area_changed(self)
+
+
+def _kcl_area_size_from_enum(value):
+    if isinstance(value, int):
+        if not 0 <= value < len(KCL_AREA_SIZE_VALUES):
+            return None
+        return KCL_AREA_SIZE_VALUES[value]
+    try:
+        size = int(value)
+    except (TypeError, ValueError):
+        return None
+    return size if size in KCL_AREA_SIZE_VALUES else None
+
+
+def _make_kcl_area_axis_get(index):
+    def getter(self):
+        size = kcl_area_size_value(self)[index]
+        try:
+            return KCL_AREA_SIZE_VALUES.index(size)
+        except ValueError:
+            return 0
+    return getter
+
+
+def _make_kcl_area_axis_set(index):
+    def setter(self, value):
+        size = _kcl_area_size_from_enum(value)
+        if size is None:
+            return
+        values = list(kcl_area_size_value(self))
+        values[index] = size
+        self["kcl_area_size"] = values
+        _clamp_kcl_block_shift(self)
+        _notify_kcl_area_changed(self)
+    return setter
+
+
+def _kcl_block_shift_get(self):
+    return kcl_block_shift_value(self)
+
+
+def _kcl_block_shift_set(self, value):
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return
+    self["kcl_block_shift"] = max(KCL_MIN_AREA_EXP,
+                                  min(KCL_MAX_AREA_EXP, value))
+
+
+def _kcl_block_size_items(self, context):
+    max_size = min(kcl_area_size_value(self)) if self is not None else \
+        KCL_AREA_SIZE_VALUES[-1]
+    items = []
+    for exp in range(KCL_MIN_AREA_EXP, KCL_MAX_AREA_EXP + 1):
+        value = 1 << exp
+        if value > max_size:
+            break
+        items.append((str(value), str(value),
+                      f"Root octree block size {value} KCL units (2^{exp})"))
+    return items or [("4", "4", "Root octree block size 4 KCL units (2^2)")]
+
+
+def _kcl_block_size_get(self):
+    items = _kcl_block_size_items(self, None)
+    current = str(1 << kcl_block_shift_value(self))
+    for index, item in enumerate(items):
+        if str(item[0]) == current:
+            return index
+    return max(0, len(items) - 1)
+
+
+def _kcl_block_size_set(self, value):
+    items = _kcl_block_size_items(self, None)
+    if isinstance(value, int):
+        if not 0 <= value < len(items):
+            return
+        size = int(items[value][0])
+    else:
+        try:
+            size = int(value)
+        except (TypeError, ValueError):
+            return
+        if str(size) not in {str(item[0]) for item in items}:
+            return
+    if size not in KCL_AREA_SIZE_VALUES or size > min(kcl_area_size_value(self)):
+        return
+    self["kcl_block_shift"] = size.bit_length() - 1
+
+
+def _kcl_visualize_area_get(self):
+    return kcl_visualize_area_value(self)
+
+
+def _kcl_visualize_area_set(self, value):
+    value = bool(value)
+    self["kcl_visualize_area"] = value
+    _notify_kcl_area_changed(self)
+    if is_kcl_object(self):
+        _propagate_export_setting(
+            self, "kcl_visualize_area", value, kcl_only=True)
 
 
 def _bmd_string_get(name):
@@ -197,7 +623,7 @@ def is_kcl_object(obj):
         return False
 
     return ("kcl_source" in obj or "kcl_thickness" in obj
-            or "kcl_area_min" in obj)
+            or "kcl_area_min" in obj or KCL_MODEL_PROP in obj)
 
 
 def is_bmd_material(mat):
@@ -331,22 +757,25 @@ class BMD_VertexFormatSettings(PropertyGroup):
     loaded: BoolProperty(default=False, options=set())
     position_format: EnumProperty(
         name="Positions", items=VERTEX_FORMAT_ITEMS, default="F32",
-        options=set())
+        update=_make_vertex_format_update("position_format"), options=set())
     position_frac: IntProperty(
         name="Fraction", default=6, min=0, max=15,
-        description="Fraction bits for 16-bit positions", options=set())
+        description="Fraction bits for 16-bit positions",
+        update=_make_vertex_format_update("position_frac"), options=set())
     normal_format: EnumProperty(
         name="Normals", items=VERTEX_FORMAT_ITEMS, default="F32",
-        options=set())
+        update=_make_vertex_format_update("normal_format"), options=set())
     normal_frac: IntProperty(
         name="Fraction", default=14, min=0, max=15,
-        description="Fraction bits for 16-bit normals", options=set())
+        description="Fraction bits for 16-bit normals",
+        update=_make_vertex_format_update("normal_frac"), options=set())
     uv_format: EnumProperty(
         name="UVs", items=VERTEX_FORMAT_ITEMS, default="F32",
-        options=set())
+        update=_make_vertex_format_update("uv_format"), options=set())
     uv_frac: IntProperty(
         name="Fraction", default=14, min=0, max=15,
-        description="Fraction bits for 16-bit UVs", options=set())
+        description="Fraction bits for 16-bit UVs",
+        update=_make_vertex_format_update("uv_frac"), options=set())
 
 
 def vertex_format_choice(fmt, default_frac):
@@ -360,20 +789,26 @@ def vertex_format_choice(fmt, default_frac):
 
 def apply_vertex_formats(obj, formats):
     """Copy imported BMD ``vtx_formats`` into the object's format settings."""
+    global _BROADCASTING_EXPORT_SETTING
     settings = getattr(obj, "bmd_vtx", None)
     if settings is None:
         return None
     table = {}
     for attr, components, typ, frac in formats:
         table[int(attr)] = (int(components), int(typ), int(frac))
-    settings.position_format, settings.position_frac = vertex_format_choice(
-        table.get(9), 6)
-    settings.normal_format, settings.normal_frac = vertex_format_choice(
-        table.get(10), 14)
-    uv_attr = next((attr for attr in range(13, 21) if attr in table), 13)
-    settings.uv_format, settings.uv_frac = vertex_format_choice(
-        table.get(uv_attr), 14)
-    settings.loaded = True
+    previous = _BROADCASTING_EXPORT_SETTING
+    _BROADCASTING_EXPORT_SETTING = True
+    try:
+        settings.position_format, settings.position_frac = vertex_format_choice(
+            table.get(9), 6)
+        settings.normal_format, settings.normal_frac = vertex_format_choice(
+            table.get(10), 14)
+        uv_attr = next((attr for attr in range(13, 21) if attr in table), 13)
+        settings.uv_format, settings.uv_frac = vertex_format_choice(
+            table.get(uv_attr), 14)
+        settings.loaded = True
+    finally:
+        _BROADCASTING_EXPORT_SETTING = previous
     return settings
 
 
@@ -465,9 +900,24 @@ def _export_prop(kind, prefix="bmd_last_export"):
     return f"{prefix}_{kind}"
 
 
+def _export_metadata_owner(obj):
+    """Object carrying bmd_settings for the shared export path field."""
+    if obj is None:
+        return None
+    if getattr(obj, "type", None) == "MESH":
+        arm = target_armature(obj)
+        if arm is not None and _bmd_model_data(arm):
+            return arm
+    return obj
+
+
 def last_export_path(obj, kind):
     if obj is None:
         return ""
+    if kind in _SHARED_EXPORT_KINDS:
+        owner = _export_metadata_owner(obj)
+        data = _bmd_model_data(owner)
+        return str(data.get("bmd_last_export", "") or "")
     return str(obj.get(_export_prop(kind), "") or "")
 
 
@@ -502,7 +952,13 @@ def remember_export(obj, kind, filepath):
     if obj is None or not filepath:
         return
     try:
-        obj[_export_prop(kind)] = os.path.abspath(filepath)
+        if kind in _SHARED_EXPORT_KINDS:
+            owner = _export_metadata_owner(obj)
+            data = _bmd_model_data(owner)
+            data["bmd_last_export"] = os.path.abspath(filepath)
+            _store_bmd_model_data(owner, data)
+        else:
+            obj[_export_prop(kind)] = os.path.abspath(filepath)
         if getattr(obj, "type", None) == "MESH":
             scene = getattr(bpy.context, "scene", None)
             if scene is not None:
@@ -520,6 +976,14 @@ def last_export_mesh(kind):
             obj = bpy.data.objects.get(str(name))
             if obj is not None and obj.type == "MESH":
                 return obj
+    if kind in _SHARED_EXPORT_KINDS:
+        for obj in bpy.data.objects:
+            if obj.type != "MESH":
+                continue
+            owner = _export_metadata_owner(obj)
+            if str(_bmd_model_data(owner).get("bmd_last_export", "") or ""):
+                return obj
+        return None
     key = _export_prop(kind)
     for obj in bpy.data.objects:
         if obj.type == "MESH" and obj.get(key):
@@ -792,6 +1256,690 @@ PALETTE_FORMAT_NAMES = {item[0] for item in PALETTE_FORMAT_ITEMS}
 ENCODABLE_PALETTE_NAMES = {"C4", "C8", "C14X2"}
 
 FORMAT_ITEMS = list(IMAGE_FORMAT_ITEMS)
+
+PROFILE_ITEMS = [
+    ("GC", "GC", "Export to GameCube"),
+    ("WiiU", "WiiU", "Export to WiiU"),
+]
+PROFILE_NAMES = {"GC", "WiiU"}
+
+MATERIAL_VERSION_ITEMS = [
+    ("MAT3", "MAT3", "GameCube material chunk version (MAT3)"),
+    ("MAT4", "MAT4", "Wii U / TPHD material chunk version (MAT4)"),
+]
+MATERIAL_VERSION_NAMES = {"MAT3", "MAT4"}
+
+
+def normalize_material_version(value):
+    """Return a supported material chunk version identifier."""
+    text = str(value or "").upper()
+    return text if text in MATERIAL_VERSION_NAMES else "MAT3"
+
+
+# Recognised BMD archive subfolder names used by the game resource loaders.
+# Twilight Princess / TPHD tags follow dRes_info_c::loadResource.
+TP_BMD_FOLDERS = frozenset({
+    "bmda", "bmde", "bmdg", "bmdl", "bmdp", "bmdr", "bmdv",
+    "bmwe", "bmwr",
+})
+# The Wind Waker resource loader uses BMD/BDL directory tags instead.
+WW_BMD_FOLDERS = frozenset({
+    "bmd", "bmdc", "bmdm", "bmds", "bsmd", "bdl", "bdlm", "bdlc", "bdli",
+})
+BMD_FOLDER_NAMES = (TP_BMD_FOLDERS | WW_BMD_FOLDERS)
+BMD_FOLDER_DEFAULT = "bmdr"
+
+
+def imported_bmd_folder(filepath):
+    """Recognised BMD folder name containing *filepath*, or None."""
+    if not filepath:
+        return None
+    try:
+        folder = os.path.basename(
+            os.path.dirname(os.path.abspath(str(filepath)))).strip()
+    except (TypeError, ValueError, OSError):
+        return None
+    key = folder.casefold()
+    return key if key in BMD_FOLDER_NAMES else None
+
+
+def imported_bmd_archive_dir(filepath):
+    """Parent of a recognised BMD folder (the archive folder), or None."""
+    if not filepath:
+        return None
+    try:
+        bmd_folder = os.path.dirname(os.path.abspath(str(filepath)))
+    except (TypeError, ValueError, OSError):
+        return None
+    if os.path.basename(bmd_folder).strip().casefold() not in BMD_FOLDER_NAMES:
+        return None
+    return os.path.dirname(bmd_folder) or None
+
+
+def _bmd_model_data(obj):
+    """Return the decoded combined model metadata dictionary for *obj*."""
+    if obj is None:
+        return {}
+    try:
+        raw = obj.get(BMD_MODEL_PROP)
+    except Exception:
+        return {}
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _store_bmd_model_data(obj, data):
+    obj[BMD_MODEL_PROP] = json.dumps(
+        data, separators=(",", ":"), sort_keys=True)
+
+
+def _set_bmd_model_field(obj, key, value):
+    data = _bmd_model_data(obj)
+    data[key] = value
+    _store_bmd_model_data(obj, data)
+
+
+def _kcl_settings_data(obj):
+    """Return the decoded combined KCL metadata dictionary for *obj*."""
+    if obj is None:
+        return {}
+    try:
+        raw = obj.get(KCL_MODEL_PROP)
+    except Exception:
+        return {}
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _store_kcl_settings_data(obj, data):
+    obj[KCL_MODEL_PROP] = json.dumps(
+        data, separators=(",", ":"), sort_keys=True)
+
+
+def store_kcl_settings(obj, kcl_dir=None, plc_dir=None):
+    """Store KCL import directories in the object's ``kcl_settings``."""
+    if obj is None:
+        return
+    data = _kcl_settings_data(obj)
+    for key, value in (("kcl_dir", kcl_dir), ("plc_dir", plc_dir)):
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            data[key] = os.path.abspath(os.path.expanduser(text))
+        else:
+            data.pop(key, None)
+    _store_kcl_settings_data(obj, data)
+
+
+def store_bmd_model_metadata(obj, profile=None, material_version=None,
+                             folder=None, archive_dir=None, bti_dir=None,
+                             bti_gtx_dir=None, gtx_dir=None, gmx_dir=None,
+                             target=None):
+    """Store imported BMD model metadata in one combined custom property."""
+    if obj is None:
+        return
+    if target is not None:
+        profile = target
+    data = _bmd_model_data(obj)
+    if profile is not None:
+        profile = str(profile)
+        if profile in PROFILE_NAMES:
+            data["target"] = profile
+    if material_version is not None:
+        data["material_version"] = normalize_material_version(material_version)
+    if folder is not None:
+        text = str(folder).strip()
+        if text:
+            data["folder"] = text
+    if archive_dir is not None:
+        text = (os.path.abspath(str(archive_dir))
+                if str(archive_dir).strip() else "")
+        if text:
+            data["archive_dir"] = text
+    for key, value in (("bti_dir", bti_dir), ("bti_gtx_dir", bti_gtx_dir),
+                       ("gtx_dir", gtx_dir), ("gmx_dir", gmx_dir)):
+        if value is None:
+            continue
+        text = os.path.abspath(str(value)) if str(value).strip() else ""
+        if text:
+            data[key] = text
+    _store_bmd_model_data(obj, data)
+
+
+def bmd_import_archive_dir(obj):
+    """Archive folder (parent of the BMD folder) recorded at import time."""
+    return str(_bmd_model_data(obj).get("archive_dir") or "")
+
+
+def bmd_bls_stem(name):
+    """Return a BLS name without a ``.bls`` extension or folder."""
+    text = str(name or "").strip()
+    if not text:
+        return ""
+    text = os.path.basename(text)
+    if text.casefold().endswith(".bls"):
+        text = text[:-4]
+    return text.strip()
+
+
+def bmd_bls_name_value(obj):
+    """First imported BLS name (without extension) stored on the model."""
+    owner = _export_metadata_owner(obj)
+    if owner is None:
+        return ""
+    return bmd_bls_stem(_bmd_model_data(owner).get("bls_name", ""))
+
+
+def set_bmd_bls_name(obj, name):
+    """Store the BLS name without extension in the model's ``bmd_settings``."""
+    owner = _export_metadata_owner(obj)
+    if owner is None:
+        return
+    text = bmd_bls_stem(name)
+    data = _bmd_model_data(owner)
+    old = str(data.get("bls_name", "") or "")
+    if text:
+        if text == old:
+            return
+        data["bls_name"] = text
+    else:
+        if not old and "bls_name" not in data:
+            return
+        data.pop("bls_name", None)
+    _store_bmd_model_data(owner, data)
+
+
+def resolve_bmd_bls_path(obj):
+    """Resolve the stored ``bls_name`` to an existing BLS file, if any."""
+    name = bmd_bls_name_value(obj)
+    if not name:
+        return ""
+    filename = name if name.casefold().endswith(".bls") else name + ".bls"
+    owner = _export_metadata_owner(obj)
+    candidates = []
+    archive = bmd_import_archive_dir(owner)
+    if archive:
+        candidates.append(os.path.join(archive, "bls", filename))
+    sources = []
+    for source_obj in (owner, obj):
+        if source_obj is None:
+            continue
+        source = str(source_obj.get("bmd_source", "") or "").strip()
+        if source and source not in sources:
+            sources.append(source)
+    for source in sources:
+        folder = os.path.dirname(os.path.abspath(source))
+        candidates.append(os.path.join(folder, filename))
+    seen = set()
+    for path in candidates:
+        key = os.path.normcase(os.path.abspath(path))
+        if key in seen:
+            continue
+        seen.add(key)
+        if os.path.isfile(path):
+            return os.path.abspath(path)
+    return ""
+
+
+def bmd_import_bti_dir(obj):
+    """Folder used at import time for the external ``.bti`` textures."""
+    return str(_bmd_model_data(obj).get("bti_dir") or "")
+
+
+def bmd_import_gtx_dir(obj):
+    """Folder used at import time for external ``.bti.gtx`` sidecars."""
+    return str(_bmd_model_data(obj).get("bti_gtx_dir") or "")
+
+
+def bmd_import_bmd_gtx_dir(obj):
+    """Folder used at import time for the model's ``.bmd.gtx`` sidecar."""
+    return str(_bmd_model_data(obj).get("gtx_dir") or "")
+
+
+def bmd_import_gmx_dir(obj):
+    """Folder used at import time for the model's ``.bmd.gmx`` geometry."""
+    return str(_bmd_model_data(obj).get("gmx_dir") or "")
+
+
+def bmd_folder_value(obj):
+    """Return the editable BMD folder stored on a model armature."""
+    if obj is None:
+        return BMD_FOLDER_DEFAULT
+    raw = _bmd_model_data(obj).get("folder")
+    text = str(raw).strip() if raw is not None else ""
+    return text or BMD_FOLDER_DEFAULT
+
+
+def _bmd_folder_get(self):
+    return bmd_folder_value(self)
+
+
+def _bmd_folder_set(self, value):
+    text = str(value or "").strip()
+    _set_bmd_model_field(self, "folder", text or BMD_FOLDER_DEFAULT)
+    _propagate_export_setting(self, "bmd_folder", bmd_folder_value(self))
+
+
+def _bmd_model_path(obj, key):
+    if obj is None:
+        return ""
+    return str(_bmd_model_data(obj).get(key) or "")
+
+
+def _set_bmd_model_path(obj, key, value):
+    text = str(value or "").strip()
+    data = _bmd_model_data(obj)
+    if text:
+        text = os.path.abspath(os.path.expanduser(text))
+        data[key] = text
+    else:
+        data.pop(key, None)
+    _store_bmd_model_data(obj, data)
+
+
+def archive_dir_value(obj):
+    return _bmd_model_path(obj, "archive_dir")
+
+
+def gmx_dir_value(obj):
+    return _bmd_model_path(obj, "gmx_dir")
+
+
+def gtx_dir_value(obj):
+    return _bmd_model_path(obj, "gtx_dir")
+
+
+def bti_dir_value(obj):
+    return _bmd_model_path(obj, "bti_dir")
+
+
+def bti_gtx_dir_value(obj):
+    return _bmd_model_path(obj, "bti_gtx_dir")
+
+
+def kcl_dir_value(obj):
+    return str(_kcl_settings_data(obj).get("kcl_dir") or "")
+
+
+def plc_dir_value(obj):
+    return str(_kcl_settings_data(obj).get("plc_dir") or "")
+
+
+def _store_kcl_model_path(obj, key, value):
+    text = str(value or "").strip()
+    data = _kcl_settings_data(obj)
+    if text:
+        data[key] = os.path.abspath(os.path.expanduser(text))
+    else:
+        data.pop(key, None)
+    _store_kcl_settings_data(obj, data)
+
+
+def anim_dir_value(obj):
+    return _bmd_model_path(obj, "anim_dir")
+
+
+def _archive_dir_get(self):
+    return archive_dir_value(self)
+
+
+def _archive_dir_set(self, value):
+    _set_bmd_model_path(self, "archive_dir", value)
+    _propagate_export_setting(self, "archive_dir", archive_dir_value(self))
+
+
+def _gmx_dir_get(self):
+    return gmx_dir_value(self)
+
+
+def _gmx_dir_set(self, value):
+    _set_bmd_model_path(self, "gmx_dir", value)
+    _propagate_export_setting(self, "gmx_dir", gmx_dir_value(self))
+
+
+def _gtx_dir_get(self):
+    return gtx_dir_value(self)
+
+
+def _gtx_dir_set(self, value):
+    _set_bmd_model_path(self, "gtx_dir", value)
+    _propagate_export_setting(self, "gtx_dir", gtx_dir_value(self))
+
+
+def _bti_dir_get(self):
+    return bti_dir_value(self)
+
+
+def _bti_dir_set(self, value):
+    _set_bmd_model_path(self, "bti_dir", value)
+    _propagate_export_setting(self, "bti_dir", bti_dir_value(self))
+
+
+def _bti_gtx_dir_get(self):
+    return bti_gtx_dir_value(self)
+
+
+def _bti_gtx_dir_set(self, value):
+    _set_bmd_model_path(self, "bti_gtx_dir", value)
+    _propagate_export_setting(self, "bti_gtx_dir", bti_gtx_dir_value(self))
+
+
+def _kcl_dir_get(self):
+    return kcl_dir_value(self)
+
+
+def _kcl_dir_set(self, value):
+    _store_kcl_model_path(self, "kcl_dir", value)
+
+
+def _plc_dir_get(self):
+    return plc_dir_value(self)
+
+
+def _plc_dir_set(self, value):
+    _store_kcl_model_path(self, "plc_dir", value)
+
+
+def _anim_dir_get(self):
+    return anim_dir_value(self)
+
+
+def _anim_dir_set(self, value):
+    _set_bmd_model_path(self, "anim_dir", value)
+    _propagate_export_setting(self, "anim_dir", anim_dir_value(self))
+
+
+def _bls_name_get(self):
+    return bmd_bls_name_value(self)
+
+
+def _bls_name_set(self, value):
+    set_bmd_bls_name(self, value)
+    _propagate_export_setting(self, "bls_name", bmd_bls_name_value(self))
+
+
+def bmd_material_version_value(obj):
+    """Return the MAT chunk version stored on a BMD model armature."""
+    if obj is None:
+        return "MAT3"
+    return normalize_material_version(
+        _bmd_model_data(obj).get("material_version"))
+
+
+def _bmd_material_version_get(self):
+    return 1 if bmd_material_version_value(self) == "MAT4" else 0
+
+
+def _bmd_material_version_set(self, value):
+    if isinstance(value, int):
+        value = "MAT4" if value == 1 else "MAT3"
+    value = normalize_material_version(value)
+    _set_bmd_model_field(self, "material_version", value)
+    _propagate_export_setting(self, "bmd_material_version", value)
+
+
+def bmd_profile_value(obj):
+    """Return the export target stored on a BMD model."""
+    if obj is None:
+        return "GC"
+    raw = _bmd_model_data(obj).get("target")
+    value = str(raw) if raw is not None else "GC"
+    return value if value in PROFILE_NAMES else "GC"
+
+
+def _bmd_profile_get(self):
+    value = bmd_profile_value(self)
+    return 1 if value == "WiiU" else 0
+
+
+def _bmd_profile_set(self, value):
+    if isinstance(value, int):
+        value = "WiiU" if value == 1 else "GC"
+    value = str(value)
+    if value in PROFILE_NAMES:
+        data = _bmd_model_data(self)
+        data["target"] = value
+        # New/custom models have no imported MAT version yet; WiiU/TPHD
+        # defaults to MAT4.  Imported models keep their stored version.
+        if value == "WiiU" and "material_version" not in data:
+            data["material_version"] = "MAT4"
+        _store_bmd_model_data(self, data)
+        _propagate_export_setting(self, "bmd_profile", value)
+
+
+# GX2 format list (UNORM surface format ids used by Gfx2/GX2Texture).
+_GX2_FORMAT_DESCRIPTIONS = {
+    "R8": "8-bit single-channel; with Channel Map used as grayscale/intensity, "
+          "no alpha channel.",
+    "R4_G4": "8-bit: two 4-bit channels; used for intensity + alpha masks.",
+    "R16": "16-bit single-channel UNORM (R16).",
+    "R16_F": "16-bit single-channel float (R16F).",
+    "R8_G8": "16-bit: two 8-bit channels (R8 + G8), e.g. intensity + alpha.",
+    "R5_G6_B5": "16-bit RGB565, no alpha.",
+    "R5_G5_B5_A1": "16-bit: RGB555 + 1-bit alpha.",
+    "R4_G4_B4_A4": "16-bit: RGBA4444 with 4-bit alpha.",
+    "A1_B5_G5_R5": "16-bit: 1-bit alpha + BGR555.",
+    "R16_G16": "32-bit: two 16-bit channels (R16 + G16).",
+    "R16_G16_F": "32-bit: two 16-bit float channels (RG16F).",
+    "R32": "32-bit single-channel UNORM (R32).",
+    "R32_F": "32-bit single-channel float (R32F).",
+    "R24_X8": "32-bit: 24-bit UNORM R + 8-bit unused padding.",
+    "R11_G11_B10": "32-bit packed unsigned float (R11G11B10F).",
+    "R10_G10_B10_A2": "32-bit packed 10/10/10-bit UNORM + 2-bit alpha.",
+    "A2_B10_G10_R10": "32-bit packed 2-bit alpha + 10/10/10-bit UNORM.",
+    "G8_X24": "32-bit: 8-bit G + 24-bit unused padding.",
+    "R32_G32": "64-bit: two 32-bit UNORM channels.",
+    "R32_G32_F": "64-bit: two 32-bit float channels.",
+    "R8_G8_B8_A8": "32-bit RGBA8888; 8-bit alpha. Largest uncompressed "
+                   "colour format.",
+    "R16_G16_B16_A16": "64-bit: RGBA16161616 UNORM, 16-bit per channel.",
+    "R16_G16_B16_A16_F": "64-bit: half-float RGBA, 16-bit float per channel.",
+    "R32_G32_B32_A32": "128-bit: four 32-bit UNORM channels.",
+    "R32_G32_B32_A32_F": "128-bit: four 32-bit float channels.",
+    "BC1": "4-bit block compression (DXT1/BC1); 1-bit transparency. "
+           "Smallest files.",
+    "BC2": "8-bit block compression (DXT3/BC2); explicit 4-bit alpha.",
+    "BC3": "8-bit block compression (DXT5/BC3); interpolated 8-bit alpha.",
+    "BC4": "4-bit single-channel block compression (BC4); grayscale/intensity.",
+    "BC5": "8-bit two-channel block compression (BC5); two independent channels.",
+}
+GX2_FORMAT_ITEMS = [
+    (name, name, _GX2_FORMAT_DESCRIPTIONS.get(
+        name, f"GX2 surface format {name}"))
+    for _format_id, name in sorted(gx2.GX2_FORMAT_NAMES.items())
+]
+GX2_FORMAT_KEY_BY_ID = {
+    int(format_id): name for format_id, name in gx2.GX2_FORMAT_NAMES.items()
+}
+GX2_FORMAT_ID_BY_KEY = {
+    name: int(format_id) for format_id, name in gx2.GX2_FORMAT_NAMES.items()
+}
+
+GX2_COMP_MAP_ITEMS = [
+    ("RGBA", "RGBA", "RGB from GX2 R/G/B, alpha from A"),
+    ("INTENSITY", "Intensity",
+     "All channels sample R (GC I4/I8-style intensity mask)"),
+    ("INTENSITY_ALPHA", "Intensity + Alpha",
+     "RGB sample R, alpha samples G (GC IA4/IA8-style mask)"),
+    ("RGB_OPAQUE", "RGB (opaque)", "RGB from GX2 R/G/B, alpha is constant 1"),
+    ("CUSTOM", "Custom", "Custom raw comp_map stored on the image"),
+]
+GX2_COMP_MAP_RAW = {
+    "RGBA": 0x00010203,
+    "INTENSITY": 0x00000000,
+    "INTENSITY_ALPHA": 0x00000001,
+    "RGB_OPAQUE": 0x00010205,
+}
+GX2_COMP_MAP_KEY_BY_RAW = {
+    raw: key for key, raw in GX2_COMP_MAP_RAW.items()
+}
+
+# Sensible automatic channel mapping for each GX2 surface format. Formats with
+# multiple equally valid interpretations keep a manual override (see the UI).
+GX2_DEFAULT_CHANNEL_MAPS = {
+    "R8": ("INTENSITY", 0x00000000),
+    "R4_G4": ("INTENSITY_ALPHA", 0x00000001),
+    "R16": ("INTENSITY", 0x00000000),
+    "R16_F": ("INTENSITY", 0x00000000),
+    "R8_G8": ("INTENSITY_ALPHA", 0x00000001),
+    "R5_G6_B5": ("RGB_OPAQUE", 0x00010205),
+    "R5_G5_B5_A1": ("RGBA", 0x00010203),
+    "R4_G4_B4_A4": ("RGBA", 0x00010203),
+    "A1_B5_G5_R5": ("RGBA", 0x00010203),
+    "R32": ("INTENSITY", 0x00000000),
+    "R32_F": ("INTENSITY", 0x00000000),
+    "R16_G16": ("INTENSITY_ALPHA", 0x00000001),
+    "R16_G16_F": ("INTENSITY_ALPHA", 0x00000001),
+    "R24_X8": ("INTENSITY", 0x00000000),
+    "R11_G11_B10": ("RGB_OPAQUE", 0x00010205),
+    "R10_G10_B10_A2": ("RGBA", 0x00010203),
+    "R8_G8_B8_A8": ("RGBA", 0x00010203),
+    "A2_B10_G10_R10": ("RGBA", 0x00010203),
+    "G8_X24": ("CUSTOM", 0x01010105),
+    "R32_G32": ("INTENSITY_ALPHA", 0x00000001),
+    "R32_G32_F": ("INTENSITY_ALPHA", 0x00000001),
+    "R16_G16_B16_A16": ("RGBA", 0x00010203),
+    "R16_G16_B16_A16_F": ("RGBA", 0x00010203),
+    "R32_G32_B32_A32": ("RGBA", 0x00010203),
+    "R32_G32_B32_A32_F": ("RGBA", 0x00010203),
+    "BC1": ("RGBA", 0x00010203),
+    "BC2": ("RGBA", 0x00010203),
+    "BC3": ("RGBA", 0x00010203),
+    "BC4": ("INTENSITY", 0x00000000),
+    "BC5": ("INTENSITY_ALPHA", 0x00000001),
+}
+
+
+def default_gx2_channel_map(format_name):
+    """Return ``(preset_key, raw_comp_map)`` for a GX2 format name."""
+    return GX2_DEFAULT_CHANNEL_MAPS.get(str(format_name),
+                                       ("RGBA", 0x00010203))
+
+
+def gx2_format_key(raw_format):
+    """Return the GX2 format enum key for a full raw format value."""
+    low = int(raw_format) & 0xFF
+    return GX2_FORMAT_KEY_BY_ID.get(low, "R8_G8_B8_A8")
+
+
+def gx2_comp_map_key(raw_comp):
+    return GX2_COMP_MAP_KEY_BY_RAW.get(int(raw_comp), "CUSTOM")
+
+
+def gx2_settings_for_gx_format(fmt):
+    """Best GX2 (format id, comp_map) equivalent for a GC GX format."""
+    fmt = int(fmt)
+    if fmt in (gx.I4, gx.I8):
+        return gx2.GX2_R8, 0x00000000
+    if fmt == gx.IA4:
+        return gx2.GX2_R4_G4, 0x00000001
+    if fmt == gx.IA8:
+        return gx2.GX2_R8_G8, 0x00000001
+    if fmt == gx.RGB565:
+        return gx2.GX2_R5_G6_B5, 0x00010205
+    if fmt == gx.CMPR:
+        return gx2.GX2_BC1, 0x00010203
+    if fmt in (gx.RGB5A3, gx.RGBA32, gx.C4, gx.C8, gx.C14X2):
+        return gx2.GX2_R8_G8_B8_A8, 0x00010203
+    return gx2.GX2_R8_G8_B8_A8, 0x00010203
+
+
+def gx_format_for_gx2(raw_format, raw_comp, fallback=None):
+    """Best GC GX format for a GX2 format + comp_map pair."""
+    fmt = int(raw_format) & 0xFF
+    comp = int(raw_comp)
+    if fmt == gx2.GX2_R8:
+        return gx.IA8 if comp == 1 else gx.I8
+    if fmt == gx2.GX2_R4_G4:
+        return gx.IA4 if comp == 1 else gx.I4
+    if fmt == gx2.GX2_R8_G8:
+        if comp == 0:
+            return gx.I8
+        return gx.IA8
+    if fmt in (gx2.GX2_R16, gx2.GX2_R16_F):
+        return gx.I8
+    if fmt in (gx2.GX2_R16_G16, gx2.GX2_R16_G16_F):
+        return gx.IA8
+    if fmt == gx2.GX2_R5_G6_B5:
+        return gx.RGB565
+    if fmt in (gx2.GX2_R5_G5_B5_A1, gx2.GX2_R4_G4_B4_A4,
+               gx2.GX2_A1_B5_G5_R5):
+        return gx.RGB5A3
+    if fmt == gx2.GX2_BC1:
+        return gx.CMPR
+    if fmt == gx2.GX2_BC4:
+        return gx.I8
+    if fmt == gx2.GX2_BC5:
+        return gx.IA8
+    if comp == 0:
+        return gx.I8
+    if comp == 1:
+        return gx.IA8
+    if fmt in (gx2.GX2_R8_G8_B8_A8, gx2.GX2_BC2, gx2.GX2_BC3,
+               gx2.GX2_R16_G16_B16_A16,
+               gx2.GX2_R16_G16_B16_A16_F):
+        return gx.RGBA32
+    if fallback is not None and int(fallback) in gx.BLOCK:
+        return int(fallback)
+    return gx.RGBA32
+
+
+def ensure_texture_format_settings(texture, profile=None):
+    """Fill both GX and GX2 settings on a parsed J3D texture.
+
+    Existing GTX-backed textures keep the real GX2 descriptor values.  For a
+    WiiU BMD import, the GC-format field is also set to the closest GX
+    equivalent so the GC profile has sensible values; GC imports derive GX2
+    defaults from the original GC format.
+    """
+    fmt = int(getattr(texture, "format", gx.CMPR))
+    raw_fmt = getattr(texture, "gx2_format_raw", None)
+    comp = getattr(texture, "gx2_comp_map_raw", None)
+    if raw_fmt is not None and comp is not None:
+        raw_fmt = int(raw_fmt)
+        comp = int(comp)
+        if profile == "WiiU":
+            inverse = gx_format_for_gx2(raw_fmt, comp, fallback=fmt)
+            if inverse is not None:
+                texture.format = int(inverse)
+    else:
+        raw_fmt, comp = gx2_settings_for_gx_format(fmt)
+    texture.gx2_format_raw = int(raw_fmt)
+    texture.gx2_comp_map_raw = int(comp)
+    texture.gx2_format = gx2_format_key(raw_fmt)
+    texture.gx2_comp_map = gx2_comp_map_key(comp)
+    return texture
+
+
+def detect_bmd_profile(bmd, filepath=None):
+    """Choose the initial cosmetic profile for an imported BMD model."""
+    textures = getattr(bmd, "textures", ()) or ()
+    if any(getattr(t, "external", False) and getattr(t, "external_gtx", False)
+           for t in textures):
+        return "WiiU"
+    if str(getattr(bmd, "material_version", "")) == "MAT4":
+        return "WiiU"
+    if filepath:
+        try:
+            from . import gmx_import, gtx_import
+            if gtx_import.find_gtx_file(filepath) is not None:
+                return "WiiU"
+            if gmx_import.find_gmx_file(filepath) is not None:
+                return "WiiU"
+        except Exception:
+            pass
+    return "GC"
 
 
 def image_format_allowed(image, fmt):
@@ -2859,6 +4007,32 @@ def _image_format_changed(self, context):
     _refresh_recovery_for_image(image)
 
 
+def _image_gx2_format_changed(self, context):
+    image = self.id_data
+    if image is None:
+        return
+    low = GX2_FORMAT_ID_BY_KEY.get(str(self.gx2_format))
+    if low is None:
+        return
+    old = int(image.get("bmd_gx2_format_raw", 0) or 0)
+    image["bmd_gx2_format_raw"] = (old & ~0xFF) | int(low)
+    key, raw = default_gx2_channel_map(str(self.gx2_format))
+    image["bmd_gx2_comp_map_raw"] = int(raw)
+    if str(self.gx2_comp_map) != key:
+        self.gx2_comp_map = key
+    # CUSTOM presets do not write the raw field themselves.
+    image["bmd_gx2_comp_map_raw"] = int(raw)
+
+
+def _image_gx2_comp_map_changed(self, context):
+    image = self.id_data
+    if image is None:
+        return
+    raw = GX2_COMP_MAP_RAW.get(str(self.gx2_comp_map))
+    if raw is not None:
+        image["bmd_gx2_comp_map_raw"] = int(raw)
+
+
 def _image_key_changed(self, context):
     self.key_custom = True
 
@@ -3799,6 +4973,14 @@ class BMDImageProps(PropertyGroup):
         name="GX Format", items=IMAGE_FORMAT_ITEMS, default="CMPR",
         description="Texture format used when exporting this image",
         update=_image_format_changed, options=set())
+    gx2_format: EnumProperty(
+        name="GX2 Format", items=GX2_FORMAT_ITEMS, default="R8_G8_B8_A8",
+        description="GX2 surface format displayed for the WiiU profile",
+        update=_image_gx2_format_changed, options=set())
+    gx2_comp_map: EnumProperty(
+        name="Channel Map", items=GX2_COMP_MAP_ITEMS, default="RGBA",
+        description="GX2 channel map preset displayed for the WiiU profile",
+        update=_image_gx2_comp_map_changed, options=set())
     key: StringProperty(
         name="BMD Key",
         description="Unique key used by materials to reference this texture. "
@@ -3828,14 +5010,13 @@ class BMDImageProps(PropertyGroup):
     lod_bias: IntProperty(name="LOD Bias", default=0, min=-32768, max=32767,
                           description="Raw GX LOD bias (1/100 units)",
                           options=set())
-    mip_count: IntProperty(name="Mip Levels", default=1, min=1, max=12,
+    mip_count: IntProperty(name="Mip Levels", default=1, min=1, max=13,
                            description="Number of mip levels",
                            update=_image_mip_count_changed, options=set())
-    external: BoolProperty(name="External Texture", default=False,
-                           description="Store this texture outside the BMD (header-only TEX1 "
-                                       "entry). Use File > Export > J3D Textures (.bti) to write "
-                                       "external textures to a folder. Tick this for any BMD, "
-                                       "disk or scene texture to make it external",
+    external: BoolProperty(name="External .bti", default=False,
+                           description="Store this texture outside the BMD file (external texc/*.bti)."
+                                       "Use File > Export > J3D Textures (.bti) to write "
+                                       "external textures to a folder.",
                            options=set())
 
 
@@ -3997,17 +5178,23 @@ def _store_vertex_formats(obj, formats):
     apply_vertex_formats(obj, formats)
 
 
-def model_label(arm):
-    """Human-readable label for an imported BMD model/armature."""
-    source = str(arm.get("bmd_source", ""))
-
-    if source:
-        return os.path.basename(source)
-
-    if arm.users_collection:
-        return arm.users_collection[0].name
-
+def model_mesh_name(arm):
+    """Raw mesh object name associated with a BMD model owner."""
+    if arm is None:
+        return ""
+    if getattr(arm, "type", None) == "MESH":
+        return arm.name
+    for obj in bpy.data.objects:
+        if obj.type == "MESH" and target_armature(obj) is arm:
+            return obj.name
     return arm.name
+
+
+def model_label(arm):
+    """Display a BMD model as ``<mesh_name>.bmd`` (without Blender suffix)."""
+    if arm is None:
+        return ""
+    return f"{strip_blender_suffix(model_mesh_name(arm))}.bmd"
 
 
 def euler_to_matrices(euler):
@@ -4295,6 +5482,23 @@ def strip_blender_suffix(name):
     return text
 
 
+def strip_blender_suffix_path(path):
+    """Strip a Blender ``.001`` suffix from the file stem, keeping folder/ext."""
+    if not path:
+        return path
+    text = os.fspath(path)
+    folder, name = os.path.split(text)
+    if not name:
+        return text
+    stem, ext = os.path.splitext(name)
+    if ext and len(ext) == 4 and ext[1:].isdigit():
+        # A suffix without a real extension (e.g. "model.001").
+        new_name = strip_blender_suffix(name)
+    else:
+        new_name = strip_blender_suffix(stem) + ext
+    return os.path.join(folder, new_name) if folder else new_name
+
+
 def material_export_name(material):
     """Material name written to a J3D file (BMD ``MAT3``, BTP entries).
 
@@ -4320,6 +5524,31 @@ def material_shader_name(material):
     return str(material.name) if material is not None else "material"
 
 
+def texture_instance_names(owner):
+    """SuperBMD texture instance names (``name:occurrence``) of *owner*."""
+    if owner is None:
+        return []
+    try:
+        textures = owner.bmd_texture_list
+    except AttributeError:
+        return []
+    names = []
+    counts = {}
+    for slot in textures:
+        name = str(getattr(slot, "name", "") or "")
+        if not name:
+            image = getattr(slot, "image", None)
+            if image is not None:
+                name = clean_texture_name(image)
+        if not name:
+            names.append("")
+            continue
+        number = counts.get(name, 0)
+        counts[name] = number + 1
+        names.append(f"{name}:{number}")
+    return names
+
+
 def material_preset_payload(material, owner=None):
     """Shader preset for *material* (active shader data)."""
     from . import blender_mat
@@ -4330,14 +5559,14 @@ def material_preset_payload(material, owner=None):
     names = [None] * 8
     try:
         slots = material_texture_slots(material, owner) if owner is not None else []
-        textures = owner.bmd_texture_list if owner is not None else ()
+        instance_names = texture_instance_names(owner)
     except Exception:
-        slots, textures = [], ()
+        slots, instance_names = [], []
     for slot, index in enumerate(list(slots or [])[:8]):
         if index is None:
             continue
-        if 0 <= index < len(textures):
-            names[slot] = textures[index].name or None
+        if 0 <= index < len(instance_names):
+            names[slot] = instance_names[index] or None
     return mat3_json.to_superbmd(data, material_shader_name(material), names)
 
 
@@ -4351,9 +5580,7 @@ def clean_texture_name(image):
     name = image.name
     # Blender appends .001, .002 ... to duplicate image datablock names; that
     # suffix is not part of the texture name for images without a stored name.
-    base, sep, suffix = name.rpartition(".")
-    if sep and len(suffix) == 3 and suffix.isdigit():
-        name = base
+    name = strip_blender_suffix(name)
     low = name.lower()
     for ext in (".png", ".jpg", ".jpeg", ".tga", ".bmp", ".tif", ".tiff", ".dds", ".webp"):
         if low.endswith(ext):
@@ -4385,7 +5612,50 @@ def register_classes():
         FloatProperty(name="BMD Scale", get=_bmd_scale_get))
     _register_type_property(
         bpy.types.Object, "bmd_convert_units",
-        BoolProperty(name="Convert Units", get=_bmd_convert_units_get))
+        BoolProperty(name="Convert Units", get=_bmd_convert_units_get,
+                     set=_bmd_convert_units_set, options=set()))
+    _register_type_property(
+        bpy.types.Object, "kcl_thickness",
+        FloatProperty(name="Thickness", default=1.0, min=0.0,
+                      get=_kcl_thickness_get, set=_kcl_thickness_set,
+                      options=set()))
+    _register_type_property(
+        bpy.types.Object, "kcl_area_min",
+        FloatVectorProperty(name="Area Min", size=3, subtype="XYZ",
+                            default=(0.0, 0.0, 0.0),
+                            get=_kcl_area_min_get, set=_kcl_area_min_set,
+                            options=set()))
+    _register_type_property(
+        bpy.types.Object, "kcl_area_size",
+        IntVectorProperty(name="Area Size", size=3, subtype="XYZ",
+                          default=(4, 4, 4), min=4,
+                          max=KCL_AREA_SIZE_VALUES[-1],
+                          get=_kcl_area_size_get, set=_kcl_area_size_set,
+                          options=set()))
+    for _axis, _index in (("x", 0), ("y", 1), ("z", 2)):
+        _register_type_property(
+            bpy.types.Object, f"kcl_area_size_{_axis}",
+            EnumProperty(name=f"Area Size {_axis.upper()}",
+                         items=KCL_AREA_SIZE_ITEMS,
+                         get=_make_kcl_area_axis_get(_index),
+                         set=_make_kcl_area_axis_set(_index),
+                         options=set()))
+    _register_type_property(
+        bpy.types.Object, "kcl_block_shift",
+        IntProperty(name="Block Shift", default=13,
+                    min=KCL_MIN_AREA_EXP, max=KCL_MAX_AREA_EXP,
+                    get=_kcl_block_shift_get, set=_kcl_block_shift_set,
+                    options=set()))
+    _register_type_property(
+        bpy.types.Object, "kcl_block_size",
+        EnumProperty(name="Block Size", items=_kcl_block_size_items,
+                     get=_kcl_block_size_get, set=_kcl_block_size_set,
+                     options=set()))
+    _register_type_property(
+        bpy.types.Object, "kcl_visualize_area",
+        BoolProperty(name="Visualize Area", default=False,
+                     get=_kcl_visualize_area_get,
+                     set=_kcl_visualize_area_set, options=set()))
     for name in ("bmd_bone_axis", "bmd_vtx_formats", "bmd_sub_version",
                  "bmd_shape_nodes"):
         _register_type_property(
@@ -4411,6 +5681,34 @@ def register_classes():
         bpy.types.Object, "bmd_texture_index",
         IntProperty(default=0, min=0, options=set()))
     _register_type_property(
+        bpy.types.Object, "bmd_folder",
+        StringProperty(name="BMD Subfolder", get=_bmd_folder_get,
+                       set=_bmd_folder_set))
+    for _name, _get, _set in (
+        ("archive_dir", _archive_dir_get, _archive_dir_set),
+        ("gmx_dir", _gmx_dir_get, _gmx_dir_set),
+        ("gtx_dir", _gtx_dir_get, _gtx_dir_set),
+        ("bti_dir", _bti_dir_get, _bti_dir_set),
+        ("bti_gtx_dir", _bti_gtx_dir_get, _bti_gtx_dir_set),
+        ("kcl_dir", _kcl_dir_get, _kcl_dir_set),
+        ("plc_dir", _plc_dir_get, _plc_dir_set),
+        ("anim_dir", _anim_dir_get, _anim_dir_set),
+        ("bls_name", _bls_name_get, _bls_name_set),
+    ):
+        _register_type_property(
+            bpy.types.Object, _name,
+            StringProperty(name=_name, get=_get, set=_set))
+    _register_type_property(
+        bpy.types.Object, "bmd_profile",
+        EnumProperty(name="Export Target", items=PROFILE_ITEMS,
+                     get=_bmd_profile_get, set=_bmd_profile_set,
+                     options=set()))
+    _register_type_property(
+        bpy.types.Object, "bmd_material_version",
+        EnumProperty(name="MAT Version", items=MATERIAL_VERSION_ITEMS,
+                     get=_bmd_material_version_get,
+                     set=_bmd_material_version_set, options=set()))
+    _register_type_property(
         bpy.types.Object, "bmd_vtx",
         PointerProperty(type=BMD_VertexFormatSettings))
 
@@ -4426,10 +5724,16 @@ def _remove_type_property(owner, name):
 
 
 def unregister_classes():
-    for name in ("bmd_vtx", "bmd_texture_index", "bmd_texture_list",
-                 "bmd_convert_units", "bmd_scale", "bmd_bone_axis",
-                 "bmd_vtx_formats", "bmd_inf_flags", "bmd_shape_nodes",
-                 "bmd_sub_version"):
+    for name in ("bmd_vtx", "bmd_folder", "archive_dir", "gmx_dir",
+                 "gtx_dir", "bti_dir", "bti_gtx_dir", "kcl_dir", "plc_dir",
+                 "anim_dir", "bls_name", "bmd_material_version",
+                 "bmd_profile", "bmd_texture_index",
+                 "bmd_texture_list", "bmd_convert_units", "kcl_thickness",
+                 "kcl_area_min", "kcl_area_size", "kcl_area_size_x",
+                 "kcl_area_size_y", "kcl_area_size_z", "kcl_block_shift",
+                 "kcl_block_size", "kcl_visualize_area", "bmd_scale",
+                 "bmd_bone_axis", "bmd_vtx_formats", "bmd_inf_flags",
+                 "bmd_shape_nodes", "bmd_sub_version"):
         _remove_type_property(bpy.types.Object, name)
     _remove_type_property(bpy.types.Image, "bmd")
     _remove_type_property(bpy.types.Material, "bmd_bpk_color")

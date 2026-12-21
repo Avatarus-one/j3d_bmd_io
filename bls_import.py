@@ -377,7 +377,7 @@ def import_shape_keys_for_bmd(context, arm, bmd_path, delta_scale=0.01,
                        f"BLS import failed for {os.path.basename(path)}: {exc}")
             return None
 
-        mesh["bmd_bls_source"] = file_entry.path
+        bc.set_bmd_bls_name(mesh, file_entry.name)
 
         if report:
             report({"INFO"},

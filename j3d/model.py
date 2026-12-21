@@ -58,7 +58,9 @@ class Texture:
         self.mip_count = 1
         self.lod_bias = 0      # raw s16 (units of 1/100)
         self.flags10 = b"\x00\x00\x00\x00"
-        self.rgba = None       # (h, w, 4) uint8
+        self.rgba = None       # (h, w, 4) uint8 preview
+        # Full-precision float64 RGBA for formats that need >8-bit precision.
+        self.rgba_float = None
         # original encoded data (all mips) - written back verbatim if the image is unchanged
         self.raw_data = None
         self.raw_palette = None
@@ -66,8 +68,16 @@ class Texture:
         # True for placeholder entries without image data (data offset 0 in the header).  The game
         # fills these slots at runtime (e.g. texture-pattern animations); they must stay empty.
         self.external = False
+        self.external_gtx = False   # TPHD: pixels live in a sidecar .gtx file
         self.external_path = None
+        self.external_bti_path = None    # source .bti file (stub or full)
+        self.external_gtx_path = None    # source .bti.gtx sidecar for a BTI stub
         self.external_size = None  # original BMD header size (w, h)
+        # GX2 metadata for the TPHD profile (also derived from GC formats).
+        self.gx2_format_raw = None
+        self.gx2_comp_map_raw = None
+        self.gx2_format = None
+        self.gx2_comp_map = None
         self.data_block = None     # absolute offset of the pixel data (shared by indices)
         self.pal_block = None      # absolute offset of this entry's palette (indexed formats)
         self.data_group = None     # export hint: textures sharing one image share one data block
@@ -128,6 +138,7 @@ class Bmd:
         self.hierarchy = []
         self.shape_nodes = []  # (joint, material, shape)
         self.world = None
+        self.material_version = "MAT3"
 
     @property
     def maya(self):
@@ -375,12 +386,41 @@ def _parse_tex1(d, off, load_data=True):
     o_hdr = u32(d, off + 0x0C)
     o_names = u32(d, off + 0x10)
     names = read_string_table(d, off + o_names) if o_names else [f"texture{i}" for i in range(n)]
+    tex1_end = off + u32(d, off + 4)
+    hdr_end = off + o_hdr + 0x20 * n
+    # Normal BMDs store pixel blocks between the header table and the name
+    # table.  TPHD strips the pixel payload and puts the name table directly
+    # after the headers, so its data offsets point into metadata or past the
+    # end of TEX1.  Detect those stripped entries and mark only them as
+    # GTX-backed; an entry with data_offset 0 still refers to an external
+    # .bti (mixed TPHD models can have both kinds of textures).
+    name_start = off + o_names if o_names else None
+    headers = [gx.unpack_texture_header(d, off + o_hdr + 0x20 * i) for i in range(n)]
+    stripped_entries = []
+    for i, header in enumerate(headers):
+        if header.data_offset == 0 or header.format not in gx.BLOCK:
+            stripped_entries.append(False)
+            continue
+        e = off + o_hdr + 0x20 * i
+        start = e + header.data_offset
+        needed = gx.level_size(header.format, header.width, header.height)
+        stripped = start < hdr_end or start + needed > tex1_end
+        if not stripped and name_start is not None:
+            if start == name_start:
+                # TPHD strips texture pixels and points every stripped entry at
+                # the start of the string table.
+                stripped = True
+            elif start < name_start:
+                # Data before the name table must fit without overlapping it.
+                stripped = start + needed > name_start
+        stripped_entries.append(stripped)
+    stripped_tex1 = any(stripped_entries)
+
     textures = []
     shared_blocks = {}
-    for i in range(n):
+    for i, header in enumerate(headers):
         e = off + o_hdr + 0x20 * i
         t = Texture(names[i] if i < len(names) else f"texture{i}")
-        header = gx.unpack_texture_header(d, e)
         t.format = header.format
         t.transparency = header.transparency
         w, h = header.width, header.height
@@ -394,9 +434,12 @@ def _parse_tex1(d, off, load_data=True):
         t.pal_enabled = header.pal_enabled
         t.pal_format = header.pal_format
         t.pal_count = header.pal_count
-        if header.data_offset == 0:
-            # No image data in the file: reading from the header itself would yield garbage.
+        if header.data_offset == 0 or stripped_tex1:
+            # Header-only slot: either a runtime texture placeholder (normal
+            # GC BMD, pixels may be supplied by a .bti in a texc folder) or a
+            # stripped TPHD entry whose pixels live in a sidecar .gtx file.
             t.external = True
+            t.external_gtx = bool(stripped_entries[i])
             t.external_size = (w, h)
             if load_data:
                 t.rgba = np.full((h, w, 4), 128, np.uint8)
@@ -506,9 +549,13 @@ def parse(data):
         chunks[tag] = off
         off += size
 
-    for req in ("INF1", "VTX1", "DRW1", "JNT1", "SHP1", "MAT3"):
+    material_tag = "MAT4" if "MAT4" in chunks else "MAT3"
+    bmd.material_version = material_tag
+    for req in ("INF1", "VTX1", "DRW1", "JNT1", "SHP1"):
         if req not in chunks:
             raise J3DError(f"Missing chunk {req}")
+    if "MAT3" not in chunks and "MAT4" not in chunks:
+        raise J3DError("Missing chunk MAT3/MAT4")
 
     o = chunks["INF1"]
     bmd.inf_flags = u16(data, o + 8)
@@ -522,7 +569,12 @@ def parse(data):
     bmd.shapes = _parse_shp1(data, chunks["SHP1"])
     bmd.textures = _parse_tex1(data, chunks["TEX1"]) if "TEX1" in chunks else []
     tex_names = [t.key for t in bmd.textures]
-    bmd.materials, bmd.material_names = mat3.parse_mat3(data, chunks["MAT3"], tex_names)
+    if material_tag == "MAT4":
+        bmd.materials, bmd.material_names = mat3.parse_mat4(
+            data, chunks["MAT4"], tex_names)
+    else:
+        bmd.materials, bmd.material_names = mat3.parse_mat3(
+            data, chunks["MAT3"], tex_names)
     bmd.shape_nodes = _walk_hierarchy(bmd.hierarchy, bmd.joints)
     bmd.world = compute_world_matrices(bmd.joints, bmd.maya)
     return bmd

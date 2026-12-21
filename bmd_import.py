@@ -9,19 +9,18 @@ import zlib
 
 import bpy
 import numpy as np
-from bpy.props import (BoolProperty, CollectionProperty, EnumProperty,
-                       StringProperty)
-from bpy.types import Operator, OperatorFileListElement, PropertyGroup
-from bpy_extras.io_utils import ImportHelper
 from mathutils import Matrix
 
 from . import blender_common as bc
 from . import blender_mat
-from . import blender_bti
+from . import bti_import
+from . import gmx_import
+from . import gtx_import
 from . import bmd_metadata
 from .j3d import gx_texture as gx
 from .j3d import material as mat3
 from .j3d import model as j3d
+from .j3d.common import J3DError
 
 
 def _warn(warn, message):
@@ -32,8 +31,8 @@ def _warn(warn, message):
 
 
 def import_bmd(context, filepath, scale=0.01, bone_axis="X", import_textures=True,
-               report=None, texc_dir=None, import_meshes=True,
-               import_shaders=True):
+               report=None, texc_dir=None, gtx_path=None, import_meshes=True,
+               import_shaders=True, texc_gtx_path=None, gmx_path=None):
     with open(filepath, "rb") as f:
         raw = f.read()
     bmd = j3d.parse(raw)
@@ -45,10 +44,25 @@ def import_bmd(context, filepath, scale=0.01, bone_axis="X", import_textures=Tru
         else:
             print(f"[BMD] {message}")
 
+    missing_external = []
+    profile = bc.detect_bmd_profile(bmd, filepath if import_textures else None)
     if import_textures and any(t.external for t in bmd.textures):
-        missing_external = blender_bti.load_for_bmd(bmd, filepath, texc_dir)
-    else:
-        missing_external = []
+        bti_textures, gtx_textures = bti_import.classify_bmd_textures(
+            bmd.textures, filepath, texc_dir)
+        for texture in bti_textures:
+            texture.external = True
+            texture.external_gtx = False
+        if gtx_textures:
+            missing_external.extend(
+                gtx_import.load_for_bmd(bmd, filepath, gtx_path))
+        if bti_textures:
+            missing_external.extend(
+                bti_import.load_for_bmd(bmd, filepath, texc_dir,
+                                        texc_gtx_path))
+
+    if import_textures:
+        for texture in bmd.textures:
+            bc.ensure_texture_format_settings(texture, profile=profile)
 
     coll = bpy.data.collections.new(base) if import_meshes else None
     if coll is not None:
@@ -64,12 +78,14 @@ def import_bmd(context, filepath, scale=0.01, bone_axis="X", import_textures=Tru
                    f"Imported {base}: {len(images)} textures "
                    "(meshes and materials skipped)")
         return None
+    folder = bc.imported_bmd_folder(filepath)
     materials = [_create_material(bmd, i, m, images, warn, scale,
-                                  import_shaders=import_shaders)
+                                  import_shaders=import_shaders,
+                                  build_preview=not import_meshes)
                  for i, m in enumerate(bmd.materials)]
-    _ensure_tev_graphs(materials)
 
     if not import_meshes:
+        _ensure_tev_graphs(materials)
         if report:
             report({"INFO"},
                    f"Imported {base}: {len(materials)} materials, "
@@ -77,10 +93,44 @@ def import_bmd(context, filepath, scale=0.01, bone_axis="X", import_textures=Tru
         return None
 
     arm_obj = _create_armature(context, coll, bmd, base, scale, bone_axis)
-    bone_names = [b for b in arm_obj["bmd_bone_names"]]
+    archive_dir = bc.imported_bmd_archive_dir(filepath)
+    if import_textures:
+        gtx_dir = bti_import.used_bmd_gtx_directory(
+            bmd.textures, gtx_path, filepath)
+        bti_dir, bti_gtx_dir = bti_import.used_import_directories(
+            bmd.textures, texc_dir, texc_gtx_path)
+    else:
+        bti_dir = bti_gtx_dir = gtx_dir = ""
 
-    meshes = j3d.extract_meshes(bmd)
+    gmx_source = None
+    gmx_dir = ""
+    meshes = None
+    try:
+        gmx_source = gmx_import.find_gmx_file(filepath, gmx_path)
+    except (OSError, J3DError):
+        gmx_source = None
+    if gmx_source is not None:
+        try:
+            meshes = gmx_import.extract_meshes(bmd, gmx_source)
+        except (OSError, J3DError) as exc:
+            warn(f"GMX geometry could not be used "
+                 f"({os.path.basename(str(gmx_source))}): {exc}; "
+                 "using BMD geometry")
+            meshes = None
+        else:
+            gmx_dir = os.path.dirname(os.path.abspath(str(gmx_source)))
+            if profile != "WiiU":
+                profile = "WiiU"
+    if meshes is None:
+        meshes = j3d.extract_meshes(bmd)
     merged = j3d.merge_meshes(bmd, meshes)
+
+    bc.store_bmd_model_metadata(
+        arm_obj, profile=profile,
+        material_version=getattr(bmd, "material_version", "MAT3"),
+        folder=folder, archive_dir=archive_dir, bti_dir=bti_dir,
+        bti_gtx_dir=bti_gtx_dir, gtx_dir=gtx_dir, gmx_dir=gmx_dir)
+    bone_names = [b for b in arm_obj["bmd_bone_names"]]
 
     if merged is not None:
         _create_mesh_object(
@@ -115,6 +165,16 @@ def import_bmd(context, filepath, scale=0.01, bone_axis="X", import_textures=Tru
     arm_obj["bmd_sub_version"] = bmd.sub_version.hex()
     arm_obj["bmd_scale"] = float(scale)
     arm_obj["bmd_bone_axis"] = bone_axis
+
+    # Preview texGen depends on the model's bmd_settings folder (bmwr uses
+    # the PostTexMtx path), so build imported preview nodes once the model
+    # owner exists and the texture list and scale are in place.
+    if import_shaders:
+        for material in materials:
+            if not blender_mat.refresh_material_preview(material):
+                _warn(warn, f"Material '{material.name}': preview nodes "
+                            "could not be built")
+    _ensure_tev_graphs(materials)
     if report:
         report({"INFO"}, f"Imported {base}: {len(bmd.joints)} joints, {mesh_count} mesh"
                          f"{'' if mesh_count == 1 else 'es'}, {len(bmd.materials)} materials, "
@@ -136,8 +196,11 @@ def _texture_signature(t):
     The sampler state lives on the texture slot, so it must not split images:
     two entries that share pixels and only differ in wrap are one image.
     """
+    external = bool(t.external or getattr(t, "external_gtx", False))
+    bti_external = bool(t.external)
+    gtx_backed = bool(getattr(t, "external_gtx", False)) and not bti_external
     header = (
-        bool(t.external),
+        external,
         int(t.format), int(t.mip_count),
         int(t.pal_enabled), int(t.pal_format), int(t.pal_count),
         tuple(int(v) for v in (t.external_size or ())),
@@ -148,8 +211,8 @@ def _texture_signature(t):
         # Indexed formats: the same indices with another TLUT are another image.
         digest.update(bytes(t.raw_palette))
 
-    if t.external:
-        # External pixels live in a .bti file.  Identity is the BMD header
+    if bti_external:
+        # External BTI pixels live in a .bti file.  Identity is the BMD header
         # (name/format/size/sampling), not the currently resolved pixels:
         # the same external texture may be loaded from a .bti or still be a
         # placeholder when another model is imported.
@@ -163,6 +226,16 @@ def _texture_signature(t):
             width = height = 0
 
         digest.update(f"{width}x{height}".encode("ascii"))
+    elif gtx_backed and t.rgba is not None:
+        # BMD textures stored in a .bmd.gtx have their pixels inside that
+        # sidecar; different textures with the same name/format/size must not
+        # be merged into one Blender image.
+        if getattr(t, "rgba_float", None) is not None:
+            digest.update(np.ascontiguousarray(
+                t.rgba_float, dtype=np.float32).tobytes())
+        else:
+            digest.update(np.ascontiguousarray(
+                t.rgba, dtype=np.uint8).tobytes())
     elif t.raw_data is not None:
         # Hash the original encoded payload instead of the decoded RGBA.  This
         # is exact and much faster for large (e.g. 4K CMPR) textures.
@@ -184,8 +257,10 @@ def _image_texture_signature(image):
         fmt = gx.NAME_TO_FORMAT.get(str(image.bmd.format), None)
     if fmt is None:
         fmt = int(image.get("bmd_raw_fmt", 0))
+    external = bool(image.bmd.external) or bool(image.get("bmd_external_gtx", False))
+    bti_external = bool(image.bmd.external)
     header = (
-        bool(image.bmd.external),
+        external,
         int(fmt), int(image.bmd.mip_count),
         int(image.get("bmd_pal_en", 0)), int(image.get("bmd_pal_fmt", 0)),
         int(image.get("bmd_pal_count", 0)),
@@ -199,8 +274,11 @@ def _image_texture_signature(image):
             digest.update(zlib.decompress(base64.b64decode(raw_pal)))
         except Exception:
             pass
-    if bool(image.bmd.external):
+    if bti_external:
         digest.update(b"placeholder")
+        ext_size = image.get("bmd_external_size")
+        if ext_size and len(ext_size) == 2:
+            width, height = int(ext_size[0]), int(ext_size[1])
         digest.update(f"{width}x{height}".encode("ascii"))
         return digest.hexdigest()
     raw = image.get("bmd_raw")
@@ -211,13 +289,19 @@ def _image_texture_signature(image):
             return digest.hexdigest()
         except Exception:
             pass
+    if image.get("bmd_float_pixels"):
+        buf = np.empty(width * height * 4, np.float32)
+        image.pixels.foreach_get(buf)
+        pixels = buf.reshape(height, width, 4)[::-1].astype(np.float32)
+        digest.update(np.ascontiguousarray(pixels).tobytes())
+        return digest.hexdigest()
     buf = np.empty(width * height * 4, np.float32)
     image.pixels.foreach_get(buf)
     pixels = buf.reshape(height, width, 4)[::-1]
     pixels *= 255.0
     np.rint(pixels, out=pixels)
     np.clip(pixels, 0, 255, out=pixels)
-    digest.update(pixels.astype(np.uint8))
+    digest.update(pixels.astype(np.uint8).tobytes())
     return digest.hexdigest()
 
 
@@ -267,19 +351,49 @@ def apply_texture_metadata(image, texture, path=None, store_sampler=False):
     one image and sample it differently.  *store_sampler* keeps it on the image
     for a standalone ``.bti``, which has no slot.
     """
+    bc.ensure_texture_format_settings(texture)
     h, w = texture.rgba.shape[:2]
     image["bmd_name"] = texture.name
     image["bmd_key"] = texture.key
-    if path is not None:
-        image["bmd_source_path"] = os.path.abspath(path)
     image["bmd_transparency"] = int(texture.transparency)
     image["bmd_flags10"] = texture.flags10.hex()
     image["bmd_orig_format"] = gx.FORMAT_NAMES.get(texture.format, str(texture.format))
-    if texture.rgba is not None and texture.raw_data is not None:
+    gx2_format_raw = int(getattr(texture, "gx2_format_raw", 0) or 0)
+    gx2_comp_raw = int(getattr(texture, "gx2_comp_map_raw", 0x00010203) or 0)
+    image["bmd_gx2_format_raw"] = gx2_format_raw
+    image["bmd_gx2_comp_map_raw"] = gx2_comp_raw
+    image["bmd_orig_gx2_format"] = bc.gx2_format_key(gx2_format_raw)
+    image["bmd_orig_gx2_comp_map"] = bc.gx2_comp_map_key(gx2_comp_raw)
+    if getattr(texture, "external_gtx", False):
+        image["bmd_external_gtx"] = True
+    else:
+        image.pop("bmd_external_gtx", None)
+    source_path = getattr(texture, "gx2_source_path", None)
+    if source_path:
+        image["bmd_gtx_source_path"] = os.path.abspath(str(source_path))
+        source_index = getattr(texture, "gx2_source_index", None)
+        if source_index is not None:
+            image["bmd_gtx_source_index"] = int(source_index)
+    else:
+        image.pop("bmd_gtx_source_path", None)
+        image.pop("bmd_gtx_source_index", None)
+    if texture.rgba is not None:
         # Fast "unchanged since import" check on export (avoids decoding 4K
         # textures just to compare every pixel).
-        image["bmd_pixel_hash"] = hashlib.sha1(texture.rgba).hexdigest()
-    if texture.external:
+        image["bmd_pixel_hash"] = hashlib.sha1(
+            np.ascontiguousarray(texture.rgba)).hexdigest()
+    rgba_float = getattr(texture, "rgba_float", None)
+    if rgba_float is not None:
+        image["bmd_float_pixels"] = True
+        image["bmd_pixel_float_hash"] = hashlib.sha1(
+            np.ascontiguousarray(rgba_float, dtype=np.float32).tobytes()
+        ).hexdigest()
+    else:
+        image.pop("bmd_float_pixels", None)
+        image.pop("bmd_pixel_float_hash", None)
+    # Never keep duplicate pixel buffers in the scene/Blender metadata.
+    image.pop("bmd_float64_pixels", None)
+    if texture.external or getattr(texture, "external_gtx", False):
         external_size = texture.external_size or (w, h)
         image["bmd_external_size"] = [int(external_size[0]), int(external_size[1])]
     if texture.external_path:
@@ -299,6 +413,17 @@ def apply_texture_metadata(image, texture, path=None, store_sampler=False):
     if texture.raw_bti is not None:
         image["bmd_raw_bti"] = base64.b64encode(
             zlib.compress(texture.raw_bti, 6)).decode("ascii")
+    raw_bti_stub = getattr(texture, "raw_bti_stub", None)
+    if raw_bti_stub and len(raw_bti_stub) == gx.TEXTURE_HEADER_SIZE:
+        image["bmd_raw_bti_stub"] = base64.b64encode(
+            zlib.compress(bytes(raw_bti_stub), 6)).decode("ascii")
+    else:
+        image.pop("bmd_raw_bti_stub", None)
+    bti_path = getattr(texture, "external_bti_path", None)
+    if bti_path:
+        image["bmd_bti_path"] = os.path.abspath(str(bti_path))
+    else:
+        image.pop("bmd_bti_path", None)
     fmt_name = gx.FORMAT_NAMES.get(texture.format, "CMPR")
     try:
         image.bmd.format = (
@@ -309,7 +434,15 @@ def apply_texture_metadata(image, texture, path=None, store_sampler=False):
         image.pop("bmd_format_auto", None)
         image.bmd.key = texture.key
         image.bmd.mip_count = int(texture.mip_count)
+        image.bmd.gx2_format = getattr(
+            texture, "gx2_format", None) or bc.gx2_format_key(gx2_format_raw)
+        image.bmd.gx2_comp_map = getattr(
+            texture, "gx2_comp_map", None) or bc.gx2_comp_map_key(gx2_comp_raw)
         image.bmd.external = bool(texture.external)
+        # Restore exact imported descriptor values after the format setter
+        # applied its automatic channel-map default.
+        image["bmd_gx2_format_raw"] = gx2_format_raw
+        image["bmd_gx2_comp_map_raw"] = gx2_comp_raw
         if store_sampler:
             image["bmd_wrap_s"] = int(texture.wrap_s)
             image["bmd_wrap_t"] = int(texture.wrap_t)
@@ -336,8 +469,16 @@ def apply_texture_metadata(image, texture, path=None, store_sampler=False):
 
 def create_texture_image(texture, name=None, path=None, store_sampler=False):
     """Create a packed Blender image from a parsed J3D texture."""
-    height, width = texture.rgba.shape[:2]
-    image = bpy.data.images.new(name or texture.key, width, height, alpha=True)
+    rgba_float = getattr(texture, "rgba_float", None)
+    if rgba_float is not None:
+        height, width = rgba_float.shape[:2]
+        image = bpy.data.images.new(
+            name or texture.key, width, height, alpha=True,
+            float_buffer=True)
+    else:
+        height, width = texture.rgba.shape[:2]
+        image = bpy.data.images.new(name or texture.key, width, height,
+                                    alpha=True)
     if int(texture.format) in gx.DATA_FORMATS:
         # I4/I8 are intensity masks used raw by the TEV; keep the sampled
         # value equal to the stored byte instead of sRGB decoding it.  Set the
@@ -348,7 +489,11 @@ def create_texture_image(texture, name=None, path=None, store_sampler=False):
         except Exception:
             pass
 
-    pixels = (texture.rgba[::-1].astype(np.float32) / 255.0).reshape(-1)
+    if rgba_float is not None:
+        pixels = np.ascontiguousarray(
+            rgba_float[::-1], dtype=np.float32).reshape(-1)
+    else:
+        pixels = (texture.rgba[::-1].astype(np.float32) / 255.0).reshape(-1)
     image.pixels.foreach_set(pixels)
 
     try:
@@ -432,7 +577,7 @@ def _get_json_material(bmd_mat):
 
 
 def _create_material(bmd, index, m, images, warn=None, scale=0.01,
-                     import_shaders=True):
+                     import_shaders=True, build_preview=True):
     name = bmd.material_names[index] if index < len(bmd.material_names) else f"material{index}"
     mat = bpy.data.materials.new(name)
     mat.use_fake_user = True
@@ -466,16 +611,17 @@ def _create_material(bmd, index, m, images, warn=None, scale=0.01,
     blender_mat.sync_indirect_properties(mat, m)
     mat["bmd_material"] = _get_json_material(m)
     blender_mat.capture_shader_defaults(mat)
-    try:
-        samplers = {texture.key: {
-            "wrap_s": int(texture.wrap_s),
-            "wrap_t": int(texture.wrap_t),
-            "mag_filter": int(texture.mag_filter),
-        } for texture in bmd.textures}
-        blender_mat.build_import_nodes(mat, m, images, scale,
-                                       samplers=samplers)
-    except Exception as exc:  # node API differences must never break the import
-        _warn(warn, f"Material '{name}': preview nodes could not be built: {exc}")
+    if build_preview:
+        try:
+            samplers = {texture.key: {
+                "wrap_s": int(texture.wrap_s),
+                "wrap_t": int(texture.wrap_t),
+                "mag_filter": int(texture.mag_filter),
+            } for texture in bmd.textures}
+            blender_mat.build_import_nodes(mat, m, images, scale,
+                                           samplers=samplers)
+        except Exception as exc:  # node API differences must never break the import
+            _warn(warn, f"Material '{name}': preview nodes could not be built: {exc}")
 
     return mat
 
@@ -514,7 +660,7 @@ def _create_armature(context, coll, bmd, base, scale, bone_axis):
     joints = bmd.joints
     names = _unique_names(joints)
     arm = bpy.data.armatures.new(base)
-    obj = bpy.data.objects.new(f"{base}_armature", arm)
+    obj = bpy.data.objects.new(f"{base}_bmd", arm)
     coll.objects.link(obj)
     obj.show_in_front = True
 
@@ -680,356 +826,3 @@ def _create_mesh_object(coll, arm_obj, bone_names, bmd, md, materials, base, sca
                 groups[joint] = vg
             vg.add(verts_idx, float(weight), "REPLACE")
     return obj
-
-
-_PENDING_BMD_IMPORT = None
-
-
-def _select_imported_model(context, arm):
-    """Leave the imported model active and selected after a BMD import.
-
-    Every sidebar panel resolves its target from the active/selected model.
-    Making the imported armature active (orange outline) instead of only
-    selected (red outline) keeps Vertex Formats, Textures and Animations on the
-    file that was just imported.
-    """
-    if arm is None:
-        return
-
-    view_layer = context.view_layer
-    for obj in view_layer.objects:
-        obj.select_set(False)
-
-    view_layer.objects.active = arm
-    arm.select_set(True)
-
-
-
-class IMPORT_OT_bmd(Operator, ImportHelper):
-    """Import a J3D BMD3/BDL4 model"""
-    bl_idname = "import_scene.bmd"
-    bl_label = "Import BMD"
-    bl_options = {"UNDO"}
-
-    filename_ext = ".bmd"
-    filter_glob: StringProperty(default="*.bmd;*.bdl", options={"HIDDEN"})
-    files: CollectionProperty(type=OperatorFileListElement, options={"HIDDEN", "SKIP_SAVE"})
-    directory: StringProperty(subtype="DIR_PATH", options={"HIDDEN"})
-
-    convert_units: BoolProperty(
-        name="Convert Units", default=True,
-        description="Convert J3D model units to Blender units (scale 0.01).")
-    import_meshes: BoolProperty(
-        name="Import Meshes", default=True,
-        description="Import the armature and mesh objects")
-    import_shaders: BoolProperty(
-        name="Import Shaders", default=True,
-        description="Import MAT3 TEV shaders")
-    bone_axis: EnumProperty(name="Bone Orientation", items=bc.BONE_AXIS_ITEMS, default="X")
-    import_textures: BoolProperty(name="Import Textures", default=True)
-    import_shape_keys: BoolProperty(
-        name="Import Shape Keys", default=True,
-        description="Import compatible BLS shape keys found next to the model")
-    import_animations: BoolProperty(
-        name="Import Animations", default=True,
-        description="Import BCK, BLK, BTP, BPK, BRK and BTK animations found "
-                    "next to the model (BLK needs successfully imported BLS "
-                    "shape keys)")
-
-    def invoke(self, context, event):
-        self.convert_units = bc.saved_convert_units(context)
-        return ImportHelper.invoke(self, context, event)
-
-    def draw(self, context):
-        layout = self.layout
-        layout.use_property_split = True
-        layout.prop(self, "convert_units")
-        bone_row = layout.row()
-        bone_row.enabled = self.import_meshes
-        bone_row.prop(self, "bone_axis")
-        layout.prop(self, "import_meshes")
-        layout.prop(self, "import_shaders")
-        layout.prop(self, "import_textures")
-        mesh_options = layout.column()
-        mesh_options.enabled = self.import_meshes
-        mesh_options.prop(self, "import_shape_keys")
-        mesh_options.prop(self, "import_animations")
-
-    def execute(self, context):
-        from . import blender_bti
-        from .j3d import model as j3d
-        from .j3d.common import J3DError
-        global _PENDING_BMD_IMPORT
-
-        scale = 0.01 if self.convert_units else 1.0
-        paths = []
-        if self.files:
-            paths = [os.path.join(self.directory, f.name) for f in self.files]
-        if not paths:
-            paths = [self.filepath]
-
-        if self.import_textures:
-            missing = []
-            suggested = None
-            files = []
-            for p in paths:
-                try:
-                    with open(p, "rb") as handle:
-                        textures = j3d.parse_textures(handle.read(), load_data=False)
-                    names, folder = blender_bti.check_external_textures(textures, p)
-                except (OSError, J3DError) as exc:
-                    self.report({"ERROR"}, f"{os.path.basename(p)}: {exc}")
-                    return {"CANCELLED"}
-
-                external_names = list(dict.fromkeys(
-                    t.name for t in textures if t.external))
-                files.append({
-                    "path": p,
-                    "external": external_names,
-                    "missing": names,
-                })
-                for name in names:
-                    if name not in missing:
-                        missing.append(name)
-                if names and suggested is None and folder is not None:
-                    suggested = folder
-
-            if missing and not bpy.app.background:
-                _PENDING_BMD_IMPORT = {
-                    "paths": paths,
-                    "scale": scale,
-                    "bone_axis": self.bone_axis,
-                    "import_textures": self.import_textures,
-                    "import_meshes": self.import_meshes,
-                    "import_shaders": self.import_shaders,
-                    "import_shape_keys": self.import_shape_keys,
-                    "import_animations": self.import_animations,
-                    "convert_units": self.convert_units,
-                    "files": files,
-                    "missing": missing,
-                    "suggested": suggested,
-                }
-                try:
-                    bpy.ops.import_scene.bmd_texc("INVOKE_DEFAULT")
-                except RuntimeError as exc:
-                    # The dialog could not be shown; keep going with placeholders.
-                    consumed = _PENDING_BMD_IMPORT is None
-                    _PENDING_BMD_IMPORT = None
-                    if consumed:
-                        return {"FINISHED"}
-                    self.report({"WARNING"},
-                                "Import Settings could not be shown; missing external "
-                                f"textures will use placeholders: {exc}")
-                else:
-                    return {"FINISHED"}
-
-        last_arm = None
-        for p in paths:
-            try:
-                arm = import_bmd(
-                    context, p, scale, self.bone_axis,
-                    self.import_textures, report=self.report,
-                    import_meshes=self.import_meshes,
-                    import_shaders=self.import_shaders)
-            except J3DError as exc:
-                self.report({"ERROR"}, f"{os.path.basename(p)}: {exc}")
-                return {"CANCELLED"}
-
-            last_arm = arm
-
-            bls_imported = None
-            if self.import_meshes and self.import_shape_keys:
-                from . import bls_import
-                bls_imported = bls_import.import_shape_keys_for_bmd(
-                    context, arm, p, scale, report=self.report)
-
-            if self.import_meshes and self.import_animations:
-                from . import anim_import_ui
-                try:
-                    count = anim_import_ui.import_animations_for_bmd(
-                        context, arm, p, scale, report=self.report,
-                        bls_ok=bool(bls_imported))
-                except Exception as exc:
-                    self.report({"WARNING"},
-                                f"{os.path.basename(p)}: animation import "
-                                f"failed: {exc}")
-                else:
-                    if count:
-                        self.report(
-                            {"INFO"},
-                            f"{os.path.basename(p)}: imported {count} "
-                            "animation file(s)")
-
-        _select_imported_model(context, last_arm)
-        bc.remember_convert_units(context, self.convert_units, last_arm)
-        return {"FINISHED"}
-
-
-class BMDImportFileState(PropertyGroup):
-    expanded: BoolProperty(default=True)
-
-
-class IMPORT_OT_bmd_texc(Operator):
-    bl_idname = "import_scene.bmd_texc"
-    bl_label = "Import Settings"
-    bl_description = "Choose the folder that contains the external .bti textures"
-    bl_options = {"UNDO", "INTERNAL"}
-
-    texc_dir: StringProperty(
-        name="texc Path", subtype="DIR_PATH", default="",
-        description="Path to external .bti textures (Normally inside STG_00)")
-    file_states: CollectionProperty(type=BMDImportFileState, options={"HIDDEN"})
-
-    @classmethod
-    def poll(cls, context):
-        return bool(_PENDING_BMD_IMPORT)
-
-    def invoke(self, context, _event):
-        pending = _PENDING_BMD_IMPORT
-        self.texc_dir = str(pending["suggested"]) if pending and pending.get("suggested") else ""
-        self.file_states.clear()
-        if pending:
-            files = pending.get("files") or [
-                {"path": path} for path in pending.get("paths", ())]
-            for _info in files:
-                self.file_states.add()
-        return context.window_manager.invoke_props_dialog(
-            self, width=560, confirm_text="Import")
-
-    def draw(self, context):
-        layout = self.layout
-        pending = _PENDING_BMD_IMPORT
-
-        if not pending:
-            layout.label(text="No pending BMD import", icon="ERROR")
-            return
-
-        from . import blender_bti
-
-        files = pending.get("files")
-        if not files:
-            # Compatibility with a pending import created before the tree was added.
-            files = [{
-                "path": path,
-                "external": list(pending.get("missing", ())),
-                "missing": list(pending.get("missing", ())),
-            } for path in pending.get("paths", ())]
-
-        section = layout.box()
-        section.label(text="External Textures", icon="IMAGE_DATA")
-        section.label(text="This BMD file references external textures:")
-
-        tree = section.box()
-        for index, info in enumerate(files):
-            if index:
-                tree.separator()
-
-            state = self.file_states[index] if index < len(self.file_states) else None
-            expanded = state.expanded if state is not None else True
-
-            header = tree.row(align=True)
-            header.alignment = "LEFT"
-            if state is not None:
-                header.prop(
-                    state, "expanded", text=os.path.basename(info["path"]),
-                    icon="TRIA_DOWN" if expanded else "TRIA_RIGHT", emboss=False)
-            else:
-                header.label(
-                    text=os.path.basename(info["path"]),
-                    icon="TRIA_DOWN" if expanded else "TRIA_RIGHT")
-            if not expanded:
-                continue
-
-            external = info.get("external") or ()
-            if not external:
-                row = tree.row(align=True)
-                row.label(text="", icon="BLANK1")
-                row.label(text="No external textures", icon="INFO")
-                continue
-
-            availability = blender_bti.texture_availability(
-                info["path"], external, self.texc_dir or None)
-            for name in external:
-                row = tree.row(align=True)
-                row.label(text="", icon="BLANK1")
-                row.label(text=name, icon="IMAGE_DATA")
-                status = row.row()
-                status.alignment = "RIGHT"
-                if availability.get(name) is not None:
-                    status.label(text="OK", icon="CHECKMARK")
-                else:
-                    status.label(text="missing", icon="ERROR")
-
-        section.separator()
-        field = section.column()
-        field.use_property_split = True
-        field.prop(self, "texc_dir")
-
-    def execute(self, context):
-        global _PENDING_BMD_IMPORT
-        from .j3d.common import J3DError
-
-        pending = _PENDING_BMD_IMPORT
-        if not pending:
-            self.report({"ERROR"}, "No pending BMD import")
-            return {"CANCELLED"}
-
-        texc_dir = self.texc_dir.strip() or None
-        if texc_dir and not os.path.isdir(texc_dir):
-            self.report({"WARNING"},
-                        f"texc folder not found: {texc_dir}; missing textures will use "
-                        "placeholders")
-            texc_dir = None
-
-        last_arm = None
-        for path in pending["paths"]:
-            try:
-                arm = import_bmd(
-                    context, path, pending["scale"], pending["bone_axis"],
-                    pending["import_textures"], report=self.report,
-                    texc_dir=texc_dir,
-                    import_meshes=pending.get("import_meshes", True),
-                    import_shaders=pending.get("import_shaders", True))
-            except J3DError as exc:
-                _PENDING_BMD_IMPORT = None
-                self.report({"ERROR"}, f"{os.path.basename(path)}: {exc}")
-                return {"CANCELLED"}
-
-            last_arm = arm
-
-            bls_imported = None
-            if (pending.get("import_meshes", True)
-                    and pending.get("import_shape_keys", True)):
-                from . import bls_import
-                bls_imported = bls_import.import_shape_keys_for_bmd(
-                    context, arm, path, pending["scale"],
-                    report=self.report)
-
-            if (pending.get("import_meshes", True)
-                    and pending.get("import_animations", True)):
-                from . import anim_import_ui
-                try:
-                    count = anim_import_ui.import_animations_for_bmd(
-                        context, arm, path, pending["scale"],
-                        report=self.report,
-                        bls_ok=bool(bls_imported))
-                except Exception as exc:
-                    self.report({"WARNING"},
-                                f"{os.path.basename(path)}: animation import "
-                                f"failed: {exc}")
-                else:
-                    if count:
-                        self.report(
-                            {"INFO"},
-                            f"{os.path.basename(path)}: imported {count} "
-                            "animation file(s)")
-
-        _PENDING_BMD_IMPORT = None
-        _select_imported_model(context, last_arm)
-        bc.remember_convert_units(
-            context, pending.get("convert_units", True), last_arm)
-        return {"FINISHED"}
-
-    def cancel(self, context):
-        global _PENDING_BMD_IMPORT
-        _PENDING_BMD_IMPORT = None

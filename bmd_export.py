@@ -21,6 +21,7 @@ from .j3d import gx_texture as gx
 from .j3d import material as mat3
 from .j3d import model as j3d
 from .j3d import writer
+from .j3d.placeholder import placeholder_rgba
 
 
 class ExportError(Exception):
@@ -69,11 +70,13 @@ def _format_override(choice, components, fraction):
 
 
 def export_bmd(context, filepath, scale=100.0, use_selection=True, apply_modifiers=False,
-               source_file="", allow_missing_textures=False,
                keep_vertex_formats=True, report=None,
                optimize_bmd=False, bls_compatible=False,
                position_format="AUTO", normal_format="AUTO", uv_format="AUTO",
-               position_frac=6, normal_frac=14, uv_frac=14):
+               position_frac=6, normal_frac=14, uv_frac=14,
+               write_bmd=True, write_gtx=True, write_gmx=True,
+               gtx_directory=None, gmx_directory=None):
+    filepath = bc.strip_blender_suffix_path(os.fspath(filepath))
     armatures, mesh_objs, valid = bc.bmd_export_objects(
         context, use_selection)
 
@@ -93,6 +96,15 @@ def export_bmd(context, filepath, scale=100.0, use_selection=True, apply_modifie
     arm_obj = armatures[0] if armatures else None
     mesh_objs.sort(key=lambda o: (o.get("bmd_shape_index", 1e9), o.get("bmd_order", 1e9), o.name))
     model = writer.ExportModel()
+    settings_owner = arm_obj if arm_obj is not None else (mesh_objs[0] if mesh_objs else None)
+    profile = bc.bmd_profile_value(settings_owner)
+    model.profile = profile
+    # GameCube BMDs always use MAT3.  WiiU/TPHD BMDs honour the model's
+    # MAT Version setting (TPHD itself contains both MAT3 and MAT4 models).
+    if profile == "WiiU":
+        model.material_version = bc.bmd_material_version_value(settings_owner)
+    else:
+        model.material_version = "MAT3"
 
     # Backwards-compatible shortcuts for callers of the old API.
     if optimize_bmd and position_format == "AUTO":
@@ -153,7 +165,7 @@ def export_bmd(context, filepath, scale=100.0, use_selection=True, apply_modifie
                     continue
                 prepared.add(mat.name)
                 bc.ensure_material_texture_slots(texture_owner, mat)
-        mats.preload_original_textures(texture_owner, source_file, allow_missing_textures, report)
+        mats.preload_textures(texture_owner, profile=profile)
     # Keep every material slot, including slots that currently have no faces.
     # Pre-registration follows the current mesh slot order, so mixed BMD and
     # ordinary materials keep that order in the exported material table.
@@ -181,6 +193,30 @@ def export_bmd(context, filepath, scale=100.0, use_selection=True, apply_modifie
         if sv:
             model.sub_version = bytes.fromhex(sv)
     data = writer.write(model)
+    gtx_payload = None
+    gtx_path = None
+    gmx_payload = None
+    gmx_path = None
+    if profile == "WiiU":
+        from . import bti_export, gmx_export
+        bmd_path = os.fspath(filepath)
+        if write_gtx:
+            gtx_filename = os.path.basename(bmd_path) + ".gtx"
+            gtx_dir = (str(gtx_directory).strip()
+                       if gtx_directory is not None
+                       else bc.bmd_import_bmd_gtx_dir(settings_owner))
+            gtx_path = (os.path.join(gtx_dir, gtx_filename)
+                        if gtx_dir else bmd_path + ".gtx")
+            gtx_payload = bti_export.build_exported_bmd_gtx(
+                mats.texture_sources, gtx_filename)
+        if write_gmx:
+            gmx_filename = os.path.basename(bmd_path) + ".gmx"
+            gmx_dir = (str(gmx_directory).strip()
+                       if gmx_directory is not None
+                       else bc.bmd_import_gmx_dir(settings_owner))
+            gmx_path = (os.path.join(gmx_dir, gmx_filename)
+                        if gmx_dir else bmd_path + ".gmx")
+            gmx_payload = gmx_export.build_gmx_from_bmd(data)
     for obj, indices, position_offset, vertex_order in normal_updates:
         if obj.data is None:
             continue
@@ -194,16 +230,41 @@ def export_bmd(context, filepath, scale=100.0, use_selection=True, apply_modifie
         except ValueError as exc:
             warn(f"Object '{obj.name}': could not update normal metadata: {exc}")
 
-    with open(filepath, "wb") as f:
-        f.write(data)
-    if arm_obj is not None:
-        _update_bone_metadata(arm_obj, model, bone_index, mesh_objs)
-    bc.remember_export(mesh_objs[0] if mesh_objs else arm_obj,
-                       "bmd", filepath)
+    if write_bmd:
+        with open(filepath, "wb") as f:
+            f.write(data)
+    if gtx_path is not None and gtx_payload is not None:
+        gtx_parent = os.path.dirname(os.path.abspath(gtx_path))
+        if gtx_parent:
+            os.makedirs(gtx_parent, exist_ok=True)
+        with open(gtx_path, "wb") as f:
+            f.write(gtx_payload)
+    if gmx_path is not None and gmx_payload is not None:
+        gmx_parent = os.path.dirname(os.path.abspath(gmx_path))
+        if gmx_parent:
+            os.makedirs(gmx_parent, exist_ok=True)
+        with open(gmx_path, "wb") as f:
+            f.write(gmx_payload)
+    if write_bmd:
+        if arm_obj is not None:
+            _update_bone_metadata(arm_obj, model, bone_index, mesh_objs)
+        bc.remember_export(mesh_objs[0] if mesh_objs else arm_obj,
+                           "bmd", filepath)
     if report:
-        report({"INFO"}, f"Exported {len(model.meshes)} meshes, {len(model.joints)} joints, "
-                         f"{len(model.materials)} materials, {len(model.textures)} textures "
-                         f"({len(data) // 1024} KiB)")
+        sidecars = []
+        if gtx_path is not None and gtx_payload is not None:
+            sidecars.append(f"sidecar {gtx_path} "
+                            f"({len(gtx_payload) // 1024} KiB)")
+        if gmx_path is not None and gmx_payload is not None:
+            sidecars.append(f"sidecar {gmx_path} "
+                            f"({len(gmx_payload) // 1024} KiB)")
+        extra = (", " + ", ".join(sidecars)) if sidecars else ""
+        if write_bmd:
+            report({"INFO"}, f"Exported {len(model.meshes)} meshes, {len(model.joints)} joints, "
+                             f"{len(model.materials)} materials, {len(model.textures)} textures "
+                             f"({len(data) // 1024} KiB{extra})")
+        elif sidecars:
+            report({"INFO"}, "Exported " + ", ".join(sidecars))
     return model
 
 
@@ -873,6 +934,23 @@ def _apply_sampler(t, sampler):
             pass
 
 
+def _placeholder_texture(key, name=None, sampler=None):
+    """8x8 checkerboard used when a texture image is missing from Blender."""
+    t = j3d.Texture(name or key)
+    t.key = key
+    t.rgba = placeholder_rgba()
+    # R5G6B5 matches the canonical placeholder's exact 16-bit colours.
+    t.format = gx.RGB565
+    t.transparency = 0
+    t.mip_count = 1
+    t.flags10 = b"\x00\x00\x00\x00"
+    if sampler:
+        _apply_sampler(t, sampler)
+        flags = t.flags10
+        t.flags10 = bytes([flags[0] & 0xFE]) + flags[1:4]
+    return t
+
+
 class _DefaultImageSettings:
     """Fallback for images that have no BMD settings yet."""
 
@@ -933,11 +1011,20 @@ def texture_from_image(image, warn=None, sampler=None):
         raise ExportError(f"Image '{image.name}' has no pixel data")
     buf = np.empty(w * h * 4, np.float32)
     image.pixels.foreach_get(buf)
-    pixels = buf.reshape(h, w, 4)[::-1]
-    pixels *= 255.0
-    np.rint(pixels, out=pixels)
-    np.clip(pixels, 0, 255, out=pixels)
-    t.rgba = pixels.astype(np.uint8)
+    raw_pixels = buf.reshape(h, w, 4)[::-1]
+    float_pixels = None
+    if image.get("bmd_float_pixels"):
+        float_pixels = np.ascontiguousarray(raw_pixels, dtype=np.float32)
+        pixels = np.clip(
+            np.rint(np.clip(float_pixels.astype(np.float64), 0.0, 1.0)
+                    * 255.0), 0, 255).astype(np.uint8)
+    else:
+        values = raw_pixels.astype(np.float64) * 255.0
+        np.rint(values, out=values)
+        np.clip(values, 0, 255, out=values)
+        pixels = values.astype(np.uint8)
+    t.rgba = pixels
+    t.rgba_float = float_pixels
     props = _image_settings(image)
     orig = image.get("bmd_orig_format")
     external = bool(props.external)
@@ -988,6 +1075,7 @@ def texture_from_image(image, warn=None, sampler=None):
                 # The image itself can be a 1x1 placeholder; the header keeps
                 # the original texture size because no pixels are written.
                 t.rgba = np.full((ext_h, ext_w, 4), 255, np.uint8)
+                t.rgba_float = None
     elif not reused:
         if auto_format:
             want = orig
@@ -1034,9 +1122,14 @@ class _MaterialCollector:
         self.mat_index = {}
         self.images = {}   # tex key -> (Texture)
         self.pending = []  # (ExportMesh)
-        self._source = None
         self.owner = None
         self.texture_keys = []  # sidebar texture index -> exported TEX1 key
+        self.texture_sources = []  # [(Blender image or None, exported Texture)]
+        self.source_images = {}  # exported texture key -> Blender image
+
+    def _append_material(self, data, name):
+        self.model.materials.append(data)
+        self.model.material_names.append(name)
 
     def register_material(self, bl_mat):
         """Add a material to the export without attaching it to a mesh."""
@@ -1044,8 +1137,7 @@ class _MaterialCollector:
         if key not in self.mat_index:
             self.mat_index[key] = len(self.model.materials)
             d, name = self._build(bl_mat, None)
-            self.model.materials.append(d)
-            self.model.material_names.append(name)
+            self._append_material(d, name)
         return self.mat_index[key]
 
     def index_for(self, bl_mat, mesh):
@@ -1053,37 +1145,25 @@ class _MaterialCollector:
         if key not in self.mat_index:
             self.mat_index[key] = len(self.model.materials)
             d, name = self._build(bl_mat, mesh)
-            self.model.materials.append(d)
-            self.model.material_names.append(name)
+            self._append_material(d, name)
         idx = self.mat_index[key]
         self.pending.append((mesh, idx))
         return idx
 
-    def _source_textures(self, path):
-        if self._source is None:
-            self._source = {}
-            if path and os.path.isfile(path):
-                try:
-                    with open(path, "rb") as f:
-                        self._source = {t.key: t for t in j3d.parse_textures(f.read())}
-                except Exception as exc:
-                    _warn(self.warn, f"Could not read the original model '{path}' "
-                                     f"to restore textures: {exc}")
-        return self._source
-
-    def preload_original_textures(self, arm_obj, source_file, allow_missing, report):
+    def preload_textures(self, arm_obj, profile="GC"):
         """Add every texture of the BMD texture list in its current order.
 
         The list order is the exported TEX1 order.  Materials reference textures
         by key, so re-ordering the list only changes their indices.  Textures
-        whose image was lost (Blender purges unused images) are restored from
-        the original BMD if available.
+        whose image was lost (Blender purges unused images) are replaced with a
+        small placeholder so the remaining texture indices stay stable.
         """
         slots = bc.ensure_texture_list(arm_obj)
         self.owner = arm_obj
         self.texture_keys = [None] * len(slots)
-        source = source_file or arm_obj.get("bmd_source", "")
-        missing, restored, empty = [], [], 0
+        self.texture_sources = []
+        self.source_images = {}
+        missing, empty = [], 0
         dup_index = 0
         seen_keys = {}
 
@@ -1106,6 +1186,18 @@ class _MaterialCollector:
 
                 tex = texture_from_image(
                     image, self.warn, sampler=bc.slot_sampler(slot, image))
+                if (profile == "WiiU" and not tex.external
+                        and tex.format in gx.PALETTE_FORMATS):
+                    # TPHD strips pixel payloads (and palettes); the GTX
+                    # descriptor drives sampling.  Keep the TEX1 fallback
+                    # format compatible with the selected GX2 format.
+                    from . import bti_export
+                    fmt_id, comp = bti_export._image_gx2_settings(image, tex)
+                    tex.format = bc.gx_format_for_gx2(
+                        fmt_id, comp, fallback=gx.RGBA32)
+                    tex.pal_enabled = 0
+                    tex.pal_format = 0
+                    tex.pal_count = 0
                 group = _texture_data_group(tex)
                 if group is not None:
                     tex.data_group = group
@@ -1120,7 +1212,9 @@ class _MaterialCollector:
 
                 self.images[tex.key] = tex
                 self.images.setdefault(image_key, tex)
+                self.source_images[tex.key] = image
                 self.model.textures.append(tex)
+                self.texture_sources.append((image, tex))
                 seen_keys[slot_key] = count + 1
                 slot.key = tex.key
                 self.texture_keys[index] = tex.key
@@ -1130,11 +1224,8 @@ class _MaterialCollector:
                 empty += 1
                 continue
 
-            source_tex = self._source_textures(source).get(key)
-
             if key in self.images:
-                tex = copy.deepcopy(source_tex if source_tex is not None
-                                     else self.images[key])
+                tex = copy.deepcopy(self.images[key])
                 tex.key = duplicate_key(key)
                 _apply_sampler(tex, bc.slot_sampler(slot))
 
@@ -1143,36 +1234,22 @@ class _MaterialCollector:
 
                 self.images[tex.key] = tex
                 self.model.textures.append(tex)
-                restored.append(key)
+                self.texture_sources.append(
+                    (self.source_images.get(key), tex))
                 self.texture_keys[index] = tex.key
                 continue
 
-            if source_tex is not None:
-                tex = copy.deepcopy(source_tex)
-                tex.key = key
-                _apply_sampler(tex, bc.slot_sampler(slot))
-
-                if slot.name:
-                    tex.name = slot.name
-
-                self.images[key] = tex
-                self.model.textures.append(tex)
-                restored.append(key)
-                self.texture_keys[index] = key
-            else:
-                missing.append(key)
-        if restored:
-            _warn(self.warn, f"{len(restored)} textures were missing in Blender and were restored "
-                             f"from the original model: {', '.join(restored)}")
+            tex = _placeholder_texture(key, slot.name or key, bc.slot_sampler(slot))
+            self.images[key] = tex
+            self.model.textures.append(tex)
+            self.texture_sources.append((None, tex))
+            missing.append(key)
+            self.texture_keys[index] = key
+        if missing:
+            _warn(self.warn, f"{len(missing)} textures were missing in Blender and were replaced "
+                             f"with placeholders: {', '.join(missing)}")
         if empty:
             _warn(self.warn, f"Skipped {empty} BMD texture slot(s) without an image")
-        if missing and not allow_missing:
-            raise ExportError(
-                f"{len(missing)} textures of the imported model no longer exist in Blender "
-                f"({', '.join(missing[:6])}{' ...' if len(missing) > 6 else ''}). Exporting without them "
-                "would shift the texture indices and crash the game. Type the path of the file you "
-                "imported into the 'Original BMD' export option so they can be restored (or enable "
-                "'Allow Missing Textures' if you removed them on purpose).")
 
     def _image_for_key(self, key):
         """Find the image that currently owns *key* (the BMD Key is editable)."""
@@ -1382,84 +1459,8 @@ class _MaterialCollector:
                     mesh.loop_uvs[t] = np.zeros((len(mesh.faces) * 3, 2), np.float32)
 
 
-class EXPORT_OT_bmd(Operator, ExportHelper):
-    """Export meshes (and their armature) as a J3D BMD3 model"""
-    bl_idname = "export_scene.bmd"
-    bl_label = "Export BMD"
-    bl_options = set()
-
-    filename_ext = ".bmd"
-    filter_glob: StringProperty(default="*.bmd", options={"HIDDEN"})
-
-    convert_units: BoolProperty(
-        name="Convert Units", default=True,
-        description="Convert Blender units to J3D model units (scale 100). ")
-    use_selection: BoolProperty(name="Selected Only", default=True,
-                                description="Export only selected objects (select the armature and meshes)")
-    apply_modifiers: BoolProperty(name="Apply Modifiers", default=False,
-                                  description="Apply modifiers (except armature) before exporting")
-    # Plain text field on purpose: a FILE_PATH property adds a browse button, and Blender cannot
-    # open a file selector from inside the (already open) export file selector.
-    source_file: StringProperty(name="Original BMD", default="",
-                                description="Path of the file this model was imported from. Only needed "
-                                            "when the path remembered at import no longer exists; used "
-                                            "to restore textures that are gone from Blender")
-    allow_missing_textures: BoolProperty(name="Allow Missing Textures", default=False,
-                                         description="Export even if textures of the imported model "
-                                                     "are gone (shifts texture indices!)")
-
-    def invoke(self, context, _event):
-        mesh = bc.export_target_mesh(context, "bmd")
-        self.convert_units = bc.saved_convert_units(context, mesh)
-        last = bc.last_export_path(mesh, "bmd")
-        fallback = mesh.name if mesh is not None else "model"
-        self.filepath = last or bpy.path.ensure_ext(fallback, self.filename_ext)
-        result = ExportHelper.invoke(self, context, _event)
-        self.convert_units = bc.saved_convert_units(context, mesh)
-        return result
-
-    def draw(self, context):
-        layout = self.layout
-        layout.use_property_split = True
-        layout.prop(self, "convert_units")
-        layout.prop(self, "use_selection")
-        layout.prop(self, "apply_modifiers")
-        layout.prop(self, "source_file")
-        layout.prop(self, "allow_missing_textures")
-
-    def execute(self, context):
-        from .j3d.common import J3DError
-        scale = 100.0 if self.convert_units else 1.0
-        armatures, meshes, valid = bc.bmd_export_objects(
-            context, self.use_selection)
-
-        if not valid:
-            self.report({"ERROR"}, bc.BMD_NO_MESH_ERROR)
-            return {"CANCELLED"}
-
-        owner = armatures[0] if armatures else (
-            meshes[0] if meshes else None)
-        formats = bc.ensure_vertex_formats(owner) if owner is not None else None
-        if formats is not None:
-            position_format = formats.position_format
-            normal_format = formats.normal_format
-            uv_format = formats.uv_format
-            position_frac = formats.position_frac
-            normal_frac = formats.normal_frac
-            uv_frac = formats.uv_frac
-        else:
-            position_format = normal_format = uv_format = "AUTO"
-            position_frac, normal_frac, uv_frac = 6, 14, 14
-        try:
-            export_bmd(
-                context, self.filepath, scale, self.use_selection,
-                self.apply_modifiers, self.source_file,
-                self.allow_missing_textures, True,
-                self.report, False, False,
-                position_format, normal_format, uv_format,
-                position_frac, normal_frac, uv_frac)
-        except (ExportError, J3DError) as exc:
-            self.report({"ERROR"}, str(exc))
-            return {"CANCELLED"}
-        bc.remember_convert_units(context, self.convert_units, owner)
-        return {"FINISHED"}
+def __getattr__(name):
+    if name == "EXPORT_OT_bmd":
+        from .bmd_export_ui import EXPORT_OT_bmd
+        return EXPORT_OT_bmd
+    raise AttributeError(name)

@@ -1,9 +1,11 @@
-"""MAT3 chunk (materials) reading and writing.
+"""MAT3 / MAT4 chunk (materials) reading and writing.
 
 A material is represented as a plain, JSON-serialisable ``dict`` with all table
 indices resolved to values.  ``None`` stands for "index 0xFFFF" (unused slot).
 Texture references are stored by *name* (``texNames``) so that textures can be
-re-ordered / replaced when exporting.
+re-ordered / replaced when exporting.  MAT4 uses the same material fields with
+an extra header offset, a 0x14E-byte init record (two reserved bytes per
+material) and a trailing padding block.
 """
 
 import copy
@@ -25,6 +27,9 @@ TABLE_SLOTS = [
 ]
 SLOT_INDEX = {n: i for i, (n, _) in enumerate(TABLE_SLOTS)}
 ELEM_SIZE = {n: s for n, s in TABLE_SLOTS}
+INIT_SIZE_MAT3 = 0x14C
+INIT_SIZE_MAT4 = 0x14E
+MAT4_PADDING_TEXT = b"This is padding data to align"
 
 # (field, offset in init entry, count, struct code, table)
 INIT_FIELDS = [
@@ -202,12 +207,26 @@ _TABLE_OF_FIELD = {f: t for f, _o, _c, _s, t in INIT_FIELDS if t}
 # --- reading ----------------------------------------------------------------
 
 def parse_mat3(d, off, tex_names):
-    """Parse a MAT3 chunk. Returns (materials, names).
+    """Parse a MAT3 chunk. Returns (materials, names)."""
+    return _parse_material_chunk(d, off, tex_names, "MAT3")
 
-    ``tex_names`` is the list of TEX1 texture names (used to resolve ``texNo``).
+
+def parse_mat4(d, off, tex_names):
+    """Parse a MAT4 chunk (TPHD). Returns (materials, names).
+
+    MAT4 has the same material semantics as MAT3; its header has one extra
+    offset (the trailing padding block) and each per-material init record is
+    two bytes longer (two reserved bytes, zero in game files).
     """
+    return _parse_material_chunk(d, off, tex_names, "MAT4")
+
+
+def _parse_material_chunk(d, off, tex_names, version):
     count = u16(d, off + 8)
-    offs = [u32(d, off + 0x0C + 4 * i) for i in range(len(TABLE_SLOTS))]
+    is_mat4 = version == "MAT4"
+    slot_count = len(TABLE_SLOTS) + (1 if is_mat4 else 0)
+    offs = [u32(d, off + 0x0C + 4 * i) for i in range(slot_count)]
+    init_size = INIT_SIZE_MAT4 if is_mat4 else INIT_SIZE_MAT3
     remap = [u16(d, off + offs[1] + 2 * i) for i in range(count)]
     names = read_string_table(d, off + offs[2]) if offs[2] else [f"material{i}" for i in range(count)]
 
@@ -225,8 +244,8 @@ def parse_mat3(d, off, tex_names):
     default_ind = default_indirect()
     materials = []
     for m in range(count):
-        ie = off + offs[0] + 0x14C * remap[m]
-        init = bytes(d[ie:ie + 0x14C])
+        ie = off + offs[0] + init_size * remap[m]
+        init = bytes(d[ie:ie + INIT_SIZE_MAT3])
         mat = {}
         for field, io, cnt, code, table in INIT_FIELDS:
             vals = list(struct.unpack_from(">" + code * cnt, init, io))
@@ -240,6 +259,10 @@ def parse_mat3(d, off, tex_names):
                 raw = None if v == sentinel else entry_bytes(table, v)
                 out.append(None if raw is None else unpack(raw))
             mat[field] = out[0] if field in SCALAR_TABLE_FIELDS else out
+        if is_mat4:
+            reserved = bytes(d[ie + INIT_SIZE_MAT3:ie + INIT_SIZE_MAT4])
+            if reserved != b"\0\0":
+                mat["mat4_reserved"] = reserved.hex()
         # resolve texture names
         tn = []
         for t in mat.pop("texNo"):
@@ -273,13 +296,25 @@ class _Table:
 
 def build_mat3(materials, names, tex_name_to_index):
     """Serialise materials into a complete MAT3 chunk (bytes)."""
+    return _build_material_chunk(materials, names, tex_name_to_index, "MAT3")
+
+
+def build_mat4(materials, names, tex_name_to_index):
+    """Serialise materials into a complete MAT4 chunk (TPHD)."""
+    return _build_material_chunk(materials, names, tex_name_to_index, "MAT4")
+
+
+def _build_material_chunk(materials, names, tex_name_to_index, version):
+    is_mat4 = version == "MAT4"
+    init_size = INIT_SIZE_MAT4 if is_mat4 else INIT_SIZE_MAT3
     tables = {name: _Table() for name, _ in TABLE_SLOTS}
     inits = bytearray()
     indirect = bytearray()
     default_ind = default_indirect()
+    uses_indirect = False
 
     for mat in materials:
-        init = bytearray(0x14C)
+        init = bytearray(init_size)
         m = dict(mat)
         tex_idx = []
         for name in m.get("texNames", [None] * 8):
@@ -290,6 +325,20 @@ def build_mat3(materials, names, tex_name_to_index):
                     raise J3DError(f"Texture '{name}' referenced by a material is not in the texture list")
                 tex_idx.append(tex_name_to_index[name])
         m["texNo"] = tex_idx
+        # Game files always carry all four swap-table entries.  A missing
+        # entry stored as 0xFFFF makes the engine's material setup reject or
+        # misconfigure the material, even when later TEV stages only reference
+        # table 0.  Fill absent slots with the identity mapping.
+        swap_tables = list(m.get("tevSwapTable") or [])
+        normalized_swap = []
+        for entry in swap_tables[:4]:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 4:
+                normalized_swap.append([int(v) for v in entry[:4]])
+            else:
+                normalized_swap.append([0, 1, 2, 3])
+        while len(normalized_swap) < 4:
+            normalized_swap.append([0, 1, 2, 3])
+        m["tevSwapTable"] = normalized_swap
 
         for field, io, cnt, code, table in INIT_FIELDS:
             val = m.get(field)
@@ -308,13 +357,26 @@ def build_mat3(materials, names, tex_name_to_index):
                 else:
                     idxs.append(tables[table].add(packer(v)))
             struct.pack_into(">" + code * cnt, init, io, *idxs)
+        if is_mat4:
+            reserved_hex = m.get("mat4_reserved")
+            if reserved_hex:
+                try:
+                    reserved = bytes.fromhex(str(reserved_hex))
+                except ValueError:
+                    reserved = b""
+                init[INIT_SIZE_MAT3:INIT_SIZE_MAT4] = reserved[:2].ljust(2, b"\0")
         inits += init
         ind = m.get("indirect")
-        indirect += bytes.fromhex(ind) if ind else default_ind
+        if ind:
+            uses_indirect = True
+            indirect += bytes.fromhex(ind)
+        else:
+            indirect += default_ind
 
     count = len(materials)
     # --- assemble the chunk
-    header_size = 0x0C + 4 * len(TABLE_SLOTS)
+    slot_count = len(TABLE_SLOTS) + (1 if is_mat4 else 0)
+    header_size = 0x0C + 4 * slot_count
     body = bytearray()
     offsets = [0] * len(TABLE_SLOTS)
 
@@ -329,7 +391,8 @@ def build_mat3(materials, names, tex_name_to_index):
     put("init", bytes(inits))
     put("remap", struct.pack(f">{count}H", *range(count)))
     put("names", write_string_table(names))
-    put("indirect", bytes(indirect))
+    if not is_mat4 or uses_indirect:
+        put("indirect", bytes(indirect))
     pending = []  # empty 'light' table: game files point it at the following table (offset != 0)
     for name, size in TABLE_SLOTS[4:]:
         raw = b"".join(tables[name].items)
@@ -340,6 +403,22 @@ def build_mat3(materials, names, tex_name_to_index):
         for p in pending:
             offsets[SLOT_INDEX[p]] = offsets[SLOT_INDEX[name]]
         pending = []
+
+    if is_mat4:
+        extra_offset = header_size + len(body)
+        chunk = bytearray(b"MAT4")
+        chunk += struct.pack(">IHH", 0, count, 0xFFFF)
+        chunk += struct.pack(f">{len(TABLE_SLOTS) + 1}I", *offsets, extra_offset)
+        chunk += body
+        # MAT4 stores a 20-byte zero prefix then a padding string up to the
+        # next 32-byte boundary.  The extra header offset points at its start.
+        chunk += b"\0" * 20
+        need = (-len(chunk)) % 32
+        if need:
+            repeats = (need + len(MAT4_PADDING_TEXT) - 1) // len(MAT4_PADDING_TEXT)
+            chunk += (MAT4_PADDING_TEXT * repeats)[:need]
+        struct.pack_into(">I", chunk, 4, len(chunk))
+        return bytes(chunk)
 
     chunk = bytearray(b"MAT3")
     chunk += struct.pack(">IHH", 0, count, 0xFFFF)
@@ -493,7 +572,7 @@ def default_material(texture_name=None, use_vertex_colors=False, mode=RENDER_OPA
             "u19": 0xFF,
         }] + [None] * 15,
         "tevSwapMode": [[0, 0, 0xFF, 0xFF]] + [None] * 15,
-        "tevSwapTable": [[0, 1, 2, 3]] + [None] * 3,
+        "tevSwapTable": [[0, 1, 2, 3] for _ in range(4)],
         "unknown12": [0xFFFF] * 12,
         "fog": default_fog(),
         "dither": 1,

@@ -62,6 +62,16 @@ def _flags10(texture):
     return flags[:4]
 
 
+def build_bti_stub(texture):
+    """Return a 32-byte TPHD header-only ``.bti`` stub for *texture*."""
+    full = build_bti(texture)
+    if len(full) < gx.TEXTURE_HEADER_SIZE:
+        raise J3DError(f"Texture '{texture.name}' has no BTI header")
+    header = gx.unpack_texture_header(full, 0)
+    stub_header = header._replace(data_offset=gx.TEXTURE_HEADER_SIZE)
+    return gx.pack_texture_header(stub_header)
+
+
 def build_bti(texture):
     """Return the bytes of a ``.bti`` file for *texture*.
 
