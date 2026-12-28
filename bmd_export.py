@@ -131,6 +131,10 @@ def export_bmd(context, filepath, scale=100.0, use_selection=True, apply_modifie
         len(mesh_objs) == 1 or
         any(o.data is not None and o.data.attributes.get("bmd_node") is not None
             for o in mesh_objs))
+    preserve_bls_normals = bool(bls_compatible) or any(
+        o.data is not None and o.data.shape_keys is not None
+        and len(o.data.shape_keys.key_blocks) > 1
+        for o in mesh_objs)
     bone_index = _build_joints(model, arm_obj, scale)
     joint_map = {}
     if arm_obj is not None:
@@ -175,9 +179,11 @@ def export_bmd(context, filepath, scale=100.0, use_selection=True, apply_modifie
             if mat is not None:
                 mats.register_material(mat)
     normal_updates = []
-    for obj in mesh_objs:
+    for source_id, obj in enumerate(mesh_objs):
         _export_mesh_object(model, obj, arm_obj, bone_index, mats, scale, apply_modifiers,
-                            context, normal_updates, joint_map, warn)
+                            context, normal_updates, joint_map, warn,
+                            preserve_bls_normals=preserve_bls_normals,
+                            source_id=source_id)
     if not model.meshes:
         raise ExportError("The selected meshes have no faces to export")
     _add_empty_shapes(model, mesh_objs, mats, joint_map)
@@ -192,7 +198,8 @@ def export_bmd(context, filepath, scale=100.0, use_selection=True, apply_modifie
         sv = arm_obj.get("bmd_sub_version")
         if sv:
             model.sub_version = bytes.fromhex(sv)
-    data = writer.write(model)
+    normal_report = {}
+    data = writer.write(model, normal_report=normal_report)
     gtx_payload = None
     gtx_path = None
     gmx_payload = None
@@ -217,17 +224,36 @@ def export_bmd(context, filepath, scale=100.0, use_selection=True, apply_modifie
             gmx_path = (os.path.join(gmx_dir, gmx_filename)
                         if gmx_dir else bmd_path + ".gmx")
             gmx_payload = gmx_export.build_gmx_from_bmd(data)
-    for obj, indices, position_offset, vertex_order in normal_updates:
+    normal_count = int(normal_report.get("normal_count", 0) or 0)
+    update_arrays = {}
+    for obj, source_id, position_offset, vertex_order, loop_count in normal_updates:
+        if vertex_order and normal_count > 0 and loop_count > 0:
+            update_arrays[source_id] = np.full(loop_count, -1, np.int32)
+    for source_id, loops, indices in normal_report.get("assignments", ()):
+        arr = update_arrays.get(source_id)
+        if arr is None:
+            continue
+        loops = np.asarray(loops, np.int64).reshape(-1)
+        indices = np.asarray(indices, np.int32).reshape(-1)
+        if len(indices) != len(loops):
+            continue
+        if len(loops) and (int(loops.min()) < 0 or int(loops.max()) >= len(arr)):
+            continue
+        arr[loops] = indices
+    for obj, source_id, position_offset, vertex_order, loop_count in normal_updates:
         if obj.data is None:
             continue
-        if indices is None:
+        indices = update_arrays.get(source_id)
+        if (not vertex_order or indices is None or
+                (len(indices) and int(indices.min()) < 0) or normal_count <= 0):
             bmd_metadata.clear_metadata(obj.data)
             continue
         try:
             bmd_metadata.write_metadata(
-                obj.data, indices, model.normal_count, source="export",
-                position_offset=position_offset, vertex_order=vertex_order)
+                obj.data, indices, normal_count, source="export",
+                position_offset=position_offset, vertex_order=True)
         except ValueError as exc:
+            bmd_metadata.clear_metadata(obj.data)
             warn(f"Object '{obj.name}': could not update normal metadata: {exc}")
 
     if write_bmd:
@@ -630,11 +656,14 @@ def _eval_mesh(obj, apply_modifiers, context):
 
 
 def _export_mesh_object(model, obj, arm_obj, bone_index, mats, scale, apply_modifiers, context,
-                        normal_updates=None, joint_map=None, warn=None):
+                        normal_updates=None, joint_map=None, warn=None,
+                        preserve_bls_normals=False, source_id=None):
     me, cleanup = _eval_mesh(obj, apply_modifiers, context)
     try:
         _export_mesh_data(model, obj, me, arm_obj, bone_index, mats, scale,
-                          normal_updates, joint_map, warn)
+                          normal_updates, joint_map, warn,
+                          preserve_bls_normals=preserve_bls_normals,
+                          source_id=source_id)
     finally:
         if cleanup:
             ev, disabled = cleanup
@@ -644,7 +673,8 @@ def _export_mesh_object(model, obj, arm_obj, bone_index, mats, scale, apply_modi
 
 
 def _export_mesh_data(model, obj, me, arm_obj, bone_index, mats, scale,
-                      normal_updates=None, joint_map=None, warn=None):
+                      normal_updates=None, joint_map=None, warn=None,
+                      preserve_bls_normals=False, source_id=None):
     me.calc_loop_triangles()
     nt = len(me.loop_triangles)
     if nt == 0:
@@ -693,12 +723,18 @@ def _export_mesh_data(model, obj, me, arm_obj, bone_index, mats, scale,
                     f"exporting without custom normals: {exc}")
 
     normal_indices = None
-    if normals is not None:
+    if normals is not None and preserve_bls_normals:
+        # BLS normal destinations address normal-array entries per vertex.
+        # Keep a vertex-owned normal layout whenever the model has shape keys.
         normal_indices, natural_count = bmd_metadata.natural_normal_layout(me)
         # Each object owns a separate slice of the global normal array; objects
         # are exported one after another, so their local indices must not collide.
         normal_indices = normal_indices + model.normal_count
         model.normal_count += natural_count
+    # Static models leave loop_normal_indices unset; writer.collect() deduplicates
+    # their stored-space normals globally across vertices and mesh objects.
+    # writer.write() reports the final layout so the same indices are stored in
+    # mesh metadata for the BLS exporter.
 
     # UV layers -> GX texcoord sets
     uv_layers = {}
@@ -806,6 +842,8 @@ def _export_mesh_data(model, obj, me, arm_obj, bone_index, mats, scale,
         if model.preserve_vertex_order:
             em.vertex_ids = (used + base_vertex).astype(np.int64)
         lp = tri_loops[sel].reshape(-1)
+        em.source_id = source_id
+        em.source_loops = lp
         if normals is not None:
             em.loop_normals = normals[lp]
             if normal_indices is not None:
@@ -840,9 +878,10 @@ def _export_mesh_data(model, obj, me, arm_obj, bone_index, mats, scale,
         vertex_order = bool(model.preserve_vertex_order and same_geometry)
         normal_updates.append((
             obj,
-            normal_indices.copy() if vertex_order and normal_indices is not None else None,
+            source_id,
             base_vertex if vertex_order else 0,
             vertex_order,
+            len(me.loops),
         ))
 
 
@@ -985,8 +1024,8 @@ def _texture_data_group(tex):
         return None
     digest = hashlib.blake2b(digest_size=8)
     digest.update(f"{int(tex.format)}:{int(tex.mip_count)}:"
-                  f"{int(tex.transparency)}:{int(tex.pal_enabled)}:"
-                  f"{int(tex.pal_format)}:{int(tex.pal_count)}".encode("ascii"))
+                  f"{int(tex.pal_enabled)}:{int(tex.pal_format)}:"
+                  f"{int(tex.pal_count)}".encode("ascii"))
     digest.update(payload)
     digest.update(palette)
     return digest.hexdigest()

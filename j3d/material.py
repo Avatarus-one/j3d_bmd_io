@@ -308,7 +308,9 @@ def _build_material_chunk(materials, names, tex_name_to_index, version):
     is_mat4 = version == "MAT4"
     init_size = INIT_SIZE_MAT4 if is_mat4 else INIT_SIZE_MAT3
     tables = {name: _Table() for name, _ in TABLE_SLOTS}
-    inits = bytearray()
+    init_entries = []
+    init_lookup = {}
+    remap = []
     indirect = bytearray()
     default_ind = default_indirect()
     uses_indirect = False
@@ -365,7 +367,13 @@ def _build_material_chunk(materials, names, tex_name_to_index, version):
                 except ValueError:
                     reserved = b""
                 init[INIT_SIZE_MAT3:INIT_SIZE_MAT4] = reserved[:2].ljust(2, b"\0")
-        inits += init
+        init_bytes = bytes(init)
+        init_index = init_lookup.get(init_bytes)
+        if init_index is None:
+            init_index = len(init_entries)
+            init_lookup[init_bytes] = init_index
+            init_entries.append(init_bytes)
+        remap.append(init_index)
         ind = m.get("indirect")
         if ind:
             uses_indirect = True
@@ -388,8 +396,8 @@ def _build_material_chunk(materials, names, tex_name_to_index, version):
         offsets[SLOT_INDEX[slot_name]] = header_size + len(body)
         body.extend(raw)
 
-    put("init", bytes(inits))
-    put("remap", struct.pack(f">{count}H", *range(count)))
+    put("init", b"".join(init_entries))
+    put("remap", struct.pack(f">{count}H", *remap))
     put("names", write_string_table(names))
     if not is_mat4 or uses_indirect:
         put("indirect", bytes(indirect))

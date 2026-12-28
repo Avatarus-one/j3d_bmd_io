@@ -7,6 +7,7 @@ offset presets, the bone-picking math and the weight tools.
 
 from __future__ import annotations
 
+import json
 import math
 from collections import defaultdict
 
@@ -324,6 +325,458 @@ def _detach_attached_armatures(armatures):
             _detach_armature_object(armature)
             detached.append(armature)
     return detached
+
+
+# ---------------------------------------------------------------------------
+# Rest-pose display for attached models while editing an armature
+# ---------------------------------------------------------------------------
+
+# Editing an armature shows its own mesh at rest, but Blender keeps the pose
+# evaluation alive for constraints and other armatures.  Attached models would
+# therefore stay in their animated pose and at the animated bone location while
+# the edited model is at rest.  While any BMD armature is in Edit Mode, put its
+# attached descendants into Rest Position and make constraints that target the
+# edited armature read its live Edit Bone matrices instead of the pose bones.
+# Everything is restored as soon as Edit Mode ends (or before saving).
+_ATTACH_EDIT_REST_CONSTRAINTS = {}
+_ATTACH_EDIT_REST_POSES = {}
+_ATTACH_EDIT_REST_SYNCING = False
+_ATTACH_EDIT_REST_SUSPENDED = False
+# Persistent markers keep the original values recoverable if a file is saved
+# while temporary rest display is active (autosave, crash recovery, etc.).
+_ATTACH_EDIT_REST_POSE_PROP = "_bmd_attach_edit_rest_pose_position"
+_ATTACH_EDIT_REST_INVERSE_PROP = "_bmd_attach_edit_rest_inverses"
+
+
+def _attach_edit_rest_matrices_match(first, second, tolerance=1e-6):
+    for row_first, row_second in zip(first, second):
+        for value_first, value_second in zip(row_first, row_second):
+            if abs(value_first - value_second) > tolerance:
+                return False
+    return True
+
+
+def _attach_edit_rest_matrix_list(matrix):
+    return [float(matrix[row][col])
+            for row in range(4) for col in range(4)]
+
+
+def _attach_edit_rest_matrix_from_list(values):
+    if not isinstance(values, (list, tuple)) or len(values) != 16:
+        return None
+    try:
+        return Matrix([
+            [float(values[row * 4 + col]) for col in range(4)]
+            for row in range(4)
+        ])
+    except (TypeError, ValueError):
+        return None
+
+
+def _attach_edit_rest_inverse_markers(source):
+    raw = source.get(_ATTACH_EDIT_REST_INVERSE_PROP)
+    if not raw:
+        return {}
+    try:
+        markers = json.loads(str(raw))
+    except (TypeError, ValueError):
+        return {}
+    return markers if isinstance(markers, dict) else {}
+
+
+def _write_attach_edit_rest_inverse_markers(source, markers):
+    try:
+        if markers:
+            source[_ATTACH_EDIT_REST_INVERSE_PROP] = json.dumps(markers)
+        elif _ATTACH_EDIT_REST_INVERSE_PROP in source:
+            del source[_ATTACH_EDIT_REST_INVERSE_PROP]
+    except Exception:
+        pass
+
+
+def _mark_attach_edit_rest_inverse(source, constraint_name, original):
+    markers = _attach_edit_rest_inverse_markers(source)
+    markers[constraint_name] = _attach_edit_rest_matrix_list(original)
+    _write_attach_edit_rest_inverse_markers(source, markers)
+
+
+def _clear_attach_edit_rest_inverse_marker(source, constraint_name):
+    markers = _attach_edit_rest_inverse_markers(source)
+    if constraint_name not in markers:
+        return
+    markers.pop(constraint_name, None)
+    _write_attach_edit_rest_inverse_markers(source, markers)
+
+
+def _mark_attach_edit_rest_pose(data, original):
+    try:
+        data[_ATTACH_EDIT_REST_POSE_PROP] = str(original)
+    except Exception:
+        pass
+
+
+def _clear_attach_edit_rest_pose_marker(data):
+    try:
+        if _ATTACH_EDIT_REST_POSE_PROP in data:
+            del data[_ATTACH_EDIT_REST_POSE_PROP]
+    except Exception:
+        pass
+
+
+def _recover_attach_edit_rest_markers():
+    """Restore original values left behind by a file saved during Edit Mode."""
+    global _ATTACH_EDIT_REST_SYNCING
+    if _ATTACH_EDIT_REST_SYNCING:
+        return
+    _ATTACH_EDIT_REST_SYNCING = True
+    try:
+        for data in bpy.data.armatures:
+            if _ATTACH_EDIT_REST_POSE_PROP not in data:
+                continue
+            original = str(data.get(_ATTACH_EDIT_REST_POSE_PROP) or "")
+            _clear_attach_edit_rest_pose_marker(data)
+            if (original in {"POSE", "REST"}
+                    and data.pose_position != original):
+                data.pose_position = original
+
+        for source in bpy.data.objects:
+            if (source.type != "ARMATURE"
+                    or _ATTACH_EDIT_REST_INVERSE_PROP not in source):
+                continue
+            markers = _attach_edit_rest_inverse_markers(source)
+            _write_attach_edit_rest_inverse_markers(source, {})
+            for name, values in markers.items():
+                constraint = source.constraints.get(str(name))
+                if constraint is None or not hasattr(constraint, "inverse_matrix"):
+                    continue
+                original = _attach_edit_rest_matrix_from_list(values)
+                if original is not None:
+                    constraint.inverse_matrix = original
+    except Exception:
+        pass
+    finally:
+        _ATTACH_EDIT_REST_SYNCING = False
+
+
+def _edited_armatures():
+    view_layer = getattr(bpy.context, "view_layer", None)
+    objects = (view_layer.objects if view_layer is not None
+               else bpy.data.objects)
+    edited = []
+    for obj in objects:
+        try:
+            if obj.type == "ARMATURE" and obj.mode == "EDIT":
+                edited.append(obj)
+        except Exception:
+            pass
+    return edited
+
+
+def _mesh_edit_target_armatures(edited):
+    """Armatures whose mesh is being edited (their modifier shows rest)."""
+    view_layer = getattr(bpy.context, "view_layer", None)
+    objects = (view_layer.objects if view_layer is not None
+               else bpy.data.objects)
+    edited_pointers = {armature.as_pointer() for armature in edited}
+    targets = []
+    seen = set()
+    for obj in objects:
+        try:
+            if obj.type != "MESH" or obj.mode != "EDIT":
+                continue
+            armature = bc.target_armature(obj)
+            if armature is None or armature.type != "ARMATURE":
+                continue
+            pointer = armature.as_pointer()
+            if pointer in edited_pointers or pointer in seen:
+                continue
+            seen.add(pointer)
+            targets.append(armature)
+        except Exception:
+            pass
+    return targets
+
+
+def _attach_descendant_armatures(edited):
+    """Armatures attached directly or transitively to *edited*."""
+    children = defaultdict(list)
+    for obj in bpy.data.objects:
+        if obj.type != "ARMATURE":
+            continue
+        constraint = _attach_constraint(obj)
+        if constraint is None:
+            continue
+        target = constraint.target
+        if target is None or target.type != "ARMATURE":
+            continue
+        children[target.as_pointer()].append(obj)
+
+    seen = {armature.as_pointer() for armature in edited}
+    descendants = []
+    stack = list(edited)
+    while stack:
+        current = stack.pop()
+        for child in children.get(current.as_pointer(), ()):
+            pointer = child.as_pointer()
+            if pointer in seen:
+                continue
+            seen.add(pointer)
+            descendants.append(child)
+            stack.append(child)
+    return descendants
+
+
+def _restore_attach_edit_rest():
+    """Undo the temporary Edit Mode rest display changes."""
+    global _ATTACH_EDIT_REST_SYNCING
+    if _ATTACH_EDIT_REST_SYNCING:
+        return
+    _ATTACH_EDIT_REST_SYNCING = True
+    try:
+        for key in list(_ATTACH_EDIT_REST_CONSTRAINTS):
+            state = _ATTACH_EDIT_REST_CONSTRAINTS.pop(key)
+            source = bpy.data.objects.get(state["source"])
+            if source is None or source.type != "ARMATURE":
+                continue
+            constraint = source.constraints.get(state["constraint"])
+            if constraint is not None and hasattr(constraint, "inverse_matrix"):
+                if not _attach_edit_rest_matrices_match(
+                        constraint.inverse_matrix, state["original"]):
+                    constraint.inverse_matrix = state["original"]
+            _clear_attach_edit_rest_inverse_marker(source, state["constraint"])
+
+        for name in list(_ATTACH_EDIT_REST_POSES):
+            original = _ATTACH_EDIT_REST_POSES.pop(name)
+            data = bpy.data.armatures.get(name)
+            if data is None:
+                continue
+            if data.pose_position != original:
+                data.pose_position = original
+            _clear_attach_edit_rest_pose_marker(data)
+    finally:
+        _ATTACH_EDIT_REST_SYNCING = False
+
+
+@bpy.app.handlers.persistent
+def _sync_attach_edit_rest(_scene=None, _depsgraph=None):
+    """Keep attached models in rest pose while their parent armature is edited."""
+    global _ATTACH_EDIT_REST_SYNCING
+    if _ATTACH_EDIT_REST_SYNCING or _ATTACH_EDIT_REST_SUSPENDED:
+        return
+
+    view_layer = getattr(bpy.context, "view_layer", None)
+    active = getattr(view_layer.objects, "active", None) if view_layer else None
+    if not _ATTACH_EDIT_REST_CONSTRAINTS and not _ATTACH_EDIT_REST_POSES:
+        if (active is None or active.mode != "EDIT"
+                or active.type not in {"ARMATURE", "MESH"}):
+            return
+
+    _ATTACH_EDIT_REST_SYNCING = True
+    try:
+        edited = _edited_armatures()
+        edited_pointers = {armature.as_pointer() for armature in edited}
+        edited_data_names = {
+            armature.data.name for armature in edited
+            if armature.data is not None
+        }
+        mesh_targets = _mesh_edit_target_armatures(edited)
+        descendants = _attach_descendant_armatures(edited + mesh_targets)
+
+        # Put every attached descendant in Rest Position so its own animation
+        # no longer deforms it while the edited parent is shown at rest.  When
+        # editing a mesh, Blender shows that mesh's rest shape, so also put its
+        # armature into Rest Position; unlike Edit Mode on an armature this
+        # works in Object Mode and makes direct attachments follow rest bones.
+        wanted_poses = {}
+        if descendants:
+            for armature in mesh_targets:
+                data = armature.data
+                if data is None or data.name in edited_data_names:
+                    continue
+                wanted_poses[data.name] = data
+        for source in descendants:
+            data = source.data
+            if (data is None or source.mode == "EDIT"
+                    or data.name in edited_data_names):
+                continue
+            wanted_poses[data.name] = data
+
+        for name in list(_ATTACH_EDIT_REST_POSES):
+            if name in wanted_poses:
+                continue
+            original = _ATTACH_EDIT_REST_POSES.pop(name)
+            data = bpy.data.armatures.get(name)
+            if data is None:
+                continue
+            if data.pose_position != original:
+                data.pose_position = original
+            _clear_attach_edit_rest_pose_marker(data)
+
+        for name, data in wanted_poses.items():
+            if name not in _ATTACH_EDIT_REST_POSES:
+                original = data.pose_position
+                if original == "REST":
+                    continue
+                _ATTACH_EDIT_REST_POSES[name] = original
+                _mark_attach_edit_rest_pose(data, original)
+            if data.pose_position != "REST":
+                data.pose_position = "REST"
+
+        # A Child Of constraint targeting an armature in Edit Mode still reads
+        # the animated pose bone.  Fold the pose->edit difference into its
+        # inverse so it follows the live Edit Bone instead.  Descendants of
+        # those armatures already follow their parent's Rest Position.
+        needed = set()
+        for source in bpy.data.objects:
+            if source.type != "ARMATURE":
+                continue
+            for constraint in source.constraints:
+                if (not _is_bmd_attach_constraint(source, constraint)
+                        or constraint.type != "CHILD_OF"):
+                    continue
+                target = constraint.target
+                if (target is None or target.type != "ARMATURE"
+                        or target.as_pointer() not in edited_pointers):
+                    continue
+                bone_name = constraint.subtarget
+                pose_bone = (target.pose.bones.get(bone_name)
+                             if bone_name else None)
+                edit_bone = (target.data.edit_bones.get(bone_name)
+                             if bone_name else None)
+                data_bone = (target.data.bones.get(bone_name)
+                             if bone_name else None)
+                if pose_bone is None or edit_bone is None:
+                    continue
+                key = (source.name, constraint.name)
+                state = _ATTACH_EDIT_REST_CONSTRAINTS.get(key)
+                if state is not None:
+                    original = state["original"]
+                else:
+                    original = constraint.inverse_matrix.copy()
+                    _ATTACH_EDIT_REST_CONSTRAINTS[key] = {
+                        "source": source.name,
+                        "constraint": constraint.name,
+                        "original": original,
+                    }
+                    _mark_attach_edit_rest_inverse(
+                        source, constraint.name, original)
+                rest_matrix = None
+                if getattr(edit_bone, "is_valid", True):
+                    try:
+                        rest_matrix = edit_bone.matrix.copy()
+                    except Exception:
+                        rest_matrix = None
+                if rest_matrix is None and data_bone is not None:
+                    rest_matrix = data_bone.matrix_local.copy()
+                if rest_matrix is None:
+                    continue
+                desired = (pose_bone.matrix.inverted() @ rest_matrix
+                           @ original)
+                needed.add(key)
+                if not _attach_edit_rest_matrices_match(
+                        constraint.inverse_matrix, desired):
+                    constraint.inverse_matrix = desired
+
+        for key in list(_ATTACH_EDIT_REST_CONSTRAINTS):
+            if key in needed:
+                continue
+            state = _ATTACH_EDIT_REST_CONSTRAINTS.pop(key)
+            source = bpy.data.objects.get(state["source"])
+            if source is None or source.type != "ARMATURE":
+                continue
+            constraint = source.constraints.get(state["constraint"])
+            if constraint is not None and hasattr(constraint, "inverse_matrix"):
+                if not _attach_edit_rest_matrices_match(
+                        constraint.inverse_matrix, state["original"]):
+                    constraint.inverse_matrix = state["original"]
+            _clear_attach_edit_rest_inverse_marker(source, state["constraint"])
+    except Exception:
+        # Handlers must never interrupt depsgraph evaluation.
+        pass
+    finally:
+        _ATTACH_EDIT_REST_SYNCING = False
+
+
+@bpy.app.handlers.persistent
+def _attach_edit_rest_save_pre(*_args):
+    global _ATTACH_EDIT_REST_SUSPENDED
+    _ATTACH_EDIT_REST_SUSPENDED = True
+    _restore_attach_edit_rest()
+
+
+@bpy.app.handlers.persistent
+def _attach_edit_rest_save_post(*_args):
+    global _ATTACH_EDIT_REST_SUSPENDED
+    _ATTACH_EDIT_REST_SUSPENDED = False
+    _sync_attach_edit_rest()
+
+
+@bpy.app.handlers.persistent
+def _attach_edit_rest_save_post_fail(*_args):
+    global _ATTACH_EDIT_REST_SUSPENDED
+    _ATTACH_EDIT_REST_SUSPENDED = False
+    _sync_attach_edit_rest()
+
+
+def _attach_edit_rest_handlers():
+    return (
+        ("depsgraph_update_post", _sync_attach_edit_rest),
+        ("save_pre", _attach_edit_rest_save_pre),
+        ("save_post", _attach_edit_rest_save_post),
+        ("save_post_fail", _attach_edit_rest_save_post_fail),
+        ("load_post", _attach_edit_rest_load_post),
+        ("undo_post", _attach_edit_rest_undo_post),
+        ("redo_post", _attach_edit_rest_undo_post),
+    )
+
+
+def _ensure_attach_edit_rest_handlers():
+    for handler_name, handler in _attach_edit_rest_handlers():
+        handler_list = getattr(bpy.app.handlers, handler_name, None)
+        if handler_list is not None and handler not in handler_list:
+            handler_list.append(handler)
+
+
+@bpy.app.handlers.persistent
+def _attach_edit_rest_load_post(*_args):
+    global _ATTACH_EDIT_REST_SUSPENDED
+    _ATTACH_EDIT_REST_SUSPENDED = False
+    _ATTACH_EDIT_REST_CONSTRAINTS.clear()
+    _ATTACH_EDIT_REST_POSES.clear()
+    # Re-attach every handler in case Blender dropped non-persistent ones while
+    # loading the file, then recover any values saved during temporary Rest.
+    _ensure_attach_edit_rest_handlers()
+    _recover_attach_edit_rest_markers()
+    _sync_attach_edit_rest()
+
+
+@bpy.app.handlers.persistent
+def _attach_edit_rest_undo_post(*_args):
+    _sync_attach_edit_rest()
+
+
+def install_attach_edit_rest():
+    """Install the handlers that keep attachments at rest in Edit Mode."""
+    global _ATTACH_EDIT_REST_SUSPENDED
+    _ATTACH_EDIT_REST_SUSPENDED = False
+    _ensure_attach_edit_rest_handlers()
+    _recover_attach_edit_rest_markers()
+    _sync_attach_edit_rest()
+
+
+def uninstall_attach_edit_rest():
+    """Remove the Edit Mode handlers and restore any temporary changes."""
+    global _ATTACH_EDIT_REST_SUSPENDED
+    _restore_attach_edit_rest()
+    _ATTACH_EDIT_REST_SUSPENDED = False
+    for handler_name, handler in _attach_edit_rest_handlers():
+        handler_list = getattr(bpy.app.handlers, handler_name, None)
+        if handler_list is None:
+            continue
+        try:
+            handler_list.remove(handler)
+        except ValueError:
+            pass
 
 
 # J3D joint-space transforms for the attachment presets.  Translations are in
@@ -921,9 +1374,14 @@ def set_scene_30_fps(context):
 # influences per vertex and normalizes the survivors.  ``Quantize Weights``
 # snaps weights to a ``1 / steps`` lattice and normalizes them.
 #
+# Targets use the same BMD model resolution as the Import / Export and other
+# sidebar panels: the active model has priority and an unrelated active mesh or
+# armature blocks the target.  All other selected BMD models are collected too,
+# so multi-selection of models/meshes still processes every selected model.
 # In mesh Edit Mode both tools only touch selected vertices (which includes
-# the vertices of selected edges and faces).  In every other mode they process
-# all vertices of the selected mesh objects.
+# the vertices of selected edges and faces) of the edited BMD model meshes.
+# Otherwise they process all vertices of every BMD mesh belonging to the
+# targeted models.
 # ---------------------------------------------------------------------------
 
 def prune_weights(weights, threshold, max_weights):
@@ -973,21 +1431,91 @@ def quantize_weights(weights, steps):
     return {group: unit / steps for group, unit in units.items() if unit > 0}
 
 
+def _weight_target_models(context):
+    """Unique BMD model owners targeted by the current selection.
+
+    Mirrors the sidebar panel target rules: the active object has priority and
+    an unrelated active mesh/armature blocks targeting.  Other selected BMD
+    models are kept as additional targets so multi-selection keeps working.
+    """
+    active = getattr(context, "active_object", None)
+    active_model = _model_target(active)
+    if (active is not None and active.type in {"MESH", "ARMATURE"}
+            and active_model is None):
+        return []
+
+    targets = []
+
+    def add(obj):
+        model = _model_target(obj)
+        if model is not None and model not in targets:
+            targets.append(model)
+
+    if active_model is not None:
+        add(active)
+    for obj in getattr(context, "selected_objects", ()) or ():
+        add(obj)
+    return targets
+
+
+def _weight_model_meshes(context, model):
+    """BMD meshes that belong to one sidebar target *model*."""
+    if model is None:
+        return []
+    if model.type == "MESH":
+        return [model] if bc.is_bmd_object(model) else []
+    if model.type != "ARMATURE":
+        return []
+
+    scene = getattr(context, "scene", None)
+    objects = (scene.objects if scene is not None else bpy.data.objects)
+    meshes = [
+        obj for obj in objects
+        if (obj.type == "MESH" and bc.is_bmd_object(obj)
+            and bc.target_armature(obj) is model)
+    ]
+    meshes.sort(key=lambda obj: (
+        obj.get("bmd_shape_index", 1e9),
+        obj.get("bmd_order", 1e9),
+        obj.name,
+    ))
+    return meshes
+
+
 def weight_tool_targets(context):
     """``[(object, edit_mode)]`` that the weight tools should process.
 
-    In mesh Edit Mode this is every mesh being edited (only their selected
-    vertices are touched).  Everywhere else it is every selected mesh object
-    (all vertices are processed).
+    In mesh Edit Mode this is every edited mesh that belongs to a BMD model
+    target (only their selected vertices are touched); multi-object Edit Mode
+    is preserved.  Otherwise it is every BMD mesh belonging to the models
+    targeted by the same active/selected model resolution as the sidebar
+    panels, including every selected model.
     """
+    active = getattr(context, "active_object", None)
+    active_model = _model_target(active)
+    if (active is not None and active.type in {"MESH", "ARMATURE"}
+            and active_model is None):
+        return []
+
     if getattr(context, "mode", "") == "EDIT_MESH":
         edited = [obj for obj in (getattr(context, "objects_in_mode", None) or ())
-                  if obj.type == "MESH"]
+                  if obj.type == "MESH" and _model_target(obj) is not None]
         if edited:
             return [(obj, True) for obj in edited]
-    selected = [obj for obj in (getattr(context, "selected_objects", None) or ())
-                if obj.type == "MESH"]
-    return [(obj, False) for obj in selected]
+
+    targets = _weight_target_models(context)
+    if active_model is not None and active_model not in targets:
+        targets.insert(0, active_model)
+    meshes = []
+    seen = set()
+    for model in targets:
+        for obj in _weight_model_meshes(context, model):
+            pointer = obj.as_pointer()
+            if pointer in seen:
+                continue
+            seen.add(pointer)
+            meshes.append((obj, False))
+    return meshes
 
 
 def _apply_weight_object_mode(obj, transform):

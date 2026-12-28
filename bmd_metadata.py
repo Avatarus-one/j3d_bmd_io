@@ -42,9 +42,11 @@ def topology_hash(mesh):
 def natural_normal_layout(mesh):
     """Return ``(per-corner normal indices, normal count)`` from the mesh.
 
-    Corners are grouped by ``(vertex, rounded normal)``.  This is the canonical
-    layout used when no BMD metadata is available; both the BMD and the BLS
-    exporters use it so they address the same normal array.
+    Corners are grouped by ``(vertex, rounded normal)``, so every normal index
+    belongs to one vertex.  This is the canonical fallback for BLS export when
+    BMD metadata is unavailable, and the BMD exporter uses it for models with
+    shape keys.  Static BMD models without shape keys may instead share equal
+    normals globally in the writer.
     """
     count = len(mesh.loops)
 

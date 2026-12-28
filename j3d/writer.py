@@ -29,6 +29,8 @@ class ExportMesh:
         self.vertex_ids = None       # (V,) global position ids (preserve_vertex_order)
         self.loop_normals = None     # (3T,3)
         self.loop_normal_indices = None  # (3T,) indices into the global normal array
+        self.source_id = None        # exporter-side mesh object id (for metadata)
+        self.source_loops = None     # (3T,) original mesh loop ids for each exported corner
         self.loop_colors = [None, None]  # (3T,4) 0..1
         self.loop_uvs = [None] * 8   # (3T,2) GX convention
         self.sort_key = 0            # export order of shapes (original shape index)
@@ -167,7 +169,7 @@ def _build_hierarchy(joints, nodes_by_joint):
     return out
 
 
-def write(model):
+def write(model, normal_report=None):
     profile = str(getattr(model, "profile", "GC") or "GC")
     joints = model.joints
     if not joints:
@@ -463,12 +465,14 @@ def write(model):
             attr_lists += raw_attr
         attr_off = attr_lookup[raw_attr]
 
-        # greedy packet splitting by distinct draw matrices
-        # cluster faces that share draw matrices so that packets stay few and small
-        face_sorted = np.sort(face_draw, axis=1)
-        face_order = np.lexsort(face_sorted.T[::-1])
+        # Greedy packet splitting by distinct draw matrices.  Keep the mesh's
+        # natural face order: consecutive faces are usually the original
+        # contiguous strips, so this produces fewer packets and fewer, longer
+        # triangle strips than sorting by draw matrix ids.  The union check
+        # still keeps every packet within MAX_PACKET_MATRICES.
+        face_order = range(len(faces))
         packets, cur, cur_set = [], [], set()
-        for f in face_order.tolist():
+        for f in face_order:
             fs = set(face_draw[f].tolist())
             if (len(cur_set | fs) > MAX_PACKET_MATRICES
                     or len(cur) >= MAX_PACKET_FACES):
@@ -707,6 +711,19 @@ def write(model):
     for c in chunks:
         out += c
     validate_engine_layout(bytes(out))
+    if normal_report is not None:
+        normal_report.clear()
+        normal_report["normal_count"] = 0 if nrm is None else int(len(nrm[0]))
+        assignments = []
+        if nrm is not None:
+            for mi, indices in nrm[1].items():
+                mesh = model.meshes[mi]
+                source_id = getattr(mesh, "source_id", None)
+                source_loops = getattr(mesh, "source_loops", None)
+                if source_id is None or source_loops is None:
+                    continue
+                assignments.append((int(source_id), source_loops, indices))
+        normal_report["assignments"] = assignments
     return bytes(out)
 
 

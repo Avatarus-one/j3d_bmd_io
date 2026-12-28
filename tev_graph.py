@@ -72,6 +72,11 @@ def _apply_node_color(node):
 
 _BUILDING = False
 _IN_TREE_UPDATE = False
+# True while the add-on is registering/unregistering its custom node classes.
+# Blender turns those nodes into NodeUndefined during class unregistration and
+# may run BMDTevTree.update in that state; treating those nodes as user-deleted
+# helpers would erase material matrices, swap tables and indirect data.
+_LIFECYCLE_SUSPENDED = False
 
 
 @contextmanager
@@ -1644,7 +1649,7 @@ def _apply_stage_mute_state(frame, color_muted, alpha_muted, tree=None):
 def _sync_stage_mute_from_tree(tree):
     """Propagate native node/frame Mute toggles across Stage branches."""
     if (tree is None or _BUILDING or _REPAIRING or _IN_TREE_UPDATE
-            or _undo_active()):
+            or _undo_active() or _LIFECYCLE_SUSPENDED):
         return False
     changed_stages = set()
     any_used = bool(tree.get(_STAGE_MUTE_USED_PROP, 0))
@@ -1747,6 +1752,9 @@ def flush_mute_trace_refresh():
 def _mute_trace_flush_timer():
     """Flush deferred pin visibility on the next event-loop tick (0 ms)."""
     global _MUTE_FLUSH_PENDING
+    if _LIFECYCLE_SUSPENDED:
+        _MUTE_FLUSH_PENDING = False
+        return None
     if _BUILDING or _REPAIRING or _undo_active():
         return 0.02
     _MUTE_FLUSH_PENDING = False
@@ -5509,6 +5517,8 @@ def _reindex_tev_tree_after_delete(tree, material, deleted):
 
 def _absorb_deleted_stage_frames(tree, model, material):
     """Delete TEV stages whose frames were removed by the user."""
+    if _LIFECYCLE_SUSPENDED:
+        return False
     if tree is None or model is None or material is None:
         return False
     data = bm.material_data(material)
@@ -7294,7 +7304,7 @@ def _follow_active_material(create=False):
     selection changes, and pinned editors never follow.
     """
     global _FOLLOWING
-    if _FOLLOWING or _BUILDING or _undo_active():
+    if _FOLLOWING or _BUILDING or _undo_active() or _LIFECYCLE_SUSPENDED:
         return True
     editors = _node_editor_trees()
     if not editors:
@@ -7369,7 +7379,7 @@ def _follow_active_material(create=False):
 def _request_follow():
     """Run the follow check once, outside the current RNA/depsgraph callback."""
     global _FOLLOW_PENDING
-    if _FOLLOW_PENDING:
+    if _FOLLOW_PENDING or _LIFECYCLE_SUSPENDED:
         return
     _FOLLOW_PENDING = True
 
@@ -7390,7 +7400,7 @@ def _request_follow():
 
 @bpy.app.handlers.persistent
 def _tev_follow_depsgraph(*_args):
-    if _BUILDING or _undo_active():
+    if _BUILDING or _undo_active() or _LIFECYCLE_SUSPENDED:
         return
     try:
         _follow_active_material(create=False)
@@ -7432,6 +7442,10 @@ def _open_tev_trees():
             if tree is not None and tree.bl_idname == TREE_IDNAME:
                 found.append(tree)
     return found
+
+
+def _lifecycle_suspended():
+    return bool(_LIFECYCLE_SUSPENDED)
 
 
 def _tree_model(tree):
@@ -7633,6 +7647,8 @@ def _absorb_matrix_node_edits(tree, model, material):
     stage input pins bind the helper, changes are written to MAT3, and losing
     the links detaches it.  A Swap Table may bind Texture, Raster or both.
     """
+    if _LIFECYCLE_SUSPENDED:
+        return model, False
     global _REPAIRING
     previous_repairing = _REPAIRING
     _REPAIRING = True
@@ -7949,6 +7965,8 @@ _INDIRECT_HELPER_TYPES = {
 
 def _absorb_indirect_node_edits(tree, model, material):
     """Apply user edits on Indirect Effect/Map/Matrix helper nodes."""
+    if _LIFECYCLE_SUSPENDED:
+        return model, False
     global _REPAIRING
     previous_repairing = _REPAIRING
     _REPAIRING = True
@@ -8270,7 +8288,7 @@ def _sync_material_from_tree_update(tree):
     """
     global _IN_TREE_UPDATE
     if (tree is None or _BUILDING or _REPAIRING or _IN_TREE_UPDATE
-            or _undo_active()):
+            or _undo_active() or _LIFECYCLE_SUSPENDED):
         return False
     if getattr(bm, "_UNDO_CLEANUP_RUNNING", False):
         return False
@@ -8367,7 +8385,7 @@ def _sync_material_from_tree_update(tree):
 
 def _repair_tree(tree, model):
     global _REPAIRING
-    if tree is None or model is None or _REPAIRING:
+    if tree is None or model is None or _REPAIRING or _LIFECYCLE_SUSPENDED:
         return
     material = bpy.data.materials.get(str(tree.get("bmd_material", "") or ""))
     data = bm.material_data(material) if material is not None else None
@@ -8546,7 +8564,7 @@ _HELPER_PARENT_WATCHDOG = False
 def _helper_parent_watchdog():
     """Catch node drops into frames that emit no tree/depsgraph update."""
     global _HELPER_PARENT_WATCHDOG
-    if not _HELPER_PARENT_WATCHDOG:
+    if not _HELPER_PARENT_WATCHDOG or _LIFECYCLE_SUSPENDED:
         return None
     try:
         if not (_BUILDING or _REPAIRING or _undo_active()
@@ -8581,6 +8599,9 @@ def _start_helper_parent_watchdog():
 
 def _structure_guard_tick():
     global _STRUCTURE_PENDING
+    if _LIFECYCLE_SUSPENDED:
+        _STRUCTURE_PENDING = False
+        return None
     if _BUILDING or _REPAIRING:
         _STRUCTURE_PENDING = False
         return None
@@ -8632,6 +8653,8 @@ def _structure_guard_tick():
 
 def _request_structure_guard():
     global _STRUCTURE_PENDING
+    if _LIFECYCLE_SUSPENDED:
+        return
     try:
         registered = bool(bpy.app.timers.is_registered(_structure_guard_tick))
     except Exception:
@@ -8649,7 +8672,7 @@ def _request_structure_guard():
 
 @bpy.app.handlers.persistent
 def _tev_structure_guard(*_args):
-    if _BUILDING or _undo_active() or _REPAIRING:
+    if _BUILDING or _undo_active() or _REPAIRING or _LIFECYCLE_SUSPENDED:
         return
     for tree in _open_tev_trees():
         if any(_helper_parent_is_invalid(node) for node in tree.nodes):
@@ -8671,7 +8694,7 @@ def _tev_structure_restored(*_args):
 
 
 def _tev_follow_msgbus(*_args):
-    if _BUILDING or _undo_active():
+    if _BUILDING or _undo_active() or _LIFECYCLE_SUSPENDED:
         return
     _request_follow()
 
@@ -8702,6 +8725,8 @@ def _ensure_all_material_graphs():
 
 @bpy.app.handlers.persistent
 def _tev_follow_load(*_args):
+    if _LIFECYCLE_SUSPENDED:
+        return
     # MsgBus subscriptions are not saved in .blend files.
     _subscribe_active_material_index()
     _ensure_all_material_graphs()
@@ -12712,7 +12737,11 @@ _CLASSES = (
 
 
 def register():
-    global _DRAW_HANDLE
+    global _DRAW_HANDLE, _LIFECYCLE_SUSPENDED
+    # Registering the custom node classes can trigger BMDTevTree.update while
+    # some node types are still undefined.  Keep the tree sync suspended until
+    # all classes and handlers are back in place.
+    _LIFECYCLE_SUSPENDED = True
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     handlers = bpy.app.handlers.depsgraph_update_post
@@ -12737,14 +12766,20 @@ def register():
                 _tev_editor_draw, (), "WINDOW", "POST_VIEW")
         except Exception:
             _DRAW_HANDLE = None
+    _LIFECYCLE_SUSPENDED = False
 
 
 def unregister():
-    global _DRAW_HANDLE, _HELPER_PARENT_WATCHDOG
+    global _DRAW_HANDLE, _HELPER_PARENT_WATCHDOG, _LIFECYCLE_SUSPENDED
+    # Keep all tree update/repair callbacks from interpreting the custom nodes
+    # Blender invalidates during class unregistration as user-deleted helpers.
+    _LIFECYCLE_SUSPENDED = True
     _HELPER_PARENT_WATCHDOG = False
-    if bpy.app.timers.is_registered(_helper_parent_watchdog):
+    for timer in (_helper_parent_watchdog, _structure_guard_tick,
+                  _mute_trace_flush_timer):
         try:
-            bpy.app.timers.unregister(_helper_parent_watchdog)
+            if bpy.app.timers.is_registered(timer):
+                bpy.app.timers.unregister(timer)
         except Exception:
             pass
     _uninstall_add_menus()

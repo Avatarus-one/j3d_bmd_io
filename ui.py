@@ -43,10 +43,12 @@ from .blender_utility import (
     _sync_models_active,
     apply_weight_tool,
     initialize_bmd_meshes,
+    install_attach_edit_rest,
     prune_weights,
     quantize_weights,
     scene_fps_needs_update,
     set_scene_30_fps,
+    uninstall_attach_edit_rest,
     weight_tool_targets,
 )
 
@@ -1693,7 +1695,7 @@ class BMD_OT_prune_weights(Operator):
             context,
             lambda weights: prune_weights(weights, threshold, max_weights))
         if not meshes:
-            self.report({"WARNING"}, "Select a mesh first")
+            self.report({"WARNING"}, "Select a BMD model first")
             return {"CANCELLED"}
         self.report(
             {"INFO"},
@@ -1721,7 +1723,7 @@ class BMD_OT_quantize_weights(Operator):
         meshes, vertices = apply_weight_tool(
             context, lambda weights: quantize_weights(weights, steps))
         if not meshes:
-            self.report({"WARNING"}, "Select a mesh first")
+            self.report({"WARNING"}, "Select a BMD model first")
             return {"CANCELLED"}
         self.report(
             {"INFO"},
@@ -5141,10 +5143,22 @@ def register():
         import traceback
         traceback.print_exc()
 
+    try:
+        install_attach_edit_rest()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+
     _tag_redraw()
 
 
 def unregister():
+    try:
+        uninstall_attach_edit_rest()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+
     for owner, menu in (
             (bpy.types.NODE_MT_context_menu, menu_node_material_rebuild),
             (bpy.types.IMAGE_MT_image, menu_image_import_bti),
