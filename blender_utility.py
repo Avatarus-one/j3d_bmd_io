@@ -2,13 +2,15 @@
 
 The operators, menus and panel drawing stay in :mod:`j3d_bmd_io.ui`; this
 module owns the model selection helpers, BMD attachment (``Child Of``),
-offset presets and the bone-picking math.
+offset presets, the bone-picking math and the weight tools.
 """
 
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 
+import bmesh
 import bpy
 from mathutils import Euler, Matrix, Vector
 
@@ -910,3 +912,158 @@ def set_scene_30_fps(context):
     scene.render.fps = 30
     scene.render.fps_base = 1.0
     return True
+
+
+# ---------------------------------------------------------------------------
+# Weight tools
+#
+# ``Prune Weights`` drops weights at or below a threshold, limits the number of
+# influences per vertex and normalizes the survivors.  ``Quantize Weights``
+# snaps weights to a ``1 / steps`` lattice and normalizes them.
+#
+# In mesh Edit Mode both tools only touch selected vertices (which includes
+# the vertices of selected edges and faces).  In every other mode they process
+# all vertices of the selected mesh objects.
+# ---------------------------------------------------------------------------
+
+def prune_weights(weights, threshold, max_weights):
+    """Prune ``{group_index: weight}`` and normalize the remaining weights.
+
+    Weights at or below *threshold* are dropped, then only the *max_weights*
+    heaviest influences are kept, and finally the survivors are scaled so they
+    sum to 1.  Ties keep the lower vertex group index.  Returns a new dict
+    (empty when nothing survives).
+    """
+    kept = {group: float(weight) for group, weight in weights.items()
+            if weight > threshold}
+    if max_weights is not None and len(kept) > max_weights:
+        ranked = sorted(kept.items(), key=lambda item: (-item[1], item[0]))
+        kept = dict(ranked[:max_weights])
+    total = sum(kept.values())
+    if total <= 0.0:
+        return {}
+    return {group: weight / total for group, weight in kept.items()}
+
+
+def quantize_weights(weights, steps):
+    """Quantize ``{group_index: weight}`` to multiples of ``1 / steps``.
+
+    The leftover units are distributed with the largest remainder method, so
+    the returned weights sum to 1 (``steps / steps``) and stay exactly on the
+    ``1 / steps`` lattice instead of losing the grid during normalization.
+    Influences that round down to zero units are removed.
+    """
+    steps = int(steps)
+    if steps < 1:
+        return {}
+    positive = {group: float(weight) for group, weight in weights.items()
+                if weight > 0.0}
+    total = sum(positive.values())
+    if total <= 0.0:
+        return {}
+    scaled = {group: weight / total * steps
+              for group, weight in positive.items()}
+    units = {group: int(math.floor(value)) for group, value in scaled.items()}
+    leftover = steps - sum(units.values())
+    if leftover > 0:
+        order = sorted(positive, key=lambda group: (
+            -(scaled[group] - units[group]), -positive[group], group))
+        for group in order[:leftover]:
+            units[group] += 1
+    return {group: unit / steps for group, unit in units.items() if unit > 0}
+
+
+def weight_tool_targets(context):
+    """``[(object, edit_mode)]`` that the weight tools should process.
+
+    In mesh Edit Mode this is every mesh being edited (only their selected
+    vertices are touched).  Everywhere else it is every selected mesh object
+    (all vertices are processed).
+    """
+    if getattr(context, "mode", "") == "EDIT_MESH":
+        edited = [obj for obj in (getattr(context, "objects_in_mode", None) or ())
+                  if obj.type == "MESH"]
+        if edited:
+            return [(obj, True) for obj in edited]
+    selected = [obj for obj in (getattr(context, "selected_objects", None) or ())
+                if obj.type == "MESH"]
+    return [(obj, False) for obj in selected]
+
+
+def _apply_weight_object_mode(obj, transform):
+    """Apply *transform* to every weighted vertex of *obj*; returns the count."""
+    mesh = obj.data
+    groups = {group.index: group for group in obj.vertex_groups}
+    if not groups:
+        return 0
+    writes = defaultdict(lambda: defaultdict(list))
+    removals = defaultdict(list)
+    processed = 0
+    for vertex in mesh.vertices:
+        if not vertex.groups:
+            continue
+        current = {item.group: item.weight for item in vertex.groups}
+        updated = transform(current)
+        processed += 1
+        index = vertex.index
+        for group in current:
+            if group not in updated:
+                removals[group].append(index)
+        for group, weight in updated.items():
+            old = current.get(group)
+            if old is None or abs(old - weight) > 1e-9:
+                writes[group][weight].append(index)
+    for group, indices in removals.items():
+        groups[group].remove(indices)
+    for group, per_weight in writes.items():
+        vertex_group = groups[group]
+        for weight, indices in per_weight.items():
+            vertex_group.add(indices, weight, "REPLACE")
+    return processed
+
+
+def _apply_weight_edit_mode(obj, transform):
+    """Apply *transform* to the selected vertices of an edited mesh."""
+    mesh = obj.data
+    bm = bmesh.from_edit_mesh(mesh)
+    layer = bm.verts.layers.deform.active
+    if layer is None:
+        return 0
+    processed = 0
+    changed = False
+    for vertex in bm.verts:
+        if not vertex.select:
+            continue
+        deform = vertex[layer]
+        if not deform:
+            continue
+        current = dict(deform.items())
+        updated = transform(current)
+        processed += 1
+        for group in current:
+            if group not in updated:
+                del deform[group]
+                changed = True
+        for group, weight in updated.items():
+            old = current.get(group)
+            if old is None or abs(old - weight) > 1e-9:
+                deform[group] = weight
+                changed = True
+    if changed:
+        bmesh.update_edit_mesh(mesh)
+    return processed
+
+
+def apply_weight_tool(context, transform):
+    """Run *transform* on every target vertex; returns ``(meshes, vertices)``."""
+    targets = weight_tool_targets(context)
+    meshes = 0
+    processed = 0
+    for obj, edit_mode in targets:
+        if edit_mode:
+            count = _apply_weight_edit_mode(obj, transform)
+        else:
+            count = _apply_weight_object_mode(obj, transform)
+        meshes += 1
+        processed += count
+    return meshes, processed

@@ -12,8 +12,8 @@ import os
 
 import bpy
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty,
-                       IntProperty, IntVectorProperty, PointerProperty,
-                       StringProperty)
+                       FloatProperty, IntProperty, IntVectorProperty,
+                       PointerProperty, StringProperty)
 from bpy.types import Menu, Operator, Panel, PropertyGroup, UIList
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
@@ -41,9 +41,13 @@ from .blender_utility import (
     _selected_bmd_armatures,
     _set_attach_preset,
     _sync_models_active,
+    apply_weight_tool,
     initialize_bmd_meshes,
+    prune_weights,
+    quantize_weights,
     scene_fps_needs_update,
     set_scene_30_fps,
+    weight_tool_targets,
 )
 
 MATERIAL_TABS = (
@@ -1174,7 +1178,7 @@ class BMD_PT_j3d(Panel):
                 _draw_bmd_path_row(paths, owner, "plc_dir", "PLC Path", 0.25)
             return
 
-        column = layout.column()
+        column = layout.column(align=True)
         _draw_bmd_prop(column, owner, "bmd_profile", "Export Target", expand=True)
         if bc.bmd_scale_value(owner) is None:
             _draw_bmd_toggle(column, owner, "bmd_convert_units", "Convert Units")
@@ -1651,6 +1655,112 @@ class BMD_MT_attach_offset_preset(Menu):
             op.preset = identifier
 
 
+WEIGHT_QUANTIZE_STEPS = (
+    ("4", "4 steps (Lowest quality)", "Quantize weights to 4 steps"),
+    ("8", "8 steps", "Quantize weights to 8 steps"),
+    ("10", "10 steps", "Quantize weights to 10 steps"),
+    ("16", "16 steps", "Quantize weights to 16 steps"),
+    ("20", "20 steps", "Quantize weights to 20 steps"),
+    ("32", "32 steps", "Quantize weights to 32 steps"),
+    ("50", "50 steps", "Quantize weights to 50 steps"),
+    ("64", "64 steps (Highest Quality)", "Quantize weights to 64 steps"),
+)
+
+
+class BMD_OT_prune_weights(Operator):
+    bl_idname = "bmd.prune_weights"
+    bl_label = "Prune Weights"
+    bl_description = ("Remove vertex weights at or below Threshold, keep at "
+                      "most Max Weights per vertex, then normalize the "
+                      "remaining weights (Edit Mode: selected vertices only)")
+    bl_options = {"REGISTER", "UNDO"}
+
+    threshold: FloatProperty(
+        name="Threshold", default=0.001, min=0.0, max=1.0, precision=4,
+        description="Remove vertex weights lower than or equal to this value")
+    max_weights: IntProperty(
+        name="Max Weights", default=8, min=1, max=255,
+        description="Maximum number of weights kept on a vertex")
+
+    @classmethod
+    def poll(cls, context):
+        return bool(weight_tool_targets(context))
+
+    def execute(self, context):
+        threshold = min(max(float(self.threshold), 0.0), 1.0)
+        max_weights = min(max(int(self.max_weights), 1), 255)
+        meshes, vertices = apply_weight_tool(
+            context,
+            lambda weights: prune_weights(weights, threshold, max_weights))
+        if not meshes:
+            self.report({"WARNING"}, "Select a mesh first")
+            return {"CANCELLED"}
+        self.report(
+            {"INFO"},
+            f"Pruned weights on {vertices} vertices in {meshes} mesh(es)")
+        return {"FINISHED"}
+
+
+class BMD_OT_quantize_weights(Operator):
+    bl_idname = "bmd.quantize_weights"
+    bl_label = "Quantize Weights"
+    bl_description = ("Quantize vertex weights to the selected number of Steps "
+                      "and normalize them (Edit Mode: selected vertices only)")
+    bl_options = {"REGISTER", "UNDO"}
+
+    steps: EnumProperty(
+        name="Steps", items=WEIGHT_QUANTIZE_STEPS, default="10",
+        description="Number of quantization steps")
+
+    @classmethod
+    def poll(cls, context):
+        return bool(weight_tool_targets(context))
+
+    def execute(self, context):
+        steps = max(int(self.steps), 1)
+        meshes, vertices = apply_weight_tool(
+            context, lambda weights: quantize_weights(weights, steps))
+        if not meshes:
+            self.report({"WARNING"}, "Select a mesh first")
+            return {"CANCELLED"}
+        self.report(
+            {"INFO"},
+            f"Quantized weights to {steps} steps on {vertices} vertices "
+            f"in {meshes} mesh(es)")
+        return {"FINISHED"}
+
+
+_WEIGHT_STEP_LABELS = {item[0]: item[1] for item in WEIGHT_QUANTIZE_STEPS}
+
+
+class BMD_OT_weight_steps(Operator):
+    bl_idname = "bmd.weight_steps"
+    bl_label = "Quantize Steps"
+    bl_description = "Number of quantization steps used by Quantize Weights"
+    bl_options = {"REGISTER", "UNDO"}
+
+    steps: StringProperty(options={"HIDDEN"})
+
+    def execute(self, context):
+        if self.steps not in _WEIGHT_STEP_LABELS:
+            return {"CANCELLED"}
+        context.scene.bmd_weight_steps = self.steps
+        return {"FINISHED"}
+
+
+class BMD_MT_weight_steps(Menu):
+    bl_label = "Steps"
+    bl_description = "Weight quantization steps"
+
+    def draw(self, context):
+        current = getattr(context.scene, "bmd_weight_steps", "10")
+        for identifier, label, _description in WEIGHT_QUANTIZE_STEPS:
+            op = self.layout.operator(
+                "bmd.weight_steps", text=label,
+                icon="CHECKMARK" if identifier == current else "NONE")
+            op.steps = identifier
+
+
 class BMD_PT_utility(Panel):
     bl_label = "Utility"
     bl_order = 1
@@ -1735,6 +1845,30 @@ class BMD_PT_utility(Panel):
                 for index, axis in enumerate(("X", "Y", "Z")):
                     rotation_row.prop(offset_owner, "rotation_euler",
                                       index=index, text=axis)
+
+        column.separator()
+
+        header, body = column.panel("bmd_utility_weight_tools",
+                                    default_closed=False)
+        header.label(text="Weight Tools")
+        if body:
+            scene = context.scene
+            fields = body.column(align=True)
+            fields.prop(scene, "bmd_weight_threshold", text="Threshold")
+            fields.prop(scene, "bmd_weight_max_weights", text="Max Weights")
+            op = fields.operator(BMD_OT_prune_weights.bl_idname,
+                                 text="Prune Weights", icon="MOD_VERTEX_WEIGHT")
+            op.threshold = scene.bmd_weight_threshold
+            op.max_weights = scene.bmd_weight_max_weights
+
+            fields = body.column(align=True)
+            steps_label = _WEIGHT_STEP_LABELS.get(scene.bmd_weight_steps,
+                                                  scene.bmd_weight_steps)
+            fields.menu("BMD_MT_weight_steps",
+                        text=f"Steps: {steps_label}", icon="TRIA_DOWN")
+            op = fields.operator(BMD_OT_quantize_weights.bl_idname,
+                                 text="Quantize Weights", icon="SNAP_INCREMENT")
+            op.steps = scene.bmd_weight_steps
 
 
 class BMD_PT_animations(Panel):
@@ -4812,6 +4946,10 @@ CLASSES = (
     BMD_MT_attach_armature,
     BMD_OT_attach_offset_preset,
     BMD_MT_attach_offset_preset,
+    BMD_OT_prune_weights,
+    BMD_OT_quantize_weights,
+    BMD_OT_weight_steps,
+    BMD_MT_weight_steps,
     BMD_OT_material_create,
     BMD_OT_material_shader_import,
     BMD_OT_material_shader_apply,
@@ -4971,6 +5109,21 @@ def register():
             name="Show All Values", default=False,
             description="Show matrices the selected Effect does not read",
             update=_matrix_show_all_update, options=set())
+    if not hasattr(bpy.types.Scene, "bmd_weight_threshold"):
+        bpy.types.Scene.bmd_weight_threshold = FloatProperty(
+            name="Threshold",
+            description="Remove vertex weights lower than or equal to this value",
+            default=0.001, min=0.0, max=1.0, precision=4, options=set())
+    if not hasattr(bpy.types.Scene, "bmd_weight_max_weights"):
+        bpy.types.Scene.bmd_weight_max_weights = IntProperty(
+            name="Max Weights",
+            description="Maximum number of weights kept on a vertex",
+            default=8, min=1, max=255, options=set())
+    if not hasattr(bpy.types.Scene, "bmd_weight_steps"):
+        bpy.types.Scene.bmd_weight_steps = EnumProperty(
+            name="Steps",
+            description="Number of quantization steps used by Quantize Weights",
+            items=WEIGHT_QUANTIZE_STEPS, default="10", options=set())
 
     for owner, menu in (
             (bpy.types.TOPBAR_MT_file_import, menu_import),
@@ -5015,7 +5168,10 @@ def unregister():
             pass
 
     for owner, name in ((bpy.types.Scene, "bmd_material_tab"),
-                        (bpy.types.Scene, "bmd_matrix_show_all")):
+                        (bpy.types.Scene, "bmd_matrix_show_all"),
+                        (bpy.types.Scene, "bmd_weight_threshold"),
+                        (bpy.types.Scene, "bmd_weight_max_weights"),
+                        (bpy.types.Scene, "bmd_weight_steps")):
         if hasattr(owner, name):
             try:
                 delattr(owner, name)
