@@ -7,6 +7,7 @@ import bpy
 
 from . import blender_common as bc
 from . import kcl_import
+from . import kcl_material
 from .bmd_import_ui import (IMPORT_OT_bmd, BMDImportFileState,
                             BMDImportSettings, BMDImportTreeRow,
                             BMD_UL_import_bti_tree, BMD_UL_import_gtx_tree,
@@ -228,6 +229,7 @@ def register():
     for c in _classes:
         bpy.utils.register_class(c)
     kcl_import.register_properties()
+    kcl_material.register_properties()
     register_bmd_import_properties()
 
     from . import ui
@@ -294,6 +296,7 @@ def unregister():
     _file_handlers = []
 
     kcl_import.unregister_properties()
+    kcl_material.unregister_properties()
     unregister_bmd_import_properties()
     for c in reversed(_classes):
         try:

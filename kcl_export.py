@@ -1,25 +1,21 @@
 """Blender glue for exporting Twilight Princess collision files (``room.kcl`` + ``room.plc``).
 
 KCL area bounds, octree visualization and object initialization live here because they feed the
-exported KCL header.  PLC files are written from the imported entries / ``KCL_<n>`` material
-``plc_codes`` values.
+exported KCL header.  Attribute indices are assigned at export time from the order of the used KCL
+material slots; PLC files are written from each material's ``plc_codes`` value.
 """
 
-import json
 import math
 import os
-import re
 
 import bpy
 import numpy as np
 from bpy.types import Operator
 
 from . import blender_common as bc
+from . import kcl_material
 from .j3d import kcl
 from .j3d.common import J3DError
-
-_NAME = re.compile(r"^KCL_(\d+)")
-
 
 class KclExportError(Exception):
     pass
@@ -238,6 +234,10 @@ def initialize_as_kcl(obj, context=None):
     if "bmd_convert_units" not in obj:
         obj["bmd_convert_units"] = True
     set_auto_kcl_area(obj, context)
+    try:
+        obj.update_tag()
+    except Exception:
+        pass
     return obj
 
 
@@ -272,30 +272,76 @@ def kcl_export_objects(context, use_selection=True):
 
     return meshes, bool(meshes)
 
-def _material_attribute_index(material):
-    """Attribute index encoded by a material slot (falls back to 0)."""
-    if material is None:
-        return 0
-    match = _NAME.match(material.name)
-    if match:
-        return int(match.group(1))
-    if "kcl_attribute" in material:
+def _sync_edit_mesh(obj):
+    """Flush pending Edit Mode changes so material checks see current faces."""
+    if obj is not None and getattr(obj, "mode", "") == "EDIT":
         try:
-            return int(material["kcl_attribute"])
-        except (TypeError, ValueError):
-            return 0
-    return 0
+            obj.update_from_editmode()
+        except Exception:
+            pass
+
+
+def material_slots_in_use(obj):
+    """Material slot indices referenced by at least one polygon of *obj*."""
+    _sync_edit_mesh(obj)
+    mesh = getattr(obj, "data", None)
+    if mesh is None or not len(mesh.polygons):
+        return []
+    polymat = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("material_index", polymat)
+    return [int(value) for value in np.unique(polymat)]
+
+
+def material_attribute_map(obj, used_slots=None):
+    """Assign compact attribute indices to occupied KCL material slots.
+
+    Materials are numbered in material-slot order, starting at 0.  Slots
+    without polygons and non-KCL materials are skipped and take no index.
+    Returns ``(slot_to_attribute, material_to_attribute)``.
+    """
+    if used_slots is None:
+        used_slots = material_slots_in_use(obj)
+    used = {int(value) for value in used_slots}
+    slot_attrs = {}
+    material_attrs = {}
+    for index, slot in enumerate(getattr(obj, "material_slots", ()) or ()):
+        if index not in used:
+            continue
+        material = getattr(slot, "material", None)
+        if not kcl_material.is_kcl_material(material):
+            continue
+        attr = material_attrs.get(material)
+        if attr is None:
+            attr = len(material_attrs)
+            material_attrs[material] = attr
+        slot_attrs[index] = attr
+    return slot_attrs, material_attrs
 
 
 def _attribute_of(obj, mesh, poly_materials):
-    """Attribute index per polygon from the KCL_<n> material of its slot."""
-    slot_attr = [_material_attribute_index(slot.material)
-                 for slot in obj.material_slots]
+    """Attribute index per polygon from occupied KCL materials of its slots."""
+    slot_attrs, _material_attrs = material_attribute_map(
+        obj, {int(value) for value in poly_materials})
     out = np.zeros(len(poly_materials), np.int64)
-    for i, s in enumerate(poly_materials):
-        if 0 <= s < len(slot_attr):
-            out[i] = slot_attr[s]
+    for i, slot_index in enumerate(poly_materials):
+        out[i] = slot_attrs.get(int(slot_index), 0)
     return out
+
+
+def _used_materials(obj):
+    slots = list(getattr(obj, "material_slots", ()) or ())
+    materials = []
+    for index in material_slots_in_use(obj):
+        material = slots[index].material if 0 <= index < len(slots) else None
+        materials.append(material)
+    return materials
+
+
+def mesh_can_export_plc(obj):
+    """True when every occupied polygon material on *obj* is a KCL material."""
+    materials = _used_materials(obj)
+    return bool(materials) and all(
+        kcl_material.is_kcl_material(material) for material in materials)
 
 
 _ZERO_PLC_CODE = (0, 0, 0, 0, 0)
@@ -314,44 +360,26 @@ def _parse_plc_code(text):
             return None
 
 
-def _stored_plc_codes(obj):
-    """Original PLC entries saved on an imported KCL object, if any."""
-    if obj is None:
-        return []
-    try:
-        raw = obj.get("kcl_plc_codes")
-    except Exception:
-        raw = None
-    if not raw:
-        return []
-    try:
-        data = json.loads(str(raw))
-    except (TypeError, ValueError):
-        return []
-    if not isinstance(data, list):
-        return []
-    codes = []
-    for item in data:
-        if not isinstance(item, (list, tuple)) or len(item) != 5:
-            continue
-        try:
-            codes.append(tuple(int(value) & 0xFFFFFFFF for value in item))
-        except (TypeError, ValueError):
-            return []
-    return codes
-
-
 def plc_codes_for_object(obj, attrs=None):
-    """Build the PLC entry list for *obj*.
+    """Build the PLC entry list for *obj* from its occupied KCL materials.
 
-    Original imported PLC entries are kept; material ``plc_codes`` values
-    override their attribute rows.  Missing rows are filled with zero codes up
-    to the highest non-KCL/material attribute index used by the mesh.
+    Material ``plc_codes`` values are placed at the same compact attribute
+    indices assigned by :func:`material_attribute_map`.  Missing rows are
+    filled with zero codes up to the highest attribute index used by the mesh.
     """
     if obj is None:
         raise KclExportError("No KCL mesh for PLC export")
-    codes = list(_stored_plc_codes(obj))
-    max_index = -1
+    _slot_attrs, material_attrs = material_attribute_map(obj)
+    codes = []
+    for material, attr in material_attrs.items():
+        while len(codes) <= attr:
+            codes.append(_ZERO_PLC_CODE)
+        raw_code = material.get("plc_codes") if hasattr(material, "get") else None
+        if raw_code:
+            code = _parse_plc_code(raw_code)
+            if code is not None:
+                codes[attr] = code
+    max_index = len(codes) - 1
     for value in attrs or ():
         try:
             max_index = max(max_index, int(value))
@@ -364,19 +392,6 @@ def plc_codes_for_object(obj, attrs=None):
             mesh.polygons.foreach_get("material_index", polymat)
             for value in _attribute_of(obj, mesh, polymat):
                 max_index = max(max_index, int(value))
-    for slot in getattr(obj, "material_slots", ()):
-        material = slot.material
-        if material is None:
-            continue
-        attr = _material_attribute_index(material)
-        max_index = max(max_index, attr)
-        raw_code = material.get("plc_codes") if hasattr(material, "get") else None
-        if raw_code:
-            code = _parse_plc_code(raw_code)
-            if code is not None:
-                while len(codes) <= attr:
-                    codes.append(_ZERO_PLC_CODE)
-                codes[attr] = code
     while len(codes) <= max_index:
         codes.append(_ZERO_PLC_CODE)
     return codes

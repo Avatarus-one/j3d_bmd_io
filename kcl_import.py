@@ -1,9 +1,9 @@
 """Blender glue for importing Twilight Princess collision files (``room.kcl`` + ``room.plc``).
 
-Every collision attribute becomes a material called ``KCL_<n>`` (``n`` = attribute index, i.e. the
-row of the companion ``room.plc``).  The material of a face *is* its attribute, so painting faces
-with a material changes their collision type.  Faces without a KCL material (or any material) export
-with attribute 0 / ``KCL_0``.
+Every collision attribute becomes a material carrying the matching row of the companion
+``room.plc`` in its ``plc_codes`` property.  Export assigns compact attribute indices from the order
+of the occupied KCL material slots, so painting faces with a KCL material changes their collision
+type.  Faces without a KCL material (or any material) export with attribute 0.
 """
 
 import colorsys
@@ -331,7 +331,6 @@ def import_kcl(context, filepath, scale=0.01, plc_file="", report=None):
     for a in used:
         mat = bpy.data.materials.new(f"KCL_{a}")
         mat.diffuse_color = _colour(a)
-        mat["kcl_attribute"] = a
         if a < len(codes):
             mat["plc_codes"] = " ".join(f"{c:08X}" for c in codes[a])
             for k, v in _describe(codes[a]).items():

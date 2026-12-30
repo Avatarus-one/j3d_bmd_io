@@ -230,16 +230,6 @@ def has_exportable_models(context=None):
     return bool(_kcl_meshes(context))
 
 
-def _mesh_has_imported_plc(mesh_obj):
-    """Whether this KCL mesh was imported with an accompanying PLC file."""
-    if mesh_obj is None:
-        return False
-    try:
-        return "kcl_plc_codes" in mesh_obj
-    except Exception:
-        return False
-
-
 def _kcl_mesh_object(model):
     name = str(getattr(model, "mesh_name", "") or
                getattr(model, "name", "") or "")
@@ -549,7 +539,7 @@ def _populate_models(settings, context):
             model.include = True
             model.expanded = True
             model.kcl_include = True
-            model.has_plc = _mesh_has_imported_plc(mesh_obj)
+            model.has_plc = kcl_export.mesh_can_export_plc(mesh_obj)
             model.plc_include = bool(model.has_plc)
             model.kcl_dir = bc.kcl_dir_value(mesh_obj)
             model.plc_dir = (bc.plc_dir_value(mesh_obj)

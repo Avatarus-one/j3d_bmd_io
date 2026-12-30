@@ -18,6 +18,7 @@ from bpy.types import Menu, Operator, Panel, PropertyGroup, UIList
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 from . import blender_common as bc
+from . import kcl_material
 from .blender_utility import (
     _ATTACH_OFFSET_PRESETS,
     _attach_offset_owner,
@@ -62,6 +63,10 @@ MATERIAL_TABS = (
 PRESET_ITEMS = tuple(bc.RENDER_ITEMS)
 PRESET_MODES = {item[0] for item in PRESET_ITEMS}
 
+# Backwards-compatible names; KCL panels and operators live in kcl_material.py.
+MATERIAL_PT_kcl = kcl_material.MATERIAL_PT_kcl
+BMD_OT_kcl_material_create = kcl_material.BMD_OT_kcl_material_create
+
 
 def _shader_export_available(material):
     """True when Export Shader applies to *material*."""
@@ -76,7 +81,13 @@ class MATERIAL_PT_bmd(Panel):
 
     @classmethod
     def poll(cls, context):
-        return context.material is not None
+        if context.material is None:
+            return False
+        active = getattr(context, "active_object", None)
+        if (active is not None and active.type in {"MESH", "ARMATURE"}
+                and not bc.is_bmd_object(active)):
+            return False
+        return kcl_material._material_model_kind(context) == "BMD"
 
     def draw(self, context):
         layout = self.layout
@@ -84,10 +95,6 @@ class MATERIAL_PT_bmd(Panel):
         owner = _texture_owner(context)
 
         if not bc.is_bmd_material(mat):
-            if owner is None:
-                # Uninitialized meshes have no BMD model to import/create on.
-                layout.label(text="Not a BMD model", icon="INFO")
-                return
             layout.label(text="Not a BMD material", icon="INFO")
             row = layout.row(align=True)
             row.operator_context = "INVOKE_DEFAULT"
@@ -1275,6 +1282,7 @@ class BMD_OT_initialize_kcl(Operator):
             except Exception as exc:
                 self.report({"ERROR"}, f"{mesh.name}: {exc}")
 
+        _tag_redraw()
         return {"FINISHED"}
 
 
@@ -1664,7 +1672,6 @@ WEIGHT_QUANTIZE_STEPS = (
     ("16", "16 steps", "Quantize weights to 16 steps"),
     ("20", "20 steps", "Quantize weights to 20 steps"),
     ("32", "32 steps", "Quantize weights to 32 steps"),
-    ("50", "50 steps", "Quantize weights to 50 steps"),
     ("64", "64 steps (Highest Quality)", "Quantize weights to 64 steps"),
 )
 
@@ -1711,7 +1718,7 @@ class BMD_OT_quantize_weights(Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     steps: EnumProperty(
-        name="Steps", items=WEIGHT_QUANTIZE_STEPS, default="10",
+        name="Steps", items=WEIGHT_QUANTIZE_STEPS, default="20",
         description="Number of quantization steps")
 
     @classmethod
@@ -1755,7 +1762,7 @@ class BMD_MT_weight_steps(Menu):
     bl_description = "Weight quantization steps"
 
     def draw(self, context):
-        current = getattr(context.scene, "bmd_weight_steps", "10")
+        current = getattr(context.scene, "bmd_weight_steps", "20")
         for identifier, label, _description in WEIGHT_QUANTIZE_STEPS:
             op = self.layout.operator(
                 "bmd.weight_steps", text=label,
@@ -5038,6 +5045,8 @@ def _register_child_ui():
         bpy.utils.register_class(c)
     bpy.types.Scene.bmd_shape_keys_settings = PointerProperty(
         type=bls_import_ui.BMD_SK_Settings)
+    for c in kcl_material.CLASSES:
+        bpy.utils.register_class(c)
 
 
 def _unregister_child_ui():
@@ -5070,6 +5079,8 @@ def _unregister_child_ui():
     if hasattr(bpy.types.Scene, "bmd_shape_keys_settings"):
         del bpy.types.Scene.bmd_shape_keys_settings
     for c in reversed(bls_import_ui.CLASSES):
+        bpy.utils.unregister_class(c)
+    for c in reversed(kcl_material.CLASSES):
         bpy.utils.unregister_class(c)
     for c in reversed(anim_registry.CLASSES):
         bpy.utils.unregister_class(c)
@@ -5125,7 +5136,7 @@ def register():
         bpy.types.Scene.bmd_weight_steps = EnumProperty(
             name="Steps",
             description="Number of quantization steps used by Quantize Weights",
-            items=WEIGHT_QUANTIZE_STEPS, default="10", options=set())
+            items=WEIGHT_QUANTIZE_STEPS, default="20", options=set())
 
     for owner, menu in (
             (bpy.types.TOPBAR_MT_file_import, menu_import),
